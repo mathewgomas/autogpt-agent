@@ -40,6 +40,12 @@ Execution Rules:
 """
 
 
+def outline(text: str) -> str:
+    """Keeps def/class/CONSTANT lines so small models see structure, not just imports."""
+    keep = [l for l in text.splitlines() if re.match(r"\s*(def |class |[A-Z_]+ = )", l)]
+    return "\n".join(keep)[:3000] or text[:3000]
+
+
 def extract_mentioned_files(text: str) -> set:
     """Extracts explicit file paths mentioned in the user prompt."""
     matches = re.findall(r'\b[\w./-]+\.(?:py|ts|tsx|js|jsx|json|md|yml|yaml|sh)\b', text)
@@ -300,7 +306,7 @@ def run_coding_agent():
                 if args.get("path"):
                     _key = os.path.normpath(str(args["path"]))
                     files_read.add(_key)
-                    file_texts[_key] = str(result)[:3000]
+                    file_texts[_key] = outline(str(result))
 
             if fn_name == "run_command":
                 cmd = args.get("command", "")
@@ -328,7 +334,9 @@ def run_coding_agent():
             {"role": "system", "content": "You are a code reviewer. Write a clear, factual summary."},
             {"role": "user", "content": (
                 f"Task: {user_goal}\n\nFiles:\n{material}\n\n"
-                "For each file, write 2-3 sentences on what it does."
+                "For each file below, write exactly one line in this format:\n"
+                "<filename>: <what it does, in plain English, no code>\n\n"
+                "Do not copy code. Do not use code blocks."
             )},
         ]
         try:
