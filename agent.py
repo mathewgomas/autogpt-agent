@@ -19,7 +19,9 @@ console = Console()
 
 client = OpenAI(
     base_url=LLM_BASE_URL,
-    api_key=LLM_API_KEY
+    api_key=LLM_API_KEY,
+    timeout=120,
+    max_retries=1
 )
 
 SYSTEM_PROMPT = """You are an Autonomous GitHub Coding Agent.
@@ -216,6 +218,7 @@ def run_coding_agent():
     turn = 0
     tests_verified = False
     files_read = set()
+    file_texts = {}
     required_files = extract_mentioned_files(user_goal)
     last_summary = ""
 
@@ -229,7 +232,8 @@ def run_coding_agent():
                 messages=messages,
                 tools=TOOL_DEFINITIONS,
                 tool_choice="auto",
-                temperature=0.1
+                temperature=0.1,
+                max_tokens=512
             )
         except Exception as e:
             console.print(f"[bold red]LLM Provider Error:[/bold red] {e}")
@@ -292,9 +296,11 @@ def run_coding_agent():
                 except Exception as e:
                     result = {"error": f"Dispatcher exception on {fn_name}: {str(e)}"}
 
-            if fn_name == "read_file" and isinstance(result, str) and not result.startswith("Error:"):
+            if fn_name == "read_file" and not already_read and isinstance(result, str) and not result.startswith("Error:"):
                 if args.get("path"):
-                    files_read.add(os.path.normpath(str(args["path"])))
+                    _key = os.path.normpath(str(args["path"]))
+                    files_read.add(_key)
+                    file_texts[_key] = str(result)[:3000]
 
             if fn_name == "run_command":
                 cmd = args.get("command", "")
@@ -311,21 +317,23 @@ def run_coding_agent():
             messages.append({
                 "role": "tool",
                 "tool_call_id": call_id,
-                "content": res_str
+                "content": res_str[:1500] + ("\n...[truncated]" if len(res_str) > 1500 else "")
             })
 
-    if not last_summary.strip() and files_read:
+    if files_read and file_texts:
+              
         console.print("\n[bold yellow]No summary produced. Requesting final summary...[/bold yellow]")
-        messages.append({
-            "role": "user",
-            "content": (
-                "Stop calling tools. Using only the tool results above, "
-                "summarize in plain text what each file you read does."
-            ),
-        })
+        material = "\n\n".join(f"=== {n} ===\n{t}" for n, t in file_texts.items())
+        fresh = [
+            {"role": "system", "content": "You are a code reviewer. Write a clear, factual summary."},
+            {"role": "user", "content": (
+                f"Task: {user_goal}\n\nFiles:\n{material}\n\n"
+                "For each file, write 2-3 sentences on what it does."
+            )},
+        ]
         try:
             final = client.chat.completions.create(
-                model=LLM_MODEL, messages=messages, temperature=0.1
+                model=LLM_MODEL, messages=fresh, temperature=0.1, max_tokens=512
             )
             text = final.choices[0].message.content or ""
             if text:
