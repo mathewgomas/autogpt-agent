@@ -225,6 +225,7 @@ def run_coding_agent():
     tests_verified = False
     files_read = set()
     file_texts = {}
+    failed_reads = set()
     required_files = extract_mentioned_files(user_goal)
     last_summary = ""
 
@@ -269,7 +270,13 @@ def run_coding_agent():
             console.print("[bold green]Agent completed execution pipeline.[/bold green]")
             break
 
-        for tool_call in msg.tool_calls:
+        for _skipped in msg.tool_calls[5:]:
+            messages.append({
+                "role": "tool",
+                "tool_call_id": _skipped.id,
+                "content": "Skipped: too many tool calls in one turn. Make at most 5."
+            })
+        for tool_call in msg.tool_calls[:5]:
             fn_name = tool_call.function.name
             call_id = tool_call.id
 
@@ -278,9 +285,9 @@ def run_coding_agent():
             except Exception:
                 args = {}
 
-            args.pop("tool", None)
             if not isinstance(args, dict):
                 args = {}
+            args.pop("tool", None)
             if fn_name == "run_command" and "cwd" not in args:
                 args["cwd"] = target_working_dir
 
@@ -291,7 +298,14 @@ def run_coding_agent():
                 and args.get("path")
                 and os.path.normpath(str(args["path"])) in files_read
             )
-            if already_read:
+            failed_before = (
+                fn_name == "read_file"
+                and args.get("path")
+                and os.path.normpath(str(args["path"])) in failed_reads
+            )
+            if failed_before:
+                result = f"{args['path']} does not exist. Do NOT retry it. Only read real files from list_dir."
+            elif already_read:
                 result = (
                     f"You already read {args['path']}. Do NOT read it again. "
                     "Read a different file, or answer in plain text now."
@@ -307,6 +321,10 @@ def run_coding_agent():
                     _key = os.path.normpath(str(args["path"]))
                     files_read.add(_key)
                     file_texts[_key] = outline(str(result))
+
+            if (fn_name == "read_file" and not already_read and not failed_before
+                    and isinstance(result, str) and result.startswith("Error:") and args.get("path")):
+                failed_reads.add(os.path.normpath(str(args["path"])))
 
             if fn_name == "run_command":
                 cmd = args.get("command", "")
@@ -334,8 +352,9 @@ def run_coding_agent():
             {"role": "system", "content": "You are a code reviewer. Write a clear, factual summary."},
             {"role": "user", "content": (
                 f"Task: {user_goal}\n\nFiles:\n{material}\n\n"
-                "For each file below, write exactly one line in this format:\n"
-                "<filename>: <what it does, in plain English, no code>\n\n"
+                "Write exactly one line per file, covering exactly these files: "
+                + ", ".join(file_texts) + ".\n"
+                "Example line: config.py: reads settings from environment variables.\n"
                 "Do not copy code. Do not use code blocks."
             )},
         ]
