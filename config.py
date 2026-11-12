@@ -7,7 +7,7 @@ LLM_BASE_URL = os.getenv(
 
 LLM_MODEL = os.getenv(
     "LLM_MODEL",
-    "qwen2.5-coder:1.5b"
+    "qwen2.5:0.5b"
 )
 
 LLM_API_KEY = os.getenv(
