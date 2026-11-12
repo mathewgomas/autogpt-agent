@@ -41,7 +41,7 @@ Execution Rules:
 def extract_mentioned_files(text: str) -> set:
     """Extracts explicit file paths mentioned in the user prompt."""
     matches = re.findall(r'\b[\w./-]+\.(?:py|ts|tsx|js|jsx|json|md|yml|yaml|sh)\b', text)
-    return {m.lstrip("./") for m in matches}
+    return {os.path.normpath(m) for m in matches}
 
 
 def prune_messages(messages: List[Dict[str, Any]], max_tool_history: int = 8) -> List[Dict[str, Any]]:
@@ -268,20 +268,33 @@ def run_coding_agent():
             except Exception:
                 args = {}
 
+            args.pop("tool", None)
+            if not isinstance(args, dict):
+                args = {}
             if fn_name == "run_command" and "cwd" not in args:
                 args["cwd"] = target_working_dir
 
             console.print(f"[bold cyan]Action:[/] [green]{fn_name}[/green]({json.dumps(args, indent=2)})")
 
-            try:
-                result = dispatch_tool(fn_name, args)
-            except Exception as e:
-                result = {"error": f"Dispatcher exception on {fn_name}: {str(e)}"}
+            already_read = (
+                fn_name == "read_file"
+                and args.get("path")
+                and os.path.normpath(str(args["path"])) in files_read
+            )
+            if already_read:
+                result = (
+                    f"You already read {args['path']}. Do NOT read it again. "
+                    "Read a different file, or answer in plain text now."
+                )
+            else:
+                try:
+                    result = dispatch_tool(fn_name, args)
+                except Exception as e:
+                    result = {"error": f"Dispatcher exception on {fn_name}: {str(e)}"}
 
             if fn_name == "read_file" and isinstance(result, str) and not result.startswith("Error:"):
-                read_target = str(args.get("path", "")).lstrip("./")
-                if read_target:
-                    files_read.add(read_target)
+                if args.get("path"):
+                    files_read.add(os.path.normpath(str(args["path"])))
 
             if fn_name == "run_command":
                 cmd = args.get("command", "")
@@ -300,6 +313,26 @@ def run_coding_agent():
                 "tool_call_id": call_id,
                 "content": res_str
             })
+
+    if not last_summary.strip() and files_read:
+        console.print("\n[bold yellow]No summary produced. Requesting final summary...[/bold yellow]")
+        messages.append({
+            "role": "user",
+            "content": (
+                "Stop calling tools. Using only the tool results above, "
+                "summarize in plain text what each file you read does."
+            ),
+        })
+        try:
+            final = client.chat.completions.create(
+                model=LLM_MODEL, messages=messages, temperature=0.1
+            )
+            text = final.choices[0].message.content or ""
+            if text:
+                console.print(Panel(text, title="[bold green]Summary[/bold green]", border_style="green"))
+                last_summary = text
+        except Exception as e:
+            console.print(f"[bold red]Summary request failed:[/bold red] {e}")
 
     if tests_verified:
         handle_pull_request_flow(
