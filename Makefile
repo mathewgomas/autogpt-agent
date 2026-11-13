@@ -1,4 +1,4 @@
-.PHONY: help check-net check-local pull-model test benchmark benchmark-auto benchmark-multifile run clean
+.PHONY: help check-net check-local pull-model test benchmark benchmark-auto benchmark-multifile ci-local run clean
 
 PYTHON    := .venv/bin/python
 PYTEST    := $(PYTHON) -m pytest
@@ -89,3 +89,6 @@ benchmark-multifile: check-local
 	@printf "Run pytest in $(MULTIFILE_DIR), fix the bugs in pricing.py and invoice.py, and verify tests pass.\n$(MULTIFILE_DIR)\nn\n" | $(PYTHON) agent.py
 	@echo "[4/4] Asserting green pytest suite across both modules..."
 	@$(PYTEST) $(MULTIFILE_DIR) && echo "  ✓ BENCHMARK-MULTIFILE PASSED: Autonomous agent fixed pricing.py and invoice.py!" || (echo "  ✗ BENCHMARK-MULTIFILE FAILED: pytest did not pass" && exit 1)
+
+ci-local: test benchmark-auto
+	@echo "  ✓ CI-LOCAL PASSED: Unit tests and single-file TDD benchmark green!"
