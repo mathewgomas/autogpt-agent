@@ -74,6 +74,19 @@ def validate_rewrite(old: str, new: str) -> Optional[str]:
     return None
 
 
+def module_level_code_error(src: str) -> Optional[str]:
+    for n in ast.parse(src).body:
+        if isinstance(n, (ast.Assert, ast.Expr)) and not (
+            isinstance(n, ast.Expr) and isinstance(getattr(n, "value", None), ast.Constant)
+        ):
+            return "Do not add module-level assert or call statements. Only function bodies may change."
+    return None
+
+
+def revert_file(cwd: str, rel: str) -> None:
+    subprocess.run(["git", "checkout", "--", rel], cwd=cwd, capture_output=True)
+
+
 def run_pytest(cwd: str) -> Tuple[bool, str]:
     r = dispatch_tool("run_command", {"command": "pytest -x --tb=short", "cwd": cwd})
     ok = isinstance(r, dict) and r.get("exit_code") == 0
@@ -296,7 +309,7 @@ def run_coding_agent() -> None:
         os.chdir(target_working_dir)
         console.print(f"[dim]Switched active workspace to: {Path.cwd()}[/dim]")
 
-    client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=45.0, max_retries=1)
+    client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=float(os.getenv("LLM_TIMEOUT", "180.0")), max_retries=1)
 
     recent_memories = load_recent_memories(limit=5)
     memory_context = "\n".join(f"- {m.get('entry', '')}" for m in recent_memories) if recent_memories else "None"
@@ -316,11 +329,14 @@ def run_coding_agent() -> None:
     required_files = extract_mentioned_files(user_goal)
     files_read: Set[str] = set()
     files_modified = False
+    files_modified_set: Set[str] = set()
     tests_verified = False
     rewrite_requested = False
     last_failure = ""
     empty_streak = 0
     rejection_streak = 0
+    last_sig = None
+    repeat_streak = 0
     requires_test_pass = any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))
     max_turns = 15
 
@@ -333,7 +349,7 @@ def run_coding_agent() -> None:
                     "model": LLM_MODEL,
                     "messages": messages,
                     "temperature": 0.35 if rejection_streak > 0 else 0.15,
-                    "max_tokens": 512,
+                    "max_tokens": 256 if rewrite_requested else 512,
                     "frequency_penalty": 0.2,
                 }
                 if not rewrite_requested:
@@ -509,6 +525,16 @@ def run_coding_agent() -> None:
                 for idx, ic in enumerate(inline_calls):
                     normalized_calls.append((f"inline_{turn}_{idx}", ic["name"], ic["arguments"]))
 
+            sig = json.dumps([(n, a) for _, n, a in normalized_calls], sort_keys=True, default=str)
+            if sig == last_sig:
+                repeat_streak += 1
+                if repeat_streak >= 2:
+                    console.print("[bold red]✗ Identical tool calls repeated 3 times; aborting.[/bold red]")
+                    break
+            else:
+                repeat_streak = 0
+            last_sig = sig
+
             for call_id, fn_name, raw_args in normalized_calls:
                 if isinstance(raw_args, dict):
                     args = dict(raw_args)
@@ -521,15 +547,39 @@ def run_coding_agent() -> None:
                 if fn_name == "run_command" and "cwd" not in args:
                     args["cwd"] = target_working_dir
 
+                if fn_name == "patch_file" and "content" in args and "target_block" not in args:
+                    content = str(args["content"])
+                    placeholder = re.search(r"^\s*\.\.\.\s*$", content, re.M)
+                    try:
+                        ast.parse(content)
+                        parses = True
+                    except SyntaxError:
+                        parses = False
+                    if placeholder or not parses:
+                        result = {"error": "patch_file content must be the complete, valid file with no '...' placeholders."}
+                        fn_name = "__rejected__"
+                    else:
+                        fn_name = "write_file"
+
                 console.print(f"[bold cyan]Action:[/] [green]{fn_name}[/green]({json.dumps(args, indent=2)})")
 
-                try:
-                    result = dispatch_tool(fn_name, args)
-                except Exception as e:
-                    result = {"error": f"Dispatcher exception on {fn_name}: {str(e)}"}
+                if fn_name == "__rejected__":
+                    fn_name = "patch_file"
+                else:
+                    try:
+                        result = dispatch_tool(fn_name, args)
+                    except Exception as e:
+                        result = {"error": f"Dispatcher exception on {fn_name}: {e}"}
+
+                valid_tools = sorted(t["function"]["name"] for t in TOOL_DEFINITIONS)
+                if isinstance(result, dict) and str(result.get("error", "")).startswith("Unknown tool"):
+                    result["error"] += f". Valid tools: {valid_tools}"
 
                 if fn_name in ("patch_file", "write_file") and isinstance(result, str) and result.startswith("Successfully"):
                     files_modified = True
+                    mod_rel = str(args.get("path", "")).lstrip("./")
+                    if mod_rel:
+                        files_modified_set.add(mod_rel)
 
                 if fn_name == "read_file" and isinstance(result, str) and not result.startswith("Error:"):
                     read_target = str(args.get("path", "")).lstrip("./")
@@ -542,6 +592,12 @@ def run_coding_agent() -> None:
                         tests_verified = True
                         console.print("[bold green]✓ Verification passed: pytest exited with 0![/bold green]")
                     elif isinstance(result, dict):
+                        if result.get("exit_code") == 2 and files_modified_set:
+                            for f in sorted(files_modified_set):
+                                revert_file(target_working_dir, f)
+                            files_modified_set.clear()
+                            result["note"] = "Collection error: your edits were reverted. Make smaller changes."
+                            console.print("[bold yellow]⚠ Collection error (exit_code=2): reverted modified files via git checkout.[/bold yellow]")
                         last_failure = (result.get("stdout", "") or result.get("stderr", ""))[-1500:]
 
                 result_str = json.dumps(result) if not isinstance(result, str) else result
@@ -560,6 +616,9 @@ def run_coding_agent() -> None:
                         "role": "user",
                         "content": f"Tool `{fn_name}` output:\n{result_str}",
                     })
+
+            if tests_verified:
+                break
 
         save_memory(
             f"Completed coding task: {user_goal}",

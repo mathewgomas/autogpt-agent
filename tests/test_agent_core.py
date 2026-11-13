@@ -209,3 +209,29 @@ def test_module_imports_and_function_prompt() -> None:
     )
     assert "Available imports in invoice.py:" in prompt
     assert "from pricing import apply_discount" in prompt
+
+
+def test_module_level_code_error_and_revert_file(tmp_path: Path) -> None:
+    import subprocess
+    from agent import module_level_code_error, revert_file
+
+    # Allows docstrings and function definitions
+    clean = '"""Module docstring."""\n\ndef f(x: int) -> int:\n    return x + 1\n'
+    assert module_level_code_error(clean) is None
+
+    # Rejects module-level assert and bare call statements
+    assert module_level_code_error(clean + "\nassert f(1) == 2\n") is not None
+    assert module_level_code_error(clean + "\nf(1)\n") is not None
+
+    # revert_file restores tracked file in a git repo
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    target = tmp_path / "mod.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+
+    target.write_text("x = 999\n", encoding="utf-8")
+    revert_file(str(tmp_path), "mod.py")
+    assert target.read_text(encoding="utf-8") == "x = 1\n"
