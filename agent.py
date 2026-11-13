@@ -1,382 +1,455 @@
+import ast
 import json
 import os
 import re
-import sys
-from typing import Dict, Any, List
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from openai import APIConnectionError, APIError, APITimeoutError, OpenAI
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt, Confirm
-from rich.table import Table
+from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
-from openai import OpenAI
+from rich.table import Table
 
-from config import LLM_BASE_URL, LLM_MODEL, LLM_API_KEY
+from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
+from memory.memory import load_recent_memories, save_memory
 from tools.registry import TOOL_DEFINITIONS, dispatch_tool
-from tools.git_agent_tools import run_command, create_pull_request
-from memory.memory import save_memory
 
 console = Console()
 
-client = OpenAI(
-    base_url=LLM_BASE_URL,
-    api_key=LLM_API_KEY,
-    timeout=120,
-    max_retries=1
-)
-
-SYSTEM_PROMPT = """You are an Autonomous GitHub Coding Agent.
+SYSTEM_PROMPT = """You are an Autonomous GitHub Coding Agent. You execute changes directly via tool calls—NEVER output instructions or claim a file is fixed without calling a tool.
 
 Execution Rules:
-1. When a user asks about code architecture or specific files:
-   - You MUST call `read_file` on EVERY file mentioned by name in the prompt before responding.
-   - If the request mentions `agent.py`, `config.py`, and `planner.py`, you must call `read_file` on all three files.
-   - NEVER infer contents, guess directory locations, or summarize unread files.
-2. For coding and bug-fix tasks:
-   - Run tests with `run_command` (e.g., `pytest`).
-   - Read failing tests and implementation files with `read_file`.
-   - Apply surgical fixes with `patch_file` or `write_file`.
-   - Re-run tests with `run_command` until passing with exit code 0.
-3. Conclude with a factual summary grounded strictly in the files you actually read.
+1. Read requested or failing files first using `read_file`.
+2. Fix bugs by calling `patch_file` or `write_file`. If asked for a ```python code block, reply with ONLY the complete corrected file inside a single ```python block.
+3. After modifying code, call `run_command` with {"command": "pytest"} to verify all tests pass (exit_code 0).
 """
 
-
-def outline(text: str) -> str:
-    """Keeps def/class/CONSTANT lines so small models see structure, not just imports."""
-    keep = [l for l in text.splitlines() if re.match(r"\s*(def |class |[A-Z_]+ = )", l)]
-    return "\n".join(keep)[:3000] or text[:3000]
+FENCE_RE = re.compile(r"```[\w.]*[ \t]*\n(.*?)```", re.S)
 
 
-def extract_mentioned_files(text: str) -> set:
+def extract_mentioned_files(text: str) -> Set[str]:
     """Extracts explicit file paths mentioned in the user prompt."""
-    matches = re.findall(r'\b[\w./-]+\.(?:py|ts|tsx|js|jsx|json|md|yml|yaml|sh)\b', text)
-    return {os.path.normpath(m) for m in matches}
+    matches = re.findall(r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|json|md|yml|yaml|toml|sh|txt)\b", text)
+    return {m.lstrip("./") for m in matches}
 
 
-def prune_messages(messages: List[Dict[str, Any]], max_tool_history: int = 8) -> List[Dict[str, Any]]:
-    """Keeps system prompt, user goal, and compresses older tool calls to prevent context overflow."""
-    if len(messages) <= max_tool_history + 2:
-        return messages
-
-    system_msg = messages[0]
-    goal_msg = messages[1]
-    tail_messages = messages[-max_tool_history:]
-
-    return [
-        system_msg,
-        goal_msg,
-        {"role": "system", "content": "[Context pruned: Prior inspection steps compressed to maintain focus]"}
-    ] + tail_messages
+def extract_code_block(content: str) -> Optional[str]:
+    """Extracts code from the first fenced code block."""
+    m = FENCE_RE.search(content or "")
+    return m.group(1) if m else None
 
 
-def detect_test_success(command: str, result: Dict[str, Any]) -> bool:
-    """Analyzes whether a run_command execution represents a successful test run."""
-    test_keywords = ["pytest", "vitest", "pnpm test", "npm test", "jest", "python -m unittest", "cargo test"]
-    is_test_cmd = any(keyword in command.lower() for keyword in test_keywords)
-    return is_test_cmd and isinstance(result, dict) and result.get("exit_code") == 0
+def top_level_names(src: str) -> Set[str]:
+    names: Set[str] = set()
+    for n in ast.parse(src).body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(f"def:{n.name}")
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            names.update(f"imp:{a.asname or a.name}" for a in n.names)
+        elif isinstance(n, ast.Assign):
+            names.update(f"var:{t.id}" for t in n.targets if isinstance(t, ast.Name))
+    return names
 
 
-def get_git_status(target_dir: str = ".") -> Dict[str, Any]:
-    """Gathers local repository status to determine current branch and modified files."""
-    branch_res = run_command("git rev-parse --abbrev-ref HEAD", cwd=target_dir)
-    status_res = run_command("git status --porcelain", cwd=target_dir)
-    repo_url_res = run_command("git config --get remote.origin.url", cwd=target_dir)
-
-    branch = branch_res["stdout"].strip() if branch_res["exit_code"] == 0 else "main"
-    modified_files = [line.strip() for line in status_res["stdout"].splitlines() if line.strip()]
-    origin_url = repo_url_res["stdout"].strip() if repo_url_res["exit_code"] == 0 else ""
-
-    repo_slug = ""
-    if "github.com" in origin_url:
-        cleaned = origin_url.replace("git@github.com:", "").replace("https://github.com/", "")
-        repo_slug = cleaned.replace(".git", "")
-
-    return {
-        "branch": branch,
-        "modified_files": modified_files,
-        "repo_slug": repo_slug
-    }
+def validate_rewrite(old: str, new: str) -> Optional[str]:
+    try:
+        new_names = top_level_names(new)
+    except SyntaxError as e:
+        return f"Your code has a syntax error: {e}"
+    try:
+        old_names = top_level_names(old)
+    except SyntaxError:
+        old_names = new_names
+    if new.strip() == old.strip():
+        return "Your output is identical to the current file. Change the buggy line."
+    added = sorted(s.split(":", 1)[1] for s in (new_names - old_names))
+    if added:
+        return f"Do not add or redefine {added}. Only change the existing function bodies."
+    removed = sorted(s.split(":", 1)[1] for s in (old_names - new_names))
+    if removed:
+        return f"You removed {removed}. Keep every existing function and import."
+    return None
 
 
-def handle_pull_request_flow(user_goal: str, execution_summary: str, target_cwd: str = "."):
-    """Interactive confirmation gate to prepare branch, commit files, push, and open PR."""
-    console.print("\n")
-    console.print(Panel(
-        "[bold green]✔ Verification Successful: All relevant test suites passed.[/bold green]\n"
-        "The workspace contains verified code modifications ready for GitHub submission.",
-        title="[bold cyan]Automated QA Checkpoint[/bold cyan]",
-        border_style="green"
-    ))
+def run_pytest(cwd: str) -> Tuple[bool, str]:
+    r = dispatch_tool("run_command", {"command": "pytest -x -q --tb=short", "cwd": cwd})
+    ok = isinstance(r, dict) and r.get("exit_code") == 0
+    out = r.get("stdout", "") if isinstance(r, dict) else str(r)
+    return ok, out[-1500:]
 
-    git_info = get_git_status(target_cwd)
-    repo_guess = git_info["repo_slug"]
-    has_changes = len(git_info["modified_files"]) > 0
 
-    if not has_changes:
-        console.print("[yellow]Notice: No modified or untracked files detected in repository status. Skipping PR creation.[/yellow]")
-        return
+def pick_target(failure: str, candidates: List[str], cwd: str) -> str:
+    """First module defining a function called on the failing assert line."""
+    calls = re.findall(r"(\w+)\(", "\n".join(l for l in failure.splitlines() if l.startswith(">")))
+    for name in calls:
+        for c in candidates:
+            if re.search(rf"def {name}\(", Path(cwd, c).read_text(encoding="utf-8")):
+                return c
+    return candidates[0]
 
-    diff_res = run_command("git diff", cwd=target_cwd)
-    if diff_res["exit_code"] == 0 and diff_res["stdout"].strip():
-        console.print("\n[bold cyan]── Proposed Git Diff ──[/bold cyan]")
-        console.print(Syntax(diff_res["stdout"], "diff", theme="monokai", line_numbers=True))
 
-    table = Table(title="Pending Repository Changes", border_style="cyan")
-    table.add_column("Status Flag", style="magenta")
-    table.add_column("File Path", style="white")
-    for change in git_info["modified_files"]:
-        parts = change.split(maxsplit=1)
-        flag = parts[0] if len(parts) > 1 else "?"
-        fname = parts[1] if len(parts) > 1 else change
-        table.add_row(flag, fname)
+def read_tests(cwd: str) -> str:
+    return "\n\n".join(p.read_text(encoding="utf-8") for p in sorted(Path(cwd).glob("test_*.py")))[:2000]
+
+
+def build_rewrite_prompt(target: str, src: str, failure: str = "", tests: str = "", note: str = "") -> str:
+    msg = f"{note}\n\n" if note else ""
+    msg += f"Tests (do not change):\n```python\n{tests}\n```\n\n" if tests else ""
+    msg += f"Current contents of {target}:\n```python\n{src}\n```\n"
+    if failure:
+        msg += f"\nLatest pytest failure:\n{failure}\n"
+    msg += (
+        f"\nFix the bug in {target} so the tests pass. Keep all existing function names and imports. "
+        f"Reply with ONLY the complete corrected {target} in one ```python block. No tests, no explanation."
+    )
+    return msg
+
+
+def extract_inline_tool_calls(content: str) -> List[Dict[str, Any]]:
+    """Extracts tool calls from fn_name({...}), <tool_call> JSON, or bare JSON objects."""
+    if not content:
+        return []
+    calls: List[Dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    allowed_tools = {"read_file", "patch_file", "write_file", "run_command", "list_dir", "tree_view"}
+
+    for m in re.finditer(r"\b(" + "|".join(allowed_tools) + r")\s*\(\s*\{", content):
+        fn_name = m.group(1)
+        brace_start = content.find("{", m.start())
+        try:
+            args_obj, _ = decoder.raw_decode(content, brace_start)
+            if isinstance(args_obj, dict):
+                calls.append({"name": fn_name, "arguments": args_obj})
+        except json.JSONDecodeError:
+            pass
+    if calls:
+        return calls
+
+    idx = 0
+    while idx < len(content):
+        brace = content.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(content, brace)
+            if isinstance(obj, dict) and "name" in obj and ("arguments" in obj or "parameters" in obj):
+                a = obj.get("arguments", obj.get("parameters"))
+                if isinstance(a, str):
+                    try:
+                        a = json.loads(a)
+                    except json.JSONDecodeError:
+                        a = {}
+                calls.append({"name": obj["name"], "arguments": a if isinstance(a, dict) else {}})
+            idx = end_idx
+        except json.JSONDecodeError:
+            idx = brace + 1
+    return calls
+
+
+def show_git_diff_and_checkpoint(working_dir: str) -> List[str]:
+    """Displays changed files and colorized diff for the active workspace."""
+    status_proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=working_dir,
+        capture_output=True,
+        text=True,
+    )
+    if status_proc.returncode != 0:
+        return []
+
+    changed_files = [line.strip() for line in status_proc.stdout.splitlines() if line.strip()]
+    if not changed_files:
+        return []
+
+    table = Table(title="Modified / Untracked Files (QA Checkpoint)")
+    table.add_column("Status & File", style="cyan")
+    for item in changed_files:
+        table.add_row(item)
     console.print(table)
 
-    should_pr = Confirm.ask(
-        "[bold yellow]Do you want to push these changes and create a Pull Request on GitHub?[/bold yellow]",
-        default=True
+    diff_proc = subprocess.run(
+        ["git", "diff"],
+        cwd=working_dir,
+        capture_output=True,
+        text=True,
+    )
+    if diff_proc.stdout.strip():
+        console.print(Panel(Syntax(diff_proc.stdout, "diff", theme="monokai"), title="Git Diff"))
+
+    return changed_files
+
+
+def run_coding_agent() -> None:
+    console.print(
+        Panel.fit(
+            "[bold cyan]AutoGPT Autonomous GitHub Coding Agent[/bold cyan]\n"
+            "[dim]Dynamic Tool Execution • Test-Driven Verification • PR Orchestration[/dim]"
+        )
     )
 
-    if not should_pr:
-        console.print("[blue]PR creation skipped by user. Local modifications remain staged in your workspace.[/blue]")
-        return
+    user_goal = Prompt.ask("[bold green]Enter Coding Task / Target Repo[/bold green]")
+    target_working_dir = Prompt.ask("[bold green]Enter working directory for this task[/bold green]", default=".").strip() or "."
 
-    repo_name = Prompt.ask(
-        "Enter target GitHub repository ([italic]owner/repo[/italic])",
-        default=repo_guess or "mathewgomas/matrix-ready-build-system"
-    )
+    orig_cwd = os.getcwd()
+    if Path(target_working_dir).is_dir():
+        os.chdir(target_working_dir)
+        console.print(f"[dim]Switched active workspace to: {Path.cwd()}[/dim]")
 
-    default_branch_name = f"fix/{user_goal.lower().replace(' ', '-')[:30]}"
-    target_branch = Prompt.ask("Enter branch name for this PR", default=default_branch_name)
-    base_branch = Prompt.ask("Enter base branch", default="main")
-    pr_title = Prompt.ask("Enter Pull Request Title", default=f"fix: resolve {user_goal[:50]}")
+    client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=45.0, max_retries=1)
 
-    pr_body = (
-        f"## Summary of Changes\n\n"
-        f"Autonomous fix generated by AutoGPT Coding Agent for task:\n"
-        f"> **{user_goal}**\n\n"
-        f"### Verification\n"
-        f"- Unit/Integration test suites re-executed and verified green locally.\n\n"
-        f"### Detailed Execution Notes\n"
-        f"{execution_summary[:800]}\n"
-    )
-
-    console.print(f"\n[cyan]Switching to branch '{target_branch}' and committing changes...[/cyan]")
-    run_command(f"git checkout -B {target_branch}", cwd=target_cwd)
-    run_command("git add -A", cwd=target_cwd)
-    commit_res = run_command(f'git commit -m "{pr_title}"', cwd=target_cwd)
-
-    if commit_res["exit_code"] != 0 and "nothing to commit" not in commit_res["stdout"]:
-        console.print(f"[red]Commit failed:[/red] {commit_res['stderr']}")
-        return
-
-    console.print(f"[cyan]Pushing '{target_branch}' to origin...[/cyan]")
-    push_res = run_command(f"git push -u origin {target_branch}", cwd=target_cwd)
-    if push_res["exit_code"] != 0:
-        console.print(f"[red]Failed to push branch to origin:[/red] {push_res['stderr']}")
-        return
-
-    console.print(f"[cyan]Opening Pull Request on GitHub against {repo_name} ({base_branch})...[/cyan]")
-    pr_result = create_pull_request(
-        repo_name=repo_name,
-        branch_name=target_branch,
-        title=pr_title,
-        body=pr_body,
-        base_branch=base_branch
-    )
-
-    if pr_result.get("status") == "created":
-        console.print(Panel(
-            f"[bold green]Pull Request Created Successfully![/bold green]\n\n"
-            f"PR Number: [bold]{pr_result.get('pr_number')}[/bold]\n"
-            f"URL: [link={pr_result.get('pr_url')}]{pr_result.get('pr_url')}[/link]",
-            title="[bold green]GitHub Action Complete[/bold green]",
-            border_style="green"
-        ))
-        save_memory(f"Created PR #{pr_result.get('pr_number')} for {repo_name}: {pr_result.get('pr_url')}")
-    else:
-        console.print(Panel(
-            f"[bold red]Failed to open Pull Request[/bold red]\n\n"
-            f"Details: {pr_result.get('error', 'Unknown error')}",
-            title="[bold red]PR Error[/bold red]",
-            border_style="red"
-        ))
-
-
-def run_coding_agent():
-    console.print(Panel.fit(
-        "[bold green]AutoGPT Autonomous GitHub Coding Agent[/bold green]\n"
-        "[dim]Dynamic Tool Execution • Test-Driven Verification • PR Orchestration[/dim]",
-        border_style="green"
-    ))
-
-    user_goal = console.input("[bold cyan]Enter Coding Task / Target Repo:[/] ")
-    if not user_goal.strip():
-        console.print("[red]Task description cannot be empty.[/red]")
-        return
-
-    target_working_dir = Prompt.ask("Enter working directory for this task", default=".")
+    recent_memories = load_recent_memories(limit=5)
+    memory_context = "\n".join(f"- {m.get('entry', '')}" for m in recent_memories) if recent_memories else "None"
 
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Working Directory: {target_working_dir}\nGoal: {user_goal}"}
+        {
+            "role": "user",
+            "content": (
+                f"Task: {user_goal}\n"
+                f"Working Directory: {Path.cwd()}\n"
+                f"Recent Memory Context:\n{memory_context}"
+            ),
+        },
     ]
 
-    max_turns = 15
-    turn = 0
-    tests_verified = False
-    files_read = set()
-    file_texts = {}
-    failed_reads = set()
     required_files = extract_mentioned_files(user_goal)
-    last_summary = ""
+    files_read: Set[str] = set()
+    files_modified = False
+    tests_verified = False
+    rewrite_requested = False
+    last_failure = ""
+    empty_streak = 0
+    rejection_streak = 0
+    requires_test_pass = any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))
+    max_turns = 15
 
-    while turn < max_turns:
-        turn += 1
-        console.print(f"\n[bold yellow]── Turn {turn}/{max_turns} Reasoning & Planning... ──[/bold yellow]")
-
-        try:
-            response = client.chat.completions.create(
-                model=LLM_MODEL,
-                messages=messages,
-                tools=TOOL_DEFINITIONS,
-                tool_choice="auto",
-                temperature=0.1,
-                max_tokens=512
-            )
-        except Exception as e:
-            console.print(f"[bold red]LLM Provider Error:[/bold red] {e}")
-            break
-
-        msg = response.choices[0].message
-        messages.append(msg)
-        messages = prune_messages(messages)
-
-        if msg.content:
-            console.print(Panel(msg.content, title="[dim]Agent Thoughts[/dim]", border_style="dim"))
-            last_summary += "\n" + msg.content
-
-        if not msg.tool_calls:
-            missing_files = required_files - files_read
-            if missing_files and turn < max_turns - 1:
-                console.print(f"[bold yellow]⚠ Read Guard Triggered: Missing {sorted(missing_files)}. Forcing inspection...[/bold yellow]")
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        f"STOP: You have only read {sorted(files_read)}. "
-                        f"You MUST call read_file on the remaining requested files: {sorted(missing_files)} before summarizing."
-                    )
-                })
-                continue
-
-            console.print("[bold green]Agent completed execution pipeline.[/bold green]")
-            break
-
-        for _skipped in msg.tool_calls[5:]:
-            messages.append({
-                "role": "tool",
-                "tool_call_id": _skipped.id,
-                "content": "Skipped: too many tool calls in one turn. Make at most 5."
-            })
-        for tool_call in msg.tool_calls[:5]:
-            fn_name = tool_call.function.name
-            call_id = tool_call.id
+    try:
+        for turn in range(1, max_turns + 1):
+            console.print(f"\n[bold magenta]── Turn {turn}/{max_turns} Reasoning & Planning... ──[/bold magenta]")
 
             try:
-                args = json.loads(tool_call.function.arguments)
-            except Exception:
-                args = {}
+                req_kwargs: Dict[str, Any] = {
+                    "model": LLM_MODEL,
+                    "messages": messages,
+                    "temperature": 0.35 if rejection_streak > 0 else 0.15,
+                    "max_tokens": 512,
+                    "frequency_penalty": 0.2,
+                }
+                if not rewrite_requested:
+                    req_kwargs["tools"] = TOOL_DEFINITIONS
+                    req_kwargs["tool_choice"] = "auto"
+                response = client.chat.completions.create(**req_kwargs)
+            except (APITimeoutError, APIConnectionError, APIError) as exc:
+                empty_streak += 1
+                console.print(f"[bold yellow]⚠ Ollama runner error ({empty_streak}/3): {exc}[/bold yellow]")
+                if empty_streak >= 3:
+                    console.print("[bold red]✗ Ollama failed 3 consecutive times; aborting.[/bold red]")
+                    break
+                if not rewrite_requested and requires_test_pass and not files_modified:
+                    cands = sorted(p.name for p in Path(target_working_dir).glob("*.py") if not p.name.startswith("test_"))
+                    if cands:
+                        if not last_failure:
+                            _, last_failure = run_pytest(target_working_dir)
+                        target = pick_target(last_failure, cands, target_working_dir)
+                        src = str(dispatch_tool("read_file", {"path": str(Path(target_working_dir) / target)}))
+                        rewrite_requested = True
+                        console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {target}...[/bold yellow]")
+                        messages = [
+                            {"role": "system", "content": "Output ONLY valid Python source inside a single ```python block. No prose, no tool calls."},
+                            {"role": "user", "content": build_rewrite_prompt(target, src, last_failure, read_tests(target_working_dir))},
+                        ]
+                continue
 
-            if not isinstance(args, dict):
-                args = {}
-            args.pop("tool", None)
-            if fn_name == "run_command" and "cwd" not in args:
-                args["cwd"] = target_working_dir
+            msg = response.choices[0].message
 
-            console.print(f"[bold cyan]Action:[/] [green]{fn_name}[/green]({json.dumps(args, indent=2)})")
-
-            already_read = (
-                fn_name == "read_file"
-                and args.get("path")
-                and os.path.normpath(str(args["path"])) in files_read
-            )
-            failed_before = (
-                fn_name == "read_file"
-                and args.get("path")
-                and os.path.normpath(str(args["path"])) in failed_reads
-            )
-            if failed_before:
-                result = f"{args['path']} does not exist. Do NOT retry it. Only read real files from list_dir."
-            elif already_read:
-                result = (
-                    f"You already read {args['path']}. Do NOT read it again. "
-                    "Read a different file, or answer in plain text now."
-                )
+            if not (msg.content or "").strip() and not msg.tool_calls:
+                empty_streak += 1
+                console.print(f"[bold yellow]⚠ Empty model reply ({empty_streak}/3)[/bold yellow]")
+                if empty_streak >= 3:
+                    console.print("[bold red]✗ Model returned 3 empty replies; aborting.[/bold red]")
+                    break
+                if rewrite_requested:
+                    continue
             else:
+                empty_streak = 0
+
+            assistant_record: Dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
+            if msg.tool_calls:
+                assistant_record["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                    }
+                    for tc in msg.tool_calls
+                ]
+            messages.append(assistant_record)
+
+            if msg.content:
+                console.print(Panel(msg.content.strip(), title="Agent Thoughts", border_style="blue"))
+
+            inline_calls = extract_inline_tool_calls(msg.content or "") if not msg.tool_calls else []
+
+            if not msg.tool_calls and not inline_calls:
+                missing_files = required_files - files_read
+                if missing_files and turn < max_turns - 1:
+                    console.print(f"[bold yellow]⚠ Read Guard Triggered: Auto-loading {sorted(missing_files)} into context...[/bold yellow]")
+                    loaded_snippets = []
+                    for mf in sorted(missing_files):
+                        res = dispatch_tool("read_file", {"path": mf})
+                        if isinstance(res, str) and not res.startswith("Error:"):
+                            files_read.add(mf)
+                            files_read.add(Path(mf).name)
+                            loaded_snippets.append(f"=== {mf} ===\n{res}")
+                    if loaded_snippets:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Here are the file contents you must inspect:\n\n"
+                                + "\n\n".join(loaded_snippets)
+                                + "\n\nNow apply the fix by emitting a `patch_file` or `write_file` tool call."
+                            ),
+                        })
+                    else:
+                        messages.append({
+                            "role": "user",
+                            "content": f"STOP: Call `read_file` on {sorted(missing_files)} before answering or editing.",
+                        })
+                    continue
+
+                if requires_test_pass and not tests_verified and turn < max_turns - 1:
+                    cands = sorted(p.name for p in Path(target_working_dir).glob("*.py") if not p.name.startswith("test_"))
+                    if not cands:
+                        console.print("[bold red]✗ No target Python file found.[/bold red]")
+                        break
+                    if not last_failure:
+                        _, last_failure = run_pytest(target_working_dir)
+
+                    note = ""
+                    target = pick_target(last_failure, cands, target_working_dir)
+                    path = str(Path(target_working_dir) / target)
+                    src = str(dispatch_tool("read_file", {"path": path}))
+                    code = extract_code_block(msg.content or "") if rewrite_requested else None
+
+                    if code:
+                        err = validate_rewrite(src, code)
+                        if err:
+                            rejection_streak += 1
+                            console.print(f"[bold yellow]⚠ Rejected rewrite for {target} ({rejection_streak}/3): {err}[/bold yellow]")
+                            if rejection_streak >= 3:
+                                console.print("[bold red]✗ 3 rejected rewrites; aborting.[/bold red]")
+                                break
+                            note = err
+                        else:
+                            res = dispatch_tool("write_file", {"path": path, "content": code})
+                            if str(res).startswith("Successfully"):
+                                rejection_streak = 0
+                                files_modified = True
+                                console.print(f"[bold green]✓ Applied rewrite to {target}[/bold green]")
+                                ok, last_failure = run_pytest(target_working_dir)
+                                if ok:
+                                    tests_verified = True
+                                    console.print("[bold green]✓ Verification passed: pytest exited with 0![/bold green]")
+                                    break
+                                note = f"{target} was updated but tests still fail."
+                                target = pick_target(last_failure, cands, target_working_dir)
+                                path = str(Path(target_working_dir) / target)
+                                src = str(dispatch_tool("read_file", {"path": path}))
+                            else:
+                                note = f"Write failed: {res}"
+
+                    rewrite_requested = True
+                    console.print(f"[bold yellow]⚠ Edit Guard: requesting rewrite of {target}...[/bold yellow]")
+                    messages = [
+                        {"role": "system", "content": "Output ONLY valid Python source inside a single ```python block. No prose, no tool calls."},
+                        {"role": "user", "content": build_rewrite_prompt(target, src, last_failure, read_tests(target_working_dir), note)},
+                    ]
+                    continue
+
+                console.print("[bold green]Agent completed execution pipeline.[/bold green]")
+                break
+
+            normalized_calls: List[Tuple[str, str, Any]] = []
+            if msg.tool_calls:
+                for tc in msg.tool_calls:
+                    normalized_calls.append((tc.id, tc.function.name, tc.function.arguments))
+            else:
+                for idx, ic in enumerate(inline_calls):
+                    normalized_calls.append((f"inline_{turn}_{idx}", ic["name"], ic["arguments"]))
+
+            for call_id, fn_name, raw_args in normalized_calls:
+                if isinstance(raw_args, dict):
+                    args = dict(raw_args)
+                else:
+                    try:
+                        args = json.loads(raw_args)
+                    except Exception:
+                        args = {}
+
+                if fn_name == "run_command" and "cwd" not in args:
+                    args["cwd"] = target_working_dir
+
+                console.print(f"[bold cyan]Action:[/] [green]{fn_name}[/green]({json.dumps(args, indent=2)})")
+
                 try:
                     result = dispatch_tool(fn_name, args)
                 except Exception as e:
                     result = {"error": f"Dispatcher exception on {fn_name}: {str(e)}"}
 
-            if fn_name == "read_file" and not already_read and isinstance(result, str) and not result.startswith("Error:"):
-                if args.get("path"):
-                    _key = os.path.normpath(str(args["path"]))
-                    files_read.add(_key)
-                    file_texts[_key] = outline(str(result))
+                if fn_name in ("patch_file", "write_file") and isinstance(result, str) and result.startswith("Successfully"):
+                    files_modified = True
 
-            if (fn_name == "read_file" and not already_read and not failed_before
-                    and isinstance(result, str) and result.startswith("Error:") and args.get("path")):
-                failed_reads.add(os.path.normpath(str(args["path"])))
+                if fn_name == "read_file" and isinstance(result, str) and not result.startswith("Error:"):
+                    read_target = str(args.get("path", "")).lstrip("./")
+                    if read_target:
+                        files_read.add(read_target)
+                        files_read.add(Path(read_target).name)
 
-            if fn_name == "run_command":
-                cmd = args.get("command", "")
-                if detect_test_success(cmd, result):
-                    tests_verified = True
-                    console.print(f"[bold green]✓ Verified passing test suite:[/] [italic]{cmd}[/italic]")
+                if fn_name == "run_command" and "pytest" in str(args.get("command", "")):
+                    if isinstance(result, dict) and result.get("exit_code") == 0:
+                        tests_verified = True
+                        console.print("[bold green]✓ Verification passed: pytest exited with 0![/bold green]")
+                    elif isinstance(result, dict):
+                        last_failure = (result.get("stdout", "") or result.get("stderr", ""))[-1500:]
 
-            res_str = json.dumps(result) if isinstance(result, (dict, list)) else str(result)
-            preview = res_str[:400] + ("..." if len(res_str) > 400 else "")
-            console.print(f"[bold magenta]Result:[/] {preview}")
+                result_str = json.dumps(result) if not isinstance(result, str) else result
+                preview = result_str if len(result_str) < 600 else result_str[:600] + "\n... [truncated]"
+                console.print(f"[dim]Result:[/dim] {preview}")
 
-            save_memory(f"Task: {user_goal} | Action: {fn_name} | Result: {preview}")
+                if msg.tool_calls:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": fn_name,
+                        "content": result_str,
+                    })
+                else:
+                    messages.append({
+                        "role": "user",
+                        "content": f"Tool `{fn_name}` output:\n{result_str}",
+                    })
 
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": res_str[:1500] + ("\n...[truncated]" if len(res_str) > 1500 else "")
-            })
-
-    if files_read and file_texts:
-              
-        console.print("\n[bold yellow]No summary produced. Requesting final summary...[/bold yellow]")
-        material = "\n\n".join(f"=== {n} ===\n{t}" for n, t in file_texts.items())
-        fresh = [
-            {"role": "system", "content": "You are a code reviewer. Write a clear, factual summary."},
-            {"role": "user", "content": (
-                f"Task: {user_goal}\n\nFiles:\n{material}\n\n"
-                "Write exactly one line per file, covering exactly these files: "
-                + ", ".join(file_texts) + ".\n"
-                "Example line: config.py: reads settings from environment variables.\n"
-                "Do not copy code. Do not use code blocks."
-            )},
-        ]
-        try:
-            final = client.chat.completions.create(
-                model=LLM_MODEL, messages=fresh, temperature=0.1, max_tokens=512
-            )
-            text = final.choices[0].message.content or ""
-            if text:
-                console.print(Panel(text, title="[bold green]Summary[/bold green]", border_style="green"))
-                last_summary = text
-        except Exception as e:
-            console.print(f"[bold red]Summary request failed:[/bold red] {e}")
-
-    if tests_verified:
-        handle_pull_request_flow(
-            user_goal=user_goal,
-            execution_summary=last_summary,
-            target_cwd=target_working_dir
+        save_memory(
+            f"Completed coding task: {user_goal}",
+            metadata={"working_dir": str(Path.cwd()), "tests_verified": tests_verified},
         )
-    else:
-        console.print("\n[yellow]Task loop completed without explicit passing test confirmation. PR prompt bypassed.[/yellow]")
+
+        if tests_verified:
+            changed = show_git_diff_and_checkpoint(str(Path.cwd()))
+            if changed and Confirm.ask("[bold yellow]Do you want to create a branch, commit, and open a GitHub PR?[/bold yellow]", default=False):
+                branch_name = Prompt.ask("Enter branch name", default="fix/autonomous-patch")
+                pr_title = Prompt.ask("Enter PR title", default=f"Fix: {user_goal[:60]}")
+                dispatch_tool("git_create_branch", {"branch_name": branch_name, "cwd": str(Path.cwd())})
+                dispatch_tool("git_commit_and_push", {"message": pr_title, "branch_name": branch_name, "cwd": str(Path.cwd())})
+                pr_res = dispatch_tool("github_create_pr", {"title": pr_title, "body": f"Automated fix for: {user_goal}", "head": branch_name})
+                console.print(f"[bold green]PR Result:[/bold green] {pr_res}")
+        else:
+            console.print("[bold yellow]Task loop completed without explicit passing test confirmation. PR prompt bypassed.[/bold yellow]")
+    finally:
+        os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":
