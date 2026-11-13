@@ -409,7 +409,7 @@ def run_coding_agent() -> None:
                             files_read.add(mf)
                             files_read.add(Path(mf).name)
                             loaded_snippets.append(f"=== {mf} ===\n{res}")
-                    if loaded_snippets:
+                    if loaded_snippets and not requires_test_pass:
                         messages.append({
                             "role": "user",
                             "content": (
@@ -418,12 +418,13 @@ def run_coding_agent() -> None:
                                 + "\n\nNow apply the fix by emitting a `patch_file` or `write_file` tool call."
                             ),
                         })
-                    else:
+                        continue
+                    elif not loaded_snippets:
                         messages.append({
                             "role": "user",
                             "content": f"STOP: Call `read_file` on {sorted(missing_files)} before answering or editing.",
                         })
-                    continue
+                        continue
 
                 if requires_test_pass and not tests_verified and turn < max_turns - 1:
                     cands = sorted(p.name for p in Path(target_working_dir).glob("*.py") if not p.name.startswith("test_"))

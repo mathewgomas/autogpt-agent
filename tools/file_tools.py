@@ -1,24 +1,48 @@
+import ast
 from pathlib import Path
+from typing import Dict, Any
 
-MAX_READ_BYTES = 100_000
+def validate_syntax(path: str, content: str) -> Dict[str, Any]:
+    file_path = Path(path)
+    if file_path.suffix == ".py":
+        try:
+            ast.parse(content, filename=path)
+        except SyntaxError as e:
+            return {"valid": False, "error": f"SyntaxError on line {e.lineno}: {e.msg}"}
+    return {"valid": True}
 
 def write_file(path: str, content: str) -> str:
+    check = validate_syntax(path, content)
+    if not check["valid"]:
+        return f"Rejected write: {check['error']}."
     target = Path(path)
-    if target.is_dir():
-        return f"Error: {path} is a directory, not a file path."
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    return f"Wrote {len(content)} characters to {path}"
+    return f"Successfully wrote {len(content)} characters to {path}"
 
 def read_file(path: str) -> str:
     target = Path(path)
     if not target.exists():
-        return f"Error: File {path} not found"
+        return f"Error: File '{path}' does not exist"
     if target.is_dir():
-        return f"Error: {path} is a directory. Use list_dir to see its contents."
-    data = target.read_bytes()
-    truncated = len(data) > MAX_READ_BYTES
-    text = data[:MAX_READ_BYTES].decode("utf-8", errors="replace")
-    if truncated:
-        text += f"\n...[truncated, file is {len(data)} bytes]"
-    return text
+        return f"Error: '{path}' is a directory, not a file."
+    return target.read_text(encoding="utf-8")
+
+def patch_file(path: str, target_block: str, replacement_block: str) -> str:
+    target = Path(path)
+    if not target.exists():
+        return f"Error: File '{path}' does not exist"
+    content = target.read_text(encoding="utf-8")
+    if target_block not in content:
+        return f"Error: target_block not found in '{path}'. Check exact lines with read_file first."
+    if content.count(target_block) > 1:
+        return (
+            f"Error: target_block matches {content.count(target_block)} locations in '{path}'. "
+            "Include the enclosing `def ...:` function header in `target_block` and `replacement_block` to make it unique."
+        )
+    patched = content.replace(target_block, replacement_block, 1)
+    check = validate_syntax(path, patched)
+    if not check["valid"]:
+        return f"Rejected patch: {check['error']}."
+    target.write_text(patched, encoding="utf-8")
+    return f"Successfully patched '{path}'"

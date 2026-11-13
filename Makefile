@@ -1,8 +1,11 @@
+MODEL ?= qwen2.5-coder:1.5b
+export LLM_MODEL := $(MODEL)
+
 .PHONY: help check-net check-local pull-model test benchmark benchmark-auto benchmark-multifile ci-local run clean
 
 PYTHON    := .venv/bin/python
 PYTEST    := $(PYTHON) -m pytest
-MODEL     ?= qwen2.5-coder:1.5b
+MODEL     ?= $(MODEL)
 BENCH_DIR := /tmp/benchmark_project
 
 help:
@@ -81,7 +84,7 @@ benchmark-multifile: check-local
 	@printf 'def apply_discount(price: float, discount_pct: float) -> float:\n    # Bug: subtracts raw percentage instead of proportional discount\n    return round(price - discount_pct, 2)\n' > $(MULTIFILE_DIR)/pricing.py
 	@printf 'from pricing import apply_discount\n\ndef calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n    discounted = apply_discount(price, discount_pct)\n    # Bug: ignores tax_rate completely\n    return round(discounted, 2)\n' > $(MULTIFILE_DIR)/invoice.py
 	@printf 'from pricing import apply_discount\nfrom invoice import calculate_invoice_total\n\ndef test_apply_discount():\n    assert apply_discount(200.0, 10.0) == 180.0\n\ndef test_calculate_invoice_total():\n    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n' > $(MULTIFILE_DIR)/test_billing.py
-	@git -C $(MULTIFILE_DIR) init -q && git -C $(MULTIFILE_DIR) config user.email "agent@local" && git -C $(MULTIFILE_DIR) config user.name "AutoGPT"
+	@printf '__pycache__/\n*.pyc\n' > $(MULTIFILE_DIR)/.gitignore && git -C $(MULTIFILE_DIR) init -q && git -C $(MULTIFILE_DIR) config user.email "agent@local" && git -C $(MULTIFILE_DIR) config user.name "AutoGPT"
 	@git -C $(MULTIFILE_DIR) add . && git -C $(MULTIFILE_DIR) commit -q -m "Initial buggy billing modules"
 	@echo "[2/3] Verifying baseline multi-file pytest failure capture..."
 	@$(PYTHON) -c 'import json; from tools.registry import dispatch_tool; res = dispatch_tool("run_command", {"command": "pytest", "cwd": "$(MULTIFILE_DIR)"}); assert res["exit_code"] == 1; print("  ✓ Baseline multi-file failures captured (2 failing tests)")'
