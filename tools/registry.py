@@ -1,11 +1,57 @@
 import json
 from pathlib import Path
 from tools.file_tools import read_file, write_file
+from tools.search_text import search_text
+from tools.test_discovery import detect_test_command
+from tools.repository_summary import repository_summary
 from tools.git_agent_tools import run_command, clone_repo, create_pull_request
 from tools.project_tools import tree_view
 from tools.web_search import search
 
 TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "detect_test_command",
+            "description": "Detects the test framework and returns the test command (e.g., pytest, pnpm vitest run, npm test).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "root": {"type": "string", "description": "Root directory to inspect (default '.')."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "repository_summary",
+            "description": "Returns a clean list of source, test, and config files in the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "root": {"type": "string", "description": "Root directory to summarize (default '.')."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_text",
+            "description": "Search for a text pattern across files in the repository and return matching file paths.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Text pattern to search for."},
+                    "root": {"type": "string", "description": "Root directory to search (default '.')."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -126,6 +172,22 @@ def _dispatch_tool(tool_name: str, arguments: dict):
             return {"error": "Missing 'command' parameter."}
         cwd = arguments.get("cwd") or "."
         return run_command(cmd, str(cwd))
+
+    elif tool_name == "search_text":
+        pattern = arguments.get("pattern")
+        if not pattern or not isinstance(pattern, str):
+            return {"error": "Missing or invalid 'pattern' parameter."}
+        root = str(arguments.get("root") or arguments.get("directory") or ".")
+        return search_text(pattern, root=root)
+
+    elif tool_name == "detect_test_command":
+        root = str(arguments.get("root") or ".")
+        cmd = detect_test_command(root=root)
+        return {"test_command": cmd}
+
+    elif tool_name == "repository_summary":
+        root = str(arguments.get("root") or ".")
+        return {"files": repository_summary(root=root)}
 
     return {"error": f"Unknown tool: {tool_name}"}
 

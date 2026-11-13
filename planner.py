@@ -1,37 +1,47 @@
 import json
-from openai import OpenAI
-from config import OPENAI_API_KEY, OPENAI_MODEL
+from typing import List, Optional
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+from llm import planner_llm
 
-def create_plan(goal: str) -> list[str]:
-    """Generates an ordered list of concrete, actionable tasks for a given goal."""
-    prompt = (
-        f"You are an autonomous engineering planner.\n"
-        f"Goal: {goal}\n\n"
-        f"Return ONLY a raw JSON array of concise steps. "
-        f"Example: [\"Analyze goal\", \"Write scaffold\", \"Run tests\"]"
-    )
-    
+
+DEFAULT_WORKFLOW_STEPS = [
+    "Discover test framework via detect_test_command",
+    "Run test suite via run_command and capture failures",
+    "Locate failing symbols and source files via search_text and read_file",
+    "Generate and apply minimal patch via coder_llm",
+    "Re-run tests to confirm green suite before PR review",
+]
+
+
+def plan_tasks(goal: str, repo_files: Optional[List[str]] = None) -> List[str]:
+    """Use the fast 0.5B planner_llm to decompose a coding goal into ordered steps."""
+    context = ""
+    if repo_files:
+        preview = ", ".join(repo_files[:30])
+        context = f"\nRepository files (sample): {preview}"
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a fast Planner Agent. Decompose the coding goal into 4-6 concise, "
+                "sequential execution steps using tools: detect_test_command, search_text, "
+                "read_file, run_command, write_file. Reply ONLY with a JSON array of strings."
+            ),
+        },
+        {"role": "user", "content": f"Goal: {goal}{context}"},
+    ]
+
     try:
-        response = client.chat.completions.create(
-            model=OPENAI_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-        )
-        content = response.choices[0].message.content.strip()
-        # Clean potential markdown wrapping
-        if content.startswith("```json"):
-            content = content[7:-3].strip()
-        elif content.startswith("```"):
-            content = content[3:-3].strip()
-        return json.loads(content)
-    except Exception as e:
-        print(f"[Error generating plan via LLM: {e}]. Falling back to baseline.")
-        return [
-            f"Analyze requirements for: {goal}",
-            "Initialize repository and file structure",
-            "Write core implementation",
-            "Generate test cases and run verification",
-            "Review outputs and clean up"
-        ]
+        resp = planner_llm(messages, tools=None, max_tokens=256)
+        raw = (resp.choices[0].message.content or "").strip()
+        start, end = raw.find("["), raw.rfind("]")
+        if start != -1 and end > start:
+            steps = json.loads(raw[start : end + 1])
+            cleaned = [str(s).strip() for s in steps if str(s).strip()]
+            if cleaned:
+                return cleaned[:8]
+    except Exception:
+        pass
+
+    return list(DEFAULT_WORKFLOW_STEPS)

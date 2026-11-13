@@ -235,3 +235,61 @@ def test_module_level_code_error_and_revert_file(tmp_path: Path) -> None:
     target.write_text("x = 999\n", encoding="utf-8")
     revert_file(str(tmp_path), "mod.py")
     assert target.read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_search_text_and_model_routing_config(tmp_path: Path) -> None:
+    import config
+    import llm
+    from tools.registry import dispatch_tool
+
+    (tmp_path / "app.py").write_text("def compute_tax(amount: float) -> float:\n    return amount * 0.05\n", encoding="utf-8")
+    (tmp_path / "ignored.pyc").write_bytes(b"\x00\x01")
+
+    res = dispatch_tool("search_text", {"pattern": "compute_tax", "root": str(tmp_path)})
+    assert any("app.py" in p for p in res)
+
+    miss = dispatch_tool("search_text", {"pattern": "nonexistent_symbol", "root": str(tmp_path)})
+    assert miss == []
+
+    assert hasattr(config, "FAST_MODEL")
+    assert hasattr(config, "CODER_MODEL")
+    assert hasattr(config, "REVIEW_MODEL")
+    assert callable(llm.planner_llm)
+    assert callable(llm.coder_llm)
+    assert callable(llm.review_llm)
+
+
+def test_detect_test_command_and_repository_summary(tmp_path: Path) -> None:
+    from tools.registry import dispatch_tool
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_app.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "skip.py").write_text("y = 2\n", encoding="utf-8")
+
+    det = dispatch_tool("detect_test_command", {"root": str(tmp_path)})
+    assert det == {"test_command": "pytest"}
+
+    summary = dispatch_tool("repository_summary", {"root": str(tmp_path)})
+    assert any("src/app.py" in f for f in summary["files"])
+    assert not any(".venv" in f for f in summary["files"])
+
+
+def test_planner_fallback_and_tier_constants(monkeypatch) -> None:
+    import planner
+    from config import CODER_MODEL, FAST_MODEL, REVIEW_MODEL
+
+    assert FAST_MODEL == "qwen2.5:0.5b"
+    assert CODER_MODEL == "qwen2.5-coder:1.5b"
+    assert REVIEW_MODEL == "qwen2.5-coder:7b"
+
+    # Verify graceful fallback when Ollama is offline in unit tests
+    def _offline(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(planner, "planner_llm", _offline)
+    steps = planner.plan_tasks("Fix failing pytest in billing")
+    assert len(steps) >= 4
+    assert any("detect_test_command" in s for s in steps)

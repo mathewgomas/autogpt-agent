@@ -46,3 +46,34 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
         return f"Rejected patch: {check['error']}."
     target.write_text(patched, encoding="utf-8")
     return f"Successfully patched '{path}'"
+
+
+def search_text(pattern: str, directory: str = ".", file_glob: str = "*") -> str:
+    """Searches for a regex or literal pattern across files under directory."""
+    import re
+    from pathlib import Path
+
+    root = Path(directory)
+    if not root.exists():
+        return f"Error: Directory not found: {directory}"
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = re.compile(re.escape(pattern))
+
+    skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
+    hits = []
+    for path in sorted(root.rglob(file_glob)):
+        if not path.is_file() or any(part in skip_dirs for part in path.parts):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if rx.search(line):
+                rel = path.relative_to(root)
+                hits.append(f"{rel}:{lineno}: {line.strip()}")
+                if len(hits) >= 50:
+                    return "\n".join(hits) + "\n... [truncated at 50 matches]"
+    return "\n".join(hits) if hits else f"No matches found for '{pattern}' in {directory}"

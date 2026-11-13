@@ -19,3 +19,9 @@ GITHUB_TOKEN = os.getenv(
     "GITHUB_TOKEN",
     ""
 )
+
+# Hardware-tiered model routing (CPU-optimized WSL2 profile)
+FAST_MODEL = os.getenv("FAST_MODEL", "qwen2.5:0.5b")
+CODER_MODEL = os.getenv("CODER_MODEL", os.getenv("LLM_MODEL", "qwen2.5-coder:1.5b"))
+REVIEW_MODEL = os.getenv("REVIEW_MODEL", "qwen2.5-coder:7b")
+ENABLE_DEEP_REVIEW = os.getenv("ENABLE_DEEP_REVIEW", "0").lower() in ("1", "true", "yes")

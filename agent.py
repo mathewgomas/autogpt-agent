@@ -13,7 +13,9 @@ from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
-from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
+from config import CODER_MODEL, ENABLE_DEEP_REVIEW, FAST_MODEL, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, REVIEW_MODEL
+from llm import coder_llm, planner_llm, review_llm
+from planner import plan_tasks
 from memory.memory import load_recent_memories, save_memory
 from tools.registry import TOOL_DEFINITIONS, dispatch_tool
 
@@ -34,7 +36,6 @@ def extract_mentioned_files(text: str) -> Set[str]:
     """Extracts explicit file paths mentioned in the user prompt."""
     matches = re.findall(r"\b[\w./-]+\.(?:py|js|ts|tsx|jsx|json|md|yml|yaml|toml|sh|txt)\b", text)
     return {m.lstrip("./") for m in matches}
-
 
 def extract_code_block(content: str) -> Optional[str]:
     """Extracts code from the first fenced code block."""
@@ -225,7 +226,7 @@ def extract_inline_tool_calls(content: str) -> List[Dict[str, Any]]:
         return []
     calls: List[Dict[str, Any]] = []
     decoder = json.JSONDecoder()
-    allowed_tools = {"read_file", "patch_file", "write_file", "run_command", "list_dir", "tree_view"}
+    allowed_tools = {"read_file", "patch_file", "write_file", "run_command", "list_dir", "tree_view", "search_text", "detect_test_command", "repository_summary"}
 
     for m in re.finditer(r"\b(" + "|".join(allowed_tools) + r")\s*\(\s*\{", content):
         fn_name = m.group(1)
@@ -337,7 +338,8 @@ def run_coding_agent() -> None:
     rejection_streak = 0
     last_sig = None
     repeat_streak = 0
-    requires_test_pass = any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))
+    read_only_task = any(k in user_goal.lower() for k in ("search_text", "detect_test_command", "repository_summary", "find all", "search ", "locate ", "explain", "summarize", "do not modify", "report failures only"))
+    requires_test_pass = (not read_only_task) and ((not any(user_goal.lower().strip().startswith(p) for p in ("find ", "search ", "locate ", "where ", "list ", "explain ", "summarize "))) and (any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))))
     max_turns = 15
 
     try:

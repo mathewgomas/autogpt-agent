@@ -1,18 +1,91 @@
-import requests
+import os
+from typing import Any, Dict, List, Optional
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
+from openai import OpenAI
 
-def ask(prompt: str, model: str = "qwen2.5-coder:1.5b") -> str:
-    response = requests.post(
-        OLLAMA_URL,
-        json={
-            "model": model,
-            "prompt": prompt,
-            "stream": False
-        },
-        timeout=300
+from config import CODER_MODEL, FAST_MODEL, LLM_API_KEY, LLM_BASE_URL, REVIEW_MODEL
+
+
+def _build_client(timeout: float) -> OpenAI:
+    return OpenAI(
+        base_url=LLM_BASE_URL,
+        api_key=LLM_API_KEY,
+        timeout=timeout,
+        max_retries=0,
     )
 
-    response.raise_for_status()
 
-    return response.json()["response"]
+def chat_completion(
+    model: str,
+    messages: List[Dict[str, Any]],
+    *,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    max_tokens: int = 512,
+    temperature: float = 0.15,
+    timeout: float = 120.0,
+) -> Any:
+    client = _build_client(timeout)
+    kwargs: Dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.0 if os.getenv("LLM_SEED") else temperature,
+        "max_tokens": max_tokens,
+        "frequency_penalty": 0.2,
+    }
+    if os.getenv("LLM_SEED"):
+        kwargs["seed"] = int(os.getenv("LLM_SEED"))
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = "auto"
+    return client.chat.completions.create(**kwargs)
+
+
+def planner_llm(
+    messages: List[Dict[str, Any]],
+    *,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    max_tokens: int = 384,
+) -> Any:
+    """Fast 0.5B model for repository traversal, tool selection, and task decomposition."""
+    return chat_completion(
+        FAST_MODEL,
+        messages,
+        tools=tools,
+        max_tokens=max_tokens,
+        temperature=0.1,
+        timeout=float(os.getenv("FAST_TIMEOUT", "60.0")),
+    )
+
+
+def coder_llm(
+    messages: List[Dict[str, Any]],
+    *,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    max_tokens: int = 256,
+    temperature: float = 0.15,
+) -> Any:
+    """1.5B/3B coder model for debugging, AST function rewrites, and patch generation."""
+    return chat_completion(
+        CODER_MODEL,
+        messages,
+        tools=tools,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        timeout=float(os.getenv("LLM_TIMEOUT", "180.0")),
+    )
+
+
+def review_llm(
+    messages: List[Dict[str, Any]],
+    *,
+    max_tokens: int = 512,
+) -> Any:
+    """7B deep review model reserved strictly for final post-test diff review."""
+    return chat_completion(
+        REVIEW_MODEL,
+        messages,
+        tools=None,
+        max_tokens=max_tokens,
+        temperature=0.1,
+        timeout=float(os.getenv("REVIEW_TIMEOUT", "900.0")),
+    )

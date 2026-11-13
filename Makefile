@@ -88,7 +88,7 @@ benchmark-multifile: check-local
 	@git -C $(MULTIFILE_DIR) add . && git -C $(MULTIFILE_DIR) commit -q -m "Initial buggy billing modules"
 	@echo "[2/3] Verifying baseline multi-file pytest failure capture..."
 	@$(PYTHON) -c 'import json; from tools.registry import dispatch_tool; res = dispatch_tool("run_command", {"command": "pytest", "cwd": "$(MULTIFILE_DIR)"}); assert res["exit_code"] == 1; print("  ✓ Baseline multi-file failures captured (2 failing tests)")'
-	@curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"$(MODEL)","keep_alive":"10m"}' >/dev/null || true
+	@curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"$(MODEL)","keep_alive":"30m"}' >/dev/null || true
 	@echo "[3/3] Executing autonomous agent across pricing.py and invoice.py..."
 	@printf "Run pytest in $(MULTIFILE_DIR), fix the bugs in pricing.py and invoice.py, and verify tests pass.\n$(MULTIFILE_DIR)\nn\n" | $(PYTHON) agent.py
 	@echo "[4/4] Asserting green pytest suite across both modules..."
