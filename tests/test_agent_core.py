@@ -128,4 +128,84 @@ def test_validate_rewrite_and_pick_target(tmp_path: Path) -> None:
     (tmp_path / "pricing.py").write_text("def apply_discount(p, d):\n    return p - d\n", encoding="utf-8")
     (tmp_path / "invoice.py").write_text("def calc_total(p):\n    return p\n", encoding="utf-8")
     failure = "test_billing.py:5: in test_discount\n>       assert apply_discount(200.0, 10.0) == 180.0\nE       assert 190.0 == 180.0"
-    assert pick_target(failure, ["invoice.py", "pricing.py"], str(tmp_path)) == "pricing.py"
+    assert pick_target(failure, ["invoice.py", "pricing.py"], str(tmp_path)) == ("pricing.py", "apply_discount")
+
+
+def test_apply_function_rewrite_and_failing_test_source(tmp_path: Path) -> None:
+    from agent import apply_function_rewrite, failing_test_source
+
+    src = (
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n\n"
+        "def multiply(a: int, b: int) -> int:\n"
+        "    return a + b\n"
+    )
+    # Rejects signature mismatch
+    _, sig_err = apply_function_rewrite(src, "multiply", "def multiply(a: int) -> int:\n    return a\n")
+    assert "signature" in (sig_err or "")
+
+    # Rejects identical function body
+    _, same_err = apply_function_rewrite(src, "multiply", "def multiply(a: int, b: int) -> int:\n    return a + b\n")
+    assert "logic is unchanged" in (same_err or "")
+
+    # Splices valid function while preserving add() untouched
+    patched, err = apply_function_rewrite(src, "multiply", "def multiply(a: int, b: int) -> int:\n    return a * b\n")
+    assert err is None
+    assert "def add(a: int, b: int) -> int:\n    return a + b" in (patched or "")
+    assert "return a * b" in (patched or "")
+
+    # Extracts single failing test function body
+    (tmp_path / "test_sample.py").write_text(
+        "def test_ok():\n    assert 1 == 1\n\ndef test_fail():\n    assert 2 == 3\n",
+        encoding="utf-8",
+    )
+    failure = "_____ test_fail _____\n> assert 2 == 3"
+    assert failing_test_source(str(tmp_path), failure) == "def test_fail():\n    assert 2 == 3"
+
+
+def test_stub_function() -> None:
+    from agent import stub_function
+
+    src = (
+        "def multiply(a: int, b: int) -> int:\n"
+        "    \"\"\"Multiply two integers.\"\"\"\n"
+        "    # Intentional bug\n"
+        "    return a + b\n"
+    )
+    stub = stub_function(src, "multiply")
+    assert "def multiply(a: int, b: int) -> int:" in stub
+    assert "Multiply two integers." in stub
+    assert "# TODO: write the correct body" in stub
+    assert "return a + b" not in stub
+
+
+def test_first_function_and_pick_target_where_fallback(tmp_path: Path) -> None:
+    from agent import first_function, pick_target
+
+    mod_src = "from pricing import apply_discount\n\ndef calculate_invoice_total(p, d, t):\n    return p\n"
+    assert first_function(mod_src) == "calculate_invoice_total"
+    assert first_function("X = 1\n") == ""
+
+    (tmp_path / "invoice.py").write_text(mod_src, encoding="utf-8")
+    # Even if '>' line has no direct call or is truncated, `where ... = fn(...)` still resolves the target
+    where_failure = "E       assert 180.0 == 189.0\nE        +  where 180.0 = calculate_invoice_total(200.0, 10.0, 0.05)"
+    assert pick_target(where_failure, ["invoice.py"], str(tmp_path)) == ("invoice.py", "calculate_invoice_total")
+
+
+def test_module_imports_and_function_prompt() -> None:
+    from agent import build_function_prompt, module_imports
+
+    src = "import math\nfrom pricing import apply_discount\n\ndef calc(x):\n    return x\n"
+    imps = module_imports(src)
+    assert imps == "import math\nfrom pricing import apply_discount"
+
+    prompt = build_function_prompt(
+        "invoice.py",
+        "calc",
+        "def calc(x):\n    # TODO: write the correct body",
+        "def test_calc():\n    assert calc(10) == 20",
+        "E       assert 10 == 20",
+        imports=imps,
+    )
+    assert "Available imports in invoice.py:" in prompt
+    assert "from pricing import apply_discount" in prompt

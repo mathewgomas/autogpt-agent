@@ -23,7 +23,7 @@ SYSTEM_PROMPT = """You are an Autonomous GitHub Coding Agent. You execute change
 
 Execution Rules:
 1. Read requested or failing files first using `read_file`.
-2. Fix bugs by calling `patch_file` or `write_file`. If asked for a ```python code block, reply with ONLY the complete corrected file inside a single ```python block.
+2. Fix bugs by calling `patch_file` or `write_file`. If asked for a ```python code block, reply with ONLY the complete corrected code inside a single ```python block.
 3. After modifying code, call `run_command` with {"command": "pytest"} to verify all tests pass (exit_code 0).
 """
 
@@ -75,24 +75,122 @@ def validate_rewrite(old: str, new: str) -> Optional[str]:
 
 
 def run_pytest(cwd: str) -> Tuple[bool, str]:
-    r = dispatch_tool("run_command", {"command": "pytest -x -q --tb=short", "cwd": cwd})
+    r = dispatch_tool("run_command", {"command": "pytest -x --tb=short", "cwd": cwd})
     ok = isinstance(r, dict) and r.get("exit_code") == 0
     out = r.get("stdout", "") if isinstance(r, dict) else str(r)
     return ok, out[-1500:]
 
 
-def pick_target(failure: str, candidates: List[str], cwd: str) -> str:
-    """First module defining a function called on the failing assert line."""
-    calls = re.findall(r"(\w+)\(", "\n".join(l for l in failure.splitlines() if l.startswith(">")))
-    for name in calls:
+def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
+    """(file, function) for the first function called on the failing assert or where line."""
+    asserts = "\n".join(l for l in failure.splitlines() if l.lstrip().startswith(">"))
+    skip = {"assert", "round", "len", "int", "float", "str", "sum", "abs"}
+    names = [n for n in re.findall(r"(\w+)\(", asserts) if n not in skip]
+    names += [n for n in re.findall(r"=\s*(\w+)\(", failure) if n not in skip]
+    for name in names:
         for c in candidates:
-            if re.search(rf"def {name}\(", Path(cwd, c).read_text(encoding="utf-8")):
-                return c
-    return candidates[0]
+            if re.search(rf"^def {name}\(", Path(cwd, c).read_text(encoding="utf-8"), re.M):
+                return c, name
+    return candidates[0], ""
 
 
-def read_tests(cwd: str) -> str:
-    return "\n\n".join(p.read_text(encoding="utf-8") for p in sorted(Path(cwd).glob("test_*.py")))[:2000]
+def first_function(src: str) -> str:
+    try:
+        for n in ast.parse(src).body:
+            if isinstance(n, ast.FunctionDef):
+                return n.name
+    except SyntaxError:
+        pass
+    return ""
+
+
+def find_func(src: str, name: str) -> Optional[ast.FunctionDef]:
+    for n in ast.parse(src).body:
+        if isinstance(n, ast.FunctionDef) and n.name == name:
+            return n
+    return None
+
+
+def stub_function(src: str, fn: str) -> str:
+    """Signature (+ docstring) with the buggy body removed, so the model can't copy it."""
+    node = find_func(src, fn)
+    if not node or not node.body:
+        return src
+    lines = src.splitlines()
+    first = node.body[0]
+    is_doc = (
+        isinstance(first, ast.Expr)
+        and isinstance(getattr(first, "value", None), ast.Constant)
+        and isinstance(first.value.value, str)
+    )
+    end = first.end_lineno if is_doc else first.lineno - 1
+    header = [l for l in lines[node.lineno - 1 : end] if not l.strip().startswith("#") or is_doc]
+    indent = " " * first.col_offset
+    return "\n".join(header + [f"{indent}# TODO: write the correct body"])
+
+
+def failing_test_source(cwd: str, failure: str) -> str:
+    m = re.search(r"_{3,} (test_\w+) _{3,}", failure)
+    if not m:
+        return ""
+    for p in Path(cwd).glob("test_*.py"):
+        src = p.read_text(encoding="utf-8")
+        node = find_func(src, m.group(1))
+        if node:
+            return "\n".join(src.splitlines()[node.lineno - 1 : node.end_lineno])
+    return ""
+
+
+def apply_function_rewrite(src: str, fn: str, code: str) -> Tuple[Optional[str], Optional[str]]:
+    """Splice a rewritten function into src. Returns (new_src, error)."""
+    try:
+        new_tree = ast.parse(code)
+    except SyntaxError as e:
+        return None, f"Syntax error: {e}"
+    funcs = [n for n in new_tree.body if isinstance(n, ast.FunctionDef)]
+    new_fn = next((f for f in funcs if f.name == fn), None)
+    if not new_fn:
+        return None, f"Your reply must define `{fn}`."
+    old_fn = find_func(src, fn)
+    if not old_fn:
+        return None, f"Function `{fn}` not found in target module."
+    if ast.dump(old_fn.args) != ast.dump(new_fn.args):
+        return None, f"Keep the exact signature of `{fn}`."
+    new_lines = code.splitlines()[new_fn.lineno - 1 : new_fn.end_lineno]
+    lines = src.splitlines()
+    out = "\n".join(lines[: old_fn.lineno - 1] + new_lines + lines[old_fn.end_lineno :]) + "\n"
+    if out.strip() == src.strip() or ast.dump(ast.parse(out)) == ast.dump(ast.parse(src)):
+        return None, "Your function logic is unchanged. Change the return expression."
+    try:
+        ast.parse(out)
+    except SyntaxError as e:
+        return None, f"Result does not parse: {e}"
+    return out, None
+
+
+def module_imports(src: str) -> str:
+    return "\n".join(
+        l for l in src.splitlines()
+        if l.startswith(("import ", "from "))
+    )
+
+
+def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "") -> str:
+    msg = f"{note}\n\n" if note else ""
+    if test_src:
+        msg += f"Failing test (do not change):\n```python\n{test_src}\n```\n\n"
+    msg += f"Pytest says:\n{failure[-600:]}\n\n"
+    if imports:
+        msg += f"Available imports in {target}:\n```python\n{imports}\n```\n\n"
+    msg += f"Current `{fn}` in {target} (body removed, it was wrong):\n```python\n{fn_src}\n```\n\n"
+    m = re.search(r">\s+assert (.+)", failure)
+    if m:
+        msg += f"The test asserts: {m.group(1)}. "
+    msg += (
+        f"Write the complete `{fn}` with a correct body so the test passes. Keep the same name and signature. "
+        f"Reply with just that one function in a ```python block. No imports, no tests, no explanation."
+    )
+    return msg
 
 
 def build_rewrite_prompt(target: str, src: str, failure: str = "", tests: str = "", note: str = "") -> str:
@@ -253,13 +351,20 @@ def run_coding_agent() -> None:
                     if cands:
                         if not last_failure:
                             _, last_failure = run_pytest(target_working_dir)
-                        target = pick_target(last_failure, cands, target_working_dir)
+                        target, fn = pick_target(last_failure, cands, target_working_dir)
                         src = str(dispatch_tool("read_file", {"path": str(Path(target_working_dir) / target)}))
                         rewrite_requested = True
-                        console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {target}...[/bold yellow]")
+                        fnode = find_func(src, fn) if fn else None
+                        fn_src = stub_function(src, fn) if fnode else src
+                        console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
+                        prompt_text = (
+                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src))
+                            if fn
+                            else build_rewrite_prompt(target, src, last_failure)
+                        )
                         messages = [
                             {"role": "system", "content": "Output ONLY valid Python source inside a single ```python block. No prose, no tool calls."},
-                            {"role": "user", "content": build_rewrite_prompt(target, src, last_failure, read_tests(target_working_dir))},
+                            {"role": "user", "content": prompt_text},
                         ]
                 continue
 
@@ -328,45 +433,68 @@ def run_coding_agent() -> None:
                     if not last_failure:
                         _, last_failure = run_pytest(target_working_dir)
 
-                    note = ""
-                    target = pick_target(last_failure, cands, target_working_dir)
+                    target, fn = pick_target(last_failure, cands, target_working_dir)
                     path = str(Path(target_working_dir) / target)
                     src = str(dispatch_tool("read_file", {"path": path}))
+                    fn = fn or first_function(src)
                     code = extract_code_block(msg.content or "") if rewrite_requested else None
+                    note = ""
 
                     if code:
-                        err = validate_rewrite(src, code)
-                        if err:
+                        if fn:
+                            new_src, err = apply_function_rewrite(src, fn, code)
+                        else:
+                            err = validate_rewrite(src, code)
+                            new_src = code if not err else None
+
+                        if err or not new_src:
                             rejection_streak += 1
-                            console.print(f"[bold yellow]⚠ Rejected rewrite for {target} ({rejection_streak}/3): {err}[/bold yellow]")
+                            console.print(f"[bold yellow]⚠ Rejected rewrite of {fn or target} ({rejection_streak}/3): {err}[/bold yellow]")
                             if rejection_streak >= 3:
                                 console.print("[bold red]✗ 3 rejected rewrites; aborting.[/bold red]")
                                 break
-                            note = err
+                            note = (err or "Rewrite rejected.") + f"\nThis attempt is WRONG, do not repeat it:\n```python\n{code}\n```"
                         else:
-                            res = dispatch_tool("write_file", {"path": path, "content": code})
+                            res = dispatch_tool("write_file", {"path": path, "content": new_src})
                             if str(res).startswith("Successfully"):
                                 rejection_streak = 0
                                 files_modified = True
-                                console.print(f"[bold green]✓ Applied rewrite to {target}[/bold green]")
+                                console.print(f"[bold green]✓ Applied rewrite of {fn or target} in {target}[/bold green]")
                                 ok, last_failure = run_pytest(target_working_dir)
                                 if ok:
                                     tests_verified = True
                                     console.print("[bold green]✓ Verification passed: pytest exited with 0![/bold green]")
                                     break
-                                note = f"{target} was updated but tests still fail."
-                                target = pick_target(last_failure, cands, target_working_dir)
+                                target, fn = pick_target(last_failure, cands, target_working_dir)
                                 path = str(Path(target_working_dir) / target)
                                 src = str(dispatch_tool("read_file", {"path": path}))
+                                fn = fn or first_function(src)
+                                note = "Previous fix applied; tests still fail."
                             else:
                                 note = f"Write failed: {res}"
 
                     rewrite_requested = True
-                    console.print(f"[bold yellow]⚠ Edit Guard: requesting rewrite of {target}...[/bold yellow]")
+                    fnode = find_func(src, fn) if fn else None
+                    fn_src = stub_function(src, fn) if fnode else src
+                    console.print(f"[bold yellow]⚠ Edit Guard: requesting rewrite of {fn or target}...[/bold yellow]")
+                    prompt_text = (
+                        build_function_prompt(
+                            target,
+                            fn,
+                            fn_src,
+                            failing_test_source(target_working_dir, last_failure),
+                            last_failure,
+                            note,
+                            imports=module_imports(src),
+                        )
+                        if fn
+                        else build_rewrite_prompt(target, src, last_failure, "", note)
+                    )
                     messages = [
                         {"role": "system", "content": "Output ONLY valid Python source inside a single ```python block. No prose, no tool calls."},
-                        {"role": "user", "content": build_rewrite_prompt(target, src, last_failure, read_tests(target_working_dir), note)},
+                        {"role": "user", "content": prompt_text},
                     ]
+                    console.print(Panel(messages[-1]["content"], title=f"Edit Guard Prompt ({target}::{fn or 'module'})", border_style="yellow"))
                     continue
 
                 console.print("[bold green]Agent completed execution pipeline.[/bold green]")
