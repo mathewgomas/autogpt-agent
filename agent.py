@@ -27,6 +27,14 @@ Execution Rules:
 1. Read requested or failing files first using `read_file`.
 2. Fix bugs by calling `patch_file` or `write_file`. If asked for a ```python code block, reply with ONLY the complete corrected code inside a single ```python block.
 3. After modifying code, call `run_command` with {"command": "pytest"} to verify all tests pass (exit_code 0).
+Unit Handling Rules:
+- Percentage-style variables (e.g., discount_pct=10.0, discount_pct=15.0): 10.0 means 10%. Convert using x / 100 (10.0 -> 0.10, 15.0 -> 0.15).
+- Fraction-style variables (e.g., tax_rate=0.05, tax_rate=0.07): already represent a decimal fraction (5%, 7%). Do NOT divide by 100 (0.05 -> 0.05, 0.07 -> 0.07).
+- Never add imports for modules you have not verified through read_file, tree_view, or search_text. If unsure, do not invent imports.
+
+Cross-File Dependency Rule:
+- When one module or test passes and another still fails, inspect all functions involved in the failing traceback across every module. Do not stop after fixing one file.
+- If pytest shows `test_<symbol>` failing (e.g., `test_calculate_invoice_total`), you must inspect `<symbol>` (e.g., `calculate_invoice_total`) and any imported functions it calls.
 """
 
 FENCE_RE = re.compile(r"```[\w.]*[ \t]*\n(.*?)```", re.S)
@@ -81,6 +89,34 @@ def module_level_code_error(src: str) -> Optional[str]:
             isinstance(n, ast.Expr) and isinstance(getattr(n, "value", None), ast.Constant)
         ):
             return "Do not add module-level assert or call statements. Only function bodies may change."
+    return None
+
+
+def validate_new_imports(old_src: str, new_src: str, cwd: str) -> Optional[str]:
+    """Rejects newly introduced imports whose target module does not exist locally or in Python."""
+    import importlib.util
+    import sys
+
+    def _imported_roots(src: str) -> Set[str]:
+        roots: Set[str] = set()
+        for node in ast.walk(ast.parse(src)):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    roots.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                roots.add(node.module.split(".")[0])
+        return roots
+
+    added = sorted(_imported_roots(new_src) - _imported_roots(old_src))
+    for mod in added:
+        if mod in getattr(sys, "stdlib_module_names", set()):
+            continue
+        root = Path(cwd)
+        if (root / f"{mod}.py").exists() or (root / mod / "__init__.py").exists():
+            continue
+        if importlib.util.find_spec(mod) is not None:
+            continue
+        return f"Hallucinated import '{mod}': module does not exist in {cwd} or Python environment."
     return None
 
 
@@ -331,6 +367,10 @@ def run_coding_agent() -> None:
     files_read: Set[str] = set()
     files_modified = False
     files_modified_set: Set[str] = set()
+    needs_test_verification = False
+    last_failure_sig: Optional[Tuple[int, str]] = None
+    same_failure_count = 0
+    required_files = extract_mentioned_files(user_goal)
     tests_verified = False
     rewrite_requested = False
     last_failure = ""
@@ -340,7 +380,7 @@ def run_coding_agent() -> None:
     repeat_streak = 0
     read_only_task = any(k in user_goal.lower() for k in ("search_text", "detect_test_command", "repository_summary", "find all", "search ", "locate ", "explain", "summarize", "do not modify", "report failures only"))
     requires_test_pass = (not read_only_task) and ((not any(user_goal.lower().strip().startswith(p) for p in ("find ", "search ", "locate ", "where ", "list ", "explain ", "summarize "))) and (any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))))
-    max_turns = 15
+    max_turns = 30
 
     try:
         for turn in range(1, max_turns + 1):
@@ -465,6 +505,8 @@ def run_coding_agent() -> None:
                         else:
                             err = validate_rewrite(src, code)
                             new_src = code if not err else None
+                        if not err and new_src:
+                            err = validate_new_imports(src, new_src, target_working_dir)
 
                         if err or not new_src:
                             rejection_streak += 1
@@ -590,6 +632,7 @@ def run_coding_agent() -> None:
                         files_read.add(Path(read_target).name)
 
                 if fn_name == "run_command" and "pytest" in str(args.get("command", "")):
+                    needs_test_verification = False
                     if isinstance(result, dict) and result.get("exit_code") == 0:
                         tests_verified = True
                         console.print("[bold green]✓ Verification passed: pytest exited with 0![/bold green]")
@@ -620,6 +663,9 @@ def run_coding_agent() -> None:
                     })
 
             if tests_verified:
+                break
+            if same_failure_count >= 5:
+                console.print("[bold red]✗ Identical pytest failure repeated 5 times; aborting loop.[/bold red]")
                 break
 
         save_memory(

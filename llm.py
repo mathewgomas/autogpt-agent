@@ -28,12 +28,13 @@ def chat_completion(
     kwargs: Dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": 0.0 if os.getenv("LLM_SEED") else temperature,
+        "temperature": 0 if (os.getenv("SEED") or os.getenv("LLM_SEED")) else temperature,
         "max_tokens": max_tokens,
         "frequency_penalty": 0.2,
     }
-    if os.getenv("LLM_SEED"):
-        kwargs["seed"] = int(os.getenv("LLM_SEED"))
+    seed_val = os.getenv("SEED") or os.getenv("LLM_SEED")
+    if seed_val is not None and seed_val != "":
+        kwargs["seed"] = int(seed_val)
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
