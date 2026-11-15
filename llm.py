@@ -31,6 +31,11 @@ def chat_completion(
         "temperature": 0 if (os.getenv("SEED") or os.getenv("LLM_SEED")) else temperature,
         "max_tokens": max_tokens,
         "frequency_penalty": 0.2,
+        "extra_body": {
+            "options": {
+                "num_ctx": 8192
+            }
+        },
     }
     seed_val = os.getenv("SEED") or os.getenv("LLM_SEED")
     if seed_val is not None and seed_val != "":

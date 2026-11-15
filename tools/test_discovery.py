@@ -1,24 +1,18 @@
 from pathlib import Path
-from typing import Optional
+from typing import Dict
 
 
-def detect_test_command(root: str = ".") -> Optional[str]:
-    """Detects the primary test runner command for a repository."""
-    skip_parts = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
-    names = {
-        p.name
-        for p in Path(root).rglob("*")
-        if not any(part in skip_parts for part in p.parts)
-    }
+def detect_test_command(root: str = ".") -> Dict[str, str]:
+    """Deterministically returns `python -m pytest` so the repository root is always on sys.path."""
+    repo = Path(root).resolve()
+    venv_python = repo / ".venv" / "bin" / "python"
+    py_bin = str(venv_python) if venv_python.exists() else "python"
+    pytest_cmd = f"{py_bin} -m pytest"
 
-    if "vitest.config.ts" in names or "vitest.config.js" in names:
-        return "pnpm vitest run"
-    if "pytest.ini" in names or any(n.startswith("test_") and n.endswith(".py") for n in names):
-        return "pytest"
-    if "pyproject.toml" in names:
-        pyproject = Path(root) / "pyproject.toml"
-        if pyproject.exists() and "pytest" in pyproject.read_text(encoding="utf-8", errors="ignore"):
-            return "pytest"
-    if "package.json" in names:
-        return "npm test"
-    return None
+    if (repo / "pytest.ini").exists() or (repo / "pyproject.toml").exists() or (repo / "tests").is_dir():
+        return {"framework": "pytest", "command": pytest_cmd}
+    if any(repo.glob("test_*.py")) or any(repo.glob("*_test.py")):
+        return {"framework": "pytest", "command": pytest_cmd}
+    if (repo / "package.json").exists():
+        return {"framework": "node", "command": "npm test"}
+    return {"framework": "pytest", "command": pytest_cmd}

@@ -270,7 +270,8 @@ def test_detect_test_command_and_repository_summary(tmp_path: Path) -> None:
     (tmp_path / ".venv" / "skip.py").write_text("y = 2\n", encoding="utf-8")
 
     det = dispatch_tool("detect_test_command", {"root": str(tmp_path)})
-    assert det == {"test_command": "pytest"}
+    assert det["test_command"]["framework"] == "pytest"
+    assert det["test_command"]["command"].endswith("pytest")
 
     summary = dispatch_tool("repository_summary", {"root": str(tmp_path)})
     assert any("src/app.py" in f for f in summary["files"])
@@ -293,3 +294,102 @@ def test_planner_fallback_and_tier_constants(monkeypatch) -> None:
     steps = planner.plan_tasks("Fix failing pytest in billing")
     assert len(steps) >= 4
     assert any("detect_test_command" in s for s in steps)
+
+
+def test_index_python_file_and_digest() -> None:
+    from tools.code_index import format_repo_digest, index_python_file
+
+    info = index_python_file("config.py")
+    assert "FAST_MODEL" in info["constants"]
+    assert "CODER_MODEL" in info["constants"]
+
+    digest = format_repo_digest(["config.py", "planner.py"])
+    assert "plan_tasks" in digest
+    assert "FAST_MODEL" in digest
+
+
+def test_reject_cross_domain_patch() -> None:
+    from agent import validate_patch_relevance
+
+    rate_limiter_src = (
+        "class SlidingWindowLimiter:\n"
+        "    def allow(self, now: float) -> bool:\n"
+        "        return True\n"
+    )
+    hallucinated_invoice_patch = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    return price * (1 - discount_pct / 100) * (1 + tax_rate)\n"
+    )
+    err = validate_patch_relevance(rate_limiter_src, hallucinated_invoice_patch, "Fix SlidingWindowLimiter.allow")
+    assert err is not None
+    assert "SlidingWindowLimiter" in err or "unknown symbol" in err
+
+
+def test_reject_unknown_top_level_symbol_in_patch() -> None:
+    from agent import validate_patch_relevance
+
+    rate_limiter_src = (
+        "class SlidingWindowLimiter:\n"
+        "    def allow(self, now: float) -> bool:\n"
+        "        return True\n"
+    )
+    mixed_patch = rate_limiter_src + "\ndef calculate_invoice_total(x: float) -> float:\n    return x\n"
+    err = validate_patch_relevance(rate_limiter_src, mixed_patch, "Fix SlidingWindowLimiter.allow")
+    assert err == "Patch introduces unknown symbol calculate_invoice_total"
+
+
+def test_patch_must_run_pytest_before_success_and_requires_tests_verified() -> None:
+    from pathlib import Path
+
+    source = Path("agent.py").read_text(encoding="utf-8")
+    assert "Post-Patch Verification Guard:" in source
+    assert "requires_test_pass = True" in source
+    assert "tests_verified = False" in source
+    assert "validate_patch_relevance" in source
+
+
+def test_agent_cannot_claim_success_without_green_pytest() -> None:
+    from agent import is_valid_pytest_pass
+
+    usage_error_result = {
+        "exit_code": 4,
+        "stdout": "",
+        "stderr": "ERROR: usage: pytest [options] [file_or_dir]\npytest: error: unrecognized arguments: --allow-in-app",
+    }
+    tests_verified = is_valid_pytest_pass(usage_error_result)
+    last_pytest_exit_code = usage_error_result["exit_code"]
+    requires_test_pass = True
+    agent_completed = bool(tests_verified and last_pytest_exit_code == 0) if requires_test_pass else True
+
+    assert tests_verified is False
+    assert agent_completed is False
+
+
+def test_detect_test_command_returns_plain_pytest(tmp_path: Path) -> None:
+    from tools.test_discovery import detect_test_command
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_sample.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    res = detect_test_command(str(tmp_path))
+    assert res["framework"] == "pytest"
+    assert res["command"].endswith("pytest")
+    assert "pytest -m" not in res["command"] and "--allow-in-app" not in res["command"]
+
+
+def test_classify_goal_prioritizes_repair_over_inspection() -> None:
+    from agent import classify_goal
+
+    mixed_goal = (
+        "Inspect repository, detect tests, run pytest, explain failures, "
+        "apply the minimal patch to fix SlidingWindowLimiter.allow, and verify pytest passes."
+    )
+    assert classify_goal(mixed_goal) == "repair"
+    assert classify_goal("Summarize architecture of agent.py and planner.py") == "architecture"
+    assert classify_goal("Review repository style without changes") == "review"
+
+
+def test_repair_requires_patch_and_verified_green_before_completion() -> None:
+    source = Path("agent.py").read_text(encoding="utf-8")
+    assert "You described a fix but did not execute it. Use write_file or patch_file." in source
+    assert "You have not yet produced a verified fix. Continue using tools. Do not summarize." in source
+    assert "tests_verified and last_pytest_exit_code == 0" in source

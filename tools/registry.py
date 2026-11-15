@@ -4,11 +4,27 @@ from tools.file_tools import read_file, write_file
 from tools.search_text import search_text
 from tools.test_discovery import detect_test_command
 from tools.repository_summary import repository_summary
+from tools.code_index import index_python_file
 from tools.git_agent_tools import run_command, clone_repo, create_pull_request
 from tools.project_tools import tree_view
 from tools.web_search import search
+from tools.git_workflow import git_branch, git_commit, git_diff, git_status
 
 TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "index_python_file",
+            "description": "Extracts top-level classes, function signatures, uppercase constants, and imports from a Python file using AST.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the Python file to index."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -123,7 +139,72 @@ TOOL_DEFINITIONS = [
                 "required": ["command"]
             }
         }
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_status",
+            "description": "Inspect current Git branch and working tree status in the target repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cwd": {"type": "string", "description": "Target repository directory."},
+                    "short": {"type": "boolean", "description": "Use short porcelain format (default true)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_diff",
+            "description": "Show unified Git diff for unstaged or staged changes in the target repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cwd": {"type": "string", "description": "Target repository directory."},
+                    "path": {"type": "string", "description": "Optional relative file path filter."},
+                    "staged": {"type": "boolean", "description": "Inspect staged changes (--staged) when true."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_branch",
+            "description": "List branches or create/checkout a branch in the target repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cwd": {"type": "string", "description": "Target repository directory."},
+                    "name": {"type": "string", "description": "Branch name to create or switch to; omit to list branches."},
+                    "checkout": {"type": "boolean", "description": "Checkout the branch immediately (default true)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_commit",
+            "description": "Stage files and create a Git commit in the target repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string", "description": "Commit message."},
+                    "cwd": {"type": "string", "description": "Target repository directory."},
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Specific relative paths to stage; stages all when omitted and stage_all=true.",
+                    },
+                    "stage_all": {"type": "boolean", "description": "Stage all changes with git add -A (default true)."},
+                },
+                "required": ["message"],
+            },
+        },
+    },
 ]
 
 def list_dir(path: str = ".") -> dict:
@@ -188,6 +269,27 @@ def _dispatch_tool(tool_name: str, arguments: dict):
     elif tool_name == "repository_summary":
         root = str(arguments.get("root") or ".")
         return {"files": repository_summary(root=root)}
+
+    elif tool_name == "index_python_file":
+        path = str(arguments.get("path") or "")
+        return index_python_file(path)
+
+    elif tool_name == "git_status":
+        return git_status(cwd=arguments.get("cwd"), short=bool(arguments.get("short", True)))
+
+    elif tool_name == "git_diff":
+        return git_diff(cwd=arguments.get("cwd"), path=arguments.get("path"), staged=bool(arguments.get("staged", False)))
+
+    elif tool_name == "git_branch":
+        return git_branch(cwd=arguments.get("cwd"), name=arguments.get("name"), checkout=bool(arguments.get("checkout", True)))
+
+    elif tool_name == "git_commit":
+        return git_commit(
+            message=str(arguments.get("message") or ""),
+            cwd=arguments.get("cwd"),
+            files=arguments.get("files"),
+            stage_all=bool(arguments.get("stage_all", True)),
+        )
 
     return {"error": f"Unknown tool: {tool_name}"}
 
