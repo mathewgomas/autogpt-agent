@@ -1,6 +1,8 @@
 import ast
 import json
 import os
+import time
+import shutil
 import re
 import subprocess
 import textwrap
@@ -1748,6 +1750,9 @@ def run_coding_agent() -> None:
                     ]
                     continue
 
+            if files_modified and tests_verified:
+                break
+
             if same_failure_count >= 5:
                 console.print("[bold red]✗ Identical pytest failure repeated 5 times; aborting loop.[/bold red]")
                 break
@@ -1759,17 +1764,59 @@ def run_coding_agent() -> None:
 
         if tests_verified:
             changed = show_git_diff_and_checkpoint(target_working_dir)
+            status_res = dispatch_tool("git_status", {"cwd": target_working_dir, "short": True})
+            changed_entries = status_res.get("changed_files", []) if status_res.get("ok") else []
             try:
-                want_pr = bool(changed) and sys.stdin.isatty() and Confirm.ask("[bold yellow]Do you want to create a branch, commit, and open a GitHub PR?[/bold yellow]", default=False)
+                want_pr = (
+                    bool(changed_entries)
+                    and sys.stdin.isatty()
+                    and Confirm.ask(
+                        "[bold yellow]Do you want to create a branch, commit, and open a GitHub PR?[/bold yellow]",
+                        default=False,
+                    )
+                )
             except EOFError:
                 want_pr = False
+
             if want_pr:
-                branch_name = Prompt.ask("Enter branch name", default="fix/autonomous-patch")
-                pr_title = Prompt.ask("Enter PR title", default=f"Fix: {user_goal[:60]}")
-                dispatch_tool("git_create_branch", {"branch_name": branch_name, "cwd": target_working_dir})
-                dispatch_tool("git_commit_and_push", {"message": pr_title, "branch_name": branch_name, "cwd": target_working_dir})
-                pr_res = dispatch_tool("github_create_pr", {"title": pr_title, "body": f"Automated fix for: {user_goal}", "head": branch_name})
-                console.print(f"[bold green]PR Result:[/bold green] {pr_res}")
+                diff_res = dispatch_tool("git_diff", {"cwd": target_working_dir})
+                diff_preview = (diff_res.get("diff") or "")[:4000]
+                if diff_preview:
+                    console.print(Panel(diff_preview, title="Staged Repair Diff Preview", border_style="cyan"))
+
+                default_branch = f"fix/autonomous-repair-{int(time.time())}"
+                branch_name = Prompt.ask(
+                    "[bold green]Branch name[/bold green]",
+                    default=default_branch,
+                ).strip() or default_branch
+                branch_res = dispatch_tool(
+                    "git_branch",
+                    {"cwd": target_working_dir, "name": branch_name, "checkout": True},
+                )
+                if not branch_res.get("ok"):
+                    console.print(f"[bold red]✗ Failed to create/checkout branch: {branch_res.get('error')}[/bold red]")
+                else:
+                    default_msg = f"fix: {user_goal[:60].strip()}"
+                    commit_msg = Prompt.ask(
+                        "[bold green]Commit message[/bold green]",
+                        default=default_msg,
+                    ).strip() or default_msg
+                    commit_res = dispatch_tool(
+                        "git_commit",
+                        {"cwd": target_working_dir, "message": commit_msg, "stage_all": True},
+                    )
+                    if commit_res.get("ok"):
+                        console.print(
+                            f"[bold green]✓ Committed {commit_res.get('commit')} on branch {branch_name}[/bold green]"
+                        )
+                        if shutil.which("gh"):
+                            run_command(f"git push -u origin {branch_name}", target_working_dir)
+                            run_command(
+                                f'gh pr create --title "{commit_msg}" --body "Automated test-verified repair."',
+                                target_working_dir,
+                            )
+                    else:
+                        console.print(f"[bold red]✗ Commit failed: {commit_res.get('error')}[/bold red]")
         else:
             console.print("[bold yellow]Task loop completed without explicit passing test confirmation. PR prompt bypassed.[/bold yellow]")
     finally:
