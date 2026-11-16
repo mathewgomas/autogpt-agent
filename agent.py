@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import textwrap
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -205,6 +206,41 @@ def validate_patch_relevance(old_src: str, new_src: str, user_goal: str = "") ->
     return None
 
 
+def validate_full_file_replacement(
+    old_src: str,
+    new_src: str,
+    user_goal: str = "",
+) -> Optional[str]:
+    """Validate a complete Python-file replacement before it can be written."""
+    if not new_src.strip():
+        return "Rejected empty Python file replacement."
+
+    try:
+        ast.parse(new_src)
+    except SyntaxError as exc:
+        return f"Invalid Python replacement: {exc}"
+
+    if re.search(r"^\s*\.\.\.\s*$", new_src, re.M):
+        return "Incomplete Python replacement: remove all '...' placeholders."
+
+    module_error = module_level_code_error(new_src)
+    if module_error:
+        return module_error
+
+    if old_src.strip():
+        structure_error = validate_rewrite(old_src, new_src)
+        if structure_error:
+            return f"Unsafe full-file replacement: {structure_error}"
+
+        relevance_error = validate_patch_relevance(
+            old_src, new_src, user_goal
+        )
+        if relevance_error:
+            return relevance_error
+
+    return None
+
+
 def canonical_source(text: str) -> str:
     return (
         text.replace("&gt;", ">")
@@ -232,6 +268,18 @@ def same_python(a: str, b: str) -> bool:
         return ast.dump(tree_a) == ast.dump(tree_b)
     except SyntaxError:
         return False
+
+
+def is_regurgitated_schema(args: Any) -> Optional[str]:
+    """Detect when a small model copies OpenAI JSON Schema property definitions as tool arguments."""
+    if not isinstance(args, dict):
+        return None
+    for key, val in args.items():
+        if isinstance(val, dict) and (
+            "type" in val or "description" in val or "properties" in val
+        ):
+            return key
+    return None
 
 
 def salvage_unified_diff(src: str, reply: str) -> str | None:
@@ -373,17 +421,52 @@ def run_pytest(cwd: str) -> Tuple[bool, str]:
     return ok, out
 
 
+def project_python_files(cwd: str) -> List[Path]:
+    """Return project Python files, excluding generated and environment directories."""
+    root = Path(cwd)
+    ignored = {".git", ".venv", "venv", "__pycache__", "node_modules"}
+    return sorted(
+        p for p in root.rglob("*.py")
+        if not any(part in ignored for part in p.relative_to(root).parts)
+    )
+
+
+def is_test_file(path: Path) -> bool:
+    """Identify pytest test modules and configuration files."""
+    parts = {part.lower() for part in path.parts}
+    name = path.name.lower()
+    return (
+        "tests" in parts
+        or "test" in parts
+        or name == "conftest.py"
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
 def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
-    """(file, function) for the first function called on the failing assert or where line."""
+    """Find the file and function or method called by the failing assertion."""
     asserts = "\n".join(l for l in failure.splitlines() if l.lstrip().startswith(">"))
     skip = {"assert", "round", "len", "int", "float", "str", "sum", "abs"}
     names = [n for n in re.findall(r"(\w+)\(", asserts) if n not in skip]
     names += [n for n in re.findall(r"=\s*(\w+)\(", failure) if n not in skip]
+
     for name in names:
-        for c in candidates:
-            if re.search(rf"^def {name}\(", Path(cwd, c).read_text(encoding="utf-8"), re.M):
-                return c, name
-    return candidates[0], ""
+        for candidate in candidates:
+            try:
+                source = Path(cwd, candidate).read_text(encoding="utf-8")
+                tree = ast.parse(source)
+            except (OSError, SyntaxError, UnicodeDecodeError):
+                continue
+
+            if any(
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name
+                for node in ast.walk(tree)
+            ):
+                return candidate, name
+
+    return (candidates[0], "") if candidates else ("", "")
 
 
 def first_function(src: str) -> str:
@@ -397,9 +480,16 @@ def first_function(src: str) -> str:
 
 
 def find_func(src: str, name: str) -> Optional[ast.FunctionDef]:
-    for n in ast.parse(src).body:
-        if isinstance(n, ast.FunctionDef) and n.name == name:
-            return n
+    """Find a top-level function or a class method by name."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == name:
+                return node
     return None
 
 
@@ -421,42 +511,148 @@ def stub_function(src: str, fn: str) -> str:
     return "\n".join(header + [f"{indent}# TODO: write the correct body"])
 
 
+def enclosing_class_context(src: str, fn: str) -> str:
+    """Return the enclosing class header and constructor, excluding the target method."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return ""
+
+    target = find_func(src, fn)
+    if target is None:
+        return ""
+
+    lines = src.splitlines()
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+
+        methods = [
+            child for child in node.body
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+
+        if not any(
+            child.name == fn and child.lineno == target.lineno
+            for child in methods
+        ):
+            continue
+
+        first_body_line = min(child.lineno for child in node.body)
+        sections = [
+            "\n".join(lines[node.lineno - 1:first_body_line - 1])
+        ]
+
+        for child in methods:
+            if child.name == "__init__":
+                sections.append(
+                    "\n".join(lines[child.lineno - 1:child.end_lineno])
+                )
+                break
+
+        return "\n\n".join(section for section in sections if section)
+
+    return ""
+
+
+
 def failing_test_source(cwd: str, failure: str) -> str:
     m = re.search(r"_{3,} (test_\w+) _{3,}", failure)
     if not m:
         return ""
-    for p in Path(cwd).glob("test_*.py"):
-        src = p.read_text(encoding="utf-8")
+    for p in project_python_files(cwd):
+        if not is_test_file(p):
+            continue
+        try:
+            src = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
         node = find_func(src, m.group(1))
         if node:
             return "\n".join(src.splitlines()[node.lineno - 1 : node.end_lineno])
     return ""
 
 
-def apply_function_rewrite(src: str, fn: str, code: str) -> Tuple[Optional[str], Optional[str]]:
-    """Splice a rewritten function into src. Returns (new_src, error)."""
+def apply_function_rewrite(
+    src: str, fn: str, code: str
+) -> Tuple[Optional[str], Optional[str]]:
+    """Replace one existing top-level function or class method."""
     try:
-        new_tree = ast.parse(code)
-    except SyntaxError as e:
-        return None, f"Syntax error: {e}"
-    funcs = [n for n in new_tree.body if isinstance(n, ast.FunctionDef)]
-    new_fn = next((f for f in funcs if f.name == fn), None)
-    if not new_fn:
-        return None, f"Your reply must define `{fn}`."
+        old_tree = ast.parse(src)
+        normalized_code = textwrap.dedent(code).strip('\n')
+        new_tree = ast.parse(normalized_code)
+    except SyntaxError as exc:
+        return None, f"Syntax error: {exc}"
+
     old_fn = find_func(src, fn)
-    if not old_fn:
-        return None, f"Function `{fn}` not found in target module."
+    if old_fn is None:
+        return None, f"Function or method `{fn}` not found."
+
+    new_fn = next(
+        (
+            node for node in ast.walk(new_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == fn
+        ),
+        None,
+    )
+    if new_fn is None:
+        return None, f"Your reply must define `{fn}`."
+
+    if type(old_fn) is not type(new_fn):
+        return None, f"Keep the original function type for `{fn}`."
+
     if ast.dump(old_fn.args) != ast.dump(new_fn.args):
         return None, f"Keep the exact signature of `{fn}`."
-    new_lines = code.splitlines()[new_fn.lineno - 1 : new_fn.end_lineno]
-    lines = src.splitlines()
-    out = "\n".join(lines[: old_fn.lineno - 1] + new_lines + lines[old_fn.end_lineno :]) + "\n"
-    if out.strip() == src.strip() or ast.dump(ast.parse(out)) == ast.dump(ast.parse(src)):
-        return None, "Your function logic is unchanged. Change the return expression."
+
+    old_lines = src.splitlines()
+    new_lines = normalized_code.splitlines()
+
+    old_start = old_fn.lineno - 1
+    old_end = old_fn.end_lineno
+    replacement = new_lines[new_fn.lineno - 1:new_fn.end_lineno]
+
+    # Preserve the original indentation level of the function or method.
+    old_indent = old_lines[old_start][:len(old_lines[old_start]) -
+                                      len(old_lines[old_start].lstrip())]
+    new_indent = replacement[0][:len(replacement[0]) -
+                                 len(replacement[0].lstrip())]
+
+    normalized = []
+    for line in replacement:
+        if line.strip():
+            if not line.startswith(new_indent):
+                return None, "Inconsistent indentation in rewritten function."
+            normalized.append(old_indent + line[len(new_indent):])
+        else:
+            normalized.append(line)
+
+    updated_lines = old_lines[:old_start] + normalized + old_lines[old_end:]
+    out = "\n".join(updated_lines)
+    if src.endswith("\n"):
+        out += "\n"
+
     try:
-        ast.parse(out)
-    except SyntaxError as e:
-        return None, f"Result does not parse: {e}"
+        updated_tree = ast.parse(out)
+    except SyntaxError as exc:
+        return None, f"Rewritten source has invalid syntax: {exc}"
+
+    updated_fn = next(
+        (
+            node for node in ast.walk(updated_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == fn
+            and node.lineno == old_fn.lineno
+        ),
+        None,
+    )
+    if updated_fn is None:
+        return None, f"Rewritten function `{fn}` could not be located."
+
+    if ast.dump(updated_tree) == ast.dump(old_tree):
+        return None, "Your function logic is unchanged."
+
     return out, None
 
 
@@ -467,26 +663,42 @@ def module_imports(src: str) -> str:
     )
 
 
-def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "") -> str:
+def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "") -> str:
     msg = f"{note}\n\n" if note else ""
+    if goal:
+        msg += (
+            "Original repair requirement (must be followed):\n"
+            f"{goal}\n\n"
+        )
     if test_src:
         msg += f"Failing test (do not change):\n```python\n{test_src}\n```\n\n"
     msg += f"Pytest says:\n{failure[-600:]}\n\n"
     if imports:
         msg += f"Available imports in {target}:\n```python\n{imports}\n```\n\n"
+    if class_context:
+        msg += (
+            f"Enclosing class context (existing attributes and constructor; do not change):\n"
+            f"```python\n{class_context}\n```\n\n"
+        )
     msg += f"Current `{fn}` in {target} (body removed, it was wrong):\n```python\n{fn_src}\n```\n\n"
     m = re.search(r">\s+assert (.+)", failure)
     if m:
         msg += f"The test asserts: {m.group(1)}. "
     msg += (
         f"Write the complete `{fn}` with a correct body so the test passes. Keep the same name and signature. "
-        f"Reply with just that one function in a ```python block. No imports, no tests, no explanation."
+        f"Reply with just that one function in a ```python block, starting at column zero with def or async def. "
+        f"Indent the function body normally with four spaces. No class wrapper, imports, tests, or explanation."
     )
     return msg
 
 
-def build_rewrite_prompt(target: str, src: str, failure: str = "", tests: str = "", note: str = "") -> str:
+def build_rewrite_prompt(target: str, src: str, failure: str = "", tests: str = "", note: str = "", goal: str = "") -> str:
     msg = f"{note}\n\n" if note else ""
+    if goal:
+        msg += (
+            "Original repair requirement (must be followed):\n"
+            f"{goal}\n\n"
+        )
     msg += f"Tests (do not change):\n```python\n{tests}\n```\n\n" if tests else ""
     msg += f"Current contents of {target}:\n```python\n{src}\n```\n"
     if failure:
@@ -499,22 +711,77 @@ def build_rewrite_prompt(target: str, src: str, failure: str = "", tests: str = 
 
 
 def extract_inline_tool_calls(content: str) -> List[Dict[str, Any]]:
-    """Extracts tool calls from fn_name({...}), <tool_call> JSON, or bare JSON objects."""
+    """Extract tool calls from Python literals, JSON, or named tool-call syntax."""
     if not content:
         return []
-    calls: List[Dict[str, Any]] = []
-    decoder = json.JSONDecoder()
-    allowed_tools = {"read_file", "patch_file", "write_file", "run_command", "list_dir", "tree_view", "search_text", "detect_test_command", "repository_summary", "index_python_file"}
 
-    for m in re.finditer(r"\b(" + "|".join(allowed_tools) + r")\s*\(\s*\{", content):
-        fn_name = m.group(1)
-        brace_start = content.find("{", m.start())
+    allowed_tools = {
+        "read_file", "patch_file", "write_file", "run_command",
+        "list_dir", "tree_view", "search_text", "detect_test_command",
+        "repository_summary", "index_python_file",
+    }
+    calls: List[Dict[str, Any]] = []
+
+    def normalize(name: Any, args: Any) -> Optional[Dict[str, Any]]:
+        if name not in allowed_tools:
+            return None
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                try:
+                    args = ast.literal_eval(args)
+                except (ValueError, SyntaxError):
+                    return None
+        if not isinstance(args, dict):
+            return None
+        return {"name": name, "arguments": args}
+
+    # First handle fenced Python-style literals, including triple-quoted content.
+    for match in re.finditer(r"```(?:python|json)?\s*(.*?)```", content, re.S | re.I):
+        block = match.group(1).strip()
         try:
-            args_obj, _ = decoder.raw_decode(content, brace_start)
-            if isinstance(args_obj, dict):
-                calls.append({"name": fn_name, "arguments": args_obj})
+            node = ast.parse(block, mode="eval").body
+        except SyntaxError:
+            continue
+
+        try:
+            if isinstance(node, ast.Dict):
+                obj = ast.literal_eval(node)
+                if isinstance(obj, dict):
+                    call = normalize(
+                        obj.get("name"),
+                        obj.get("arguments", obj.get("parameters")),
+                    )
+                    if call:
+                        calls.append(call)
+
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id in allowed_tools and len(node.args) == 1:
+                    args = ast.literal_eval(node.args[0])
+                    call = normalize(node.func.id, args)
+                    if call:
+                        calls.append(call)
+        except (ValueError, SyntaxError, TypeError):
+            continue
+
+    if calls:
+        return calls
+
+    # Preserve support for existing JSON and inline tool-call formats.
+    decoder = json.JSONDecoder()
+
+    for match in re.finditer(
+        r"\b(" + "|".join(sorted(allowed_tools)) + r")\s*\(\s*\{",
+        content,
+    ):
+        try:
+            args, _ = decoder.raw_decode(content, content.find("{", match.start()))
+            if isinstance(args, dict):
+                calls.append({"name": match.group(1), "arguments": args})
         except json.JSONDecodeError:
             pass
+
     if calls:
         return calls
 
@@ -525,19 +792,18 @@ def extract_inline_tool_calls(content: str) -> List[Dict[str, Any]]:
             break
         try:
             obj, end_idx = decoder.raw_decode(content, brace)
-            if isinstance(obj, dict) and "name" in obj and ("arguments" in obj or "parameters" in obj):
-                a = obj.get("arguments", obj.get("parameters"))
-                if isinstance(a, str):
-                    try:
-                        a = json.loads(a)
-                    except json.JSONDecodeError:
-                        a = {}
-                calls.append({"name": obj["name"], "arguments": a if isinstance(a, dict) else {}})
+            if isinstance(obj, dict) and "name" in obj:
+                call = normalize(
+                    obj["name"],
+                    obj.get("arguments", obj.get("parameters")),
+                )
+                if call:
+                    calls.append(call)
             idx = end_idx
         except json.JSONDecodeError:
             idx = brace + 1
-    return calls
 
+    return calls
 
 def show_git_diff_and_checkpoint(working_dir: str) -> List[str]:
     """Displays changed files and colorized diff for the active workspace."""
@@ -581,12 +847,30 @@ def run_coding_agent() -> None:
     )
 
     user_goal = Prompt.ask("[bold green]Enter Coding Task / Target Repo[/bold green]")
-    target_working_dir = Prompt.ask("[bold green]Enter working directory for this task[/bold green]", default=".").strip() or "."
 
     orig_cwd = os.getcwd()
-    if Path(target_working_dir).is_dir():
-        os.chdir(target_working_dir)
-        console.print(f"[dim]Switched active workspace to: {Path.cwd()}[/dim]")
+    while True:
+        target_input = Prompt.ask(
+            "[bold green]Enter the workspace directory for this task (required; no default)[/bold green]"
+        ).strip()
+
+        if not target_input:
+            console.print("[yellow]A workspace directory is required. The current directory will not be assumed.[/yellow]")
+            continue
+
+        candidate = Path(target_input).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(orig_cwd) / candidate
+
+        if not candidate.is_dir():
+            console.print(f"[red]Not a directory: {candidate}[/red]")
+            continue
+
+        target_working_dir = str(candidate.resolve())
+        break
+
+    os.chdir(target_working_dir)
+    console.print(f"[dim]Switched active workspace to: {Path.cwd()}[/dim]")
 
     client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=float(os.getenv("LLM_TIMEOUT", "180.0")), max_retries=1)
 
@@ -624,6 +908,13 @@ def run_coding_agent() -> None:
             if isinstance(init_res, dict)
             else str(init_res)
         )
+        goal_files = re.findall(r"([\w./-]+\.py)", user_goal)
+        tb_paths = [
+            p for p in goal_files
+            if (Path(target_working_dir) / p).exists()
+            and "site-packages" not in p
+        ]
+
         if is_valid_pytest_pass(init_res if isinstance(init_res, dict) else {}):
             tests_verified = True
             last_pytest_exit_code = 0
@@ -646,15 +937,32 @@ def run_coding_agent() -> None:
                     if (Path(target_working_dir) / f).exists()
                 ]
             console.print(f"[cyan]Repair bootstrap files:[/cyan] {tb_paths}")
-            file_sections: List[str] = []
-            for rel_f in tb_paths[:4]:
+            non_test_files = [p for p in tb_paths if not is_test_file(Path(p))]
+            test_files = [p for p in tb_paths if is_test_file(Path(p))]
+
+            implementation_sections: List[str] = []
+            for rel_f in non_test_files[:3]:
                 full_f = Path(target_working_dir) / rel_f
                 files_read.add(rel_f)
                 files_read.add(str(full_f))
-                file_sections.append(f"--- {rel_f} ---\n{full_f.read_text(encoding='utf-8')[:2000]}")
-            files_blob = "\n\n".join(file_sections)
+                implementation_sections.append(
+                    f"--- {rel_f} ---\n"
+                    f"{full_f.read_text(encoding='utf-8')[:2000]}"
+                )
+
+            test_sections: List[str] = []
+            for rel_f in test_files[:2]:
+                full_f = Path(target_working_dir) / rel_f
+                files_read.add(rel_f)
+                files_read.add(str(full_f))
+                test_sections.append(
+                    f"--- {rel_f} ---\n"
+                    f"{full_f.read_text(encoding='utf-8')[:2000]}"
+                )
+
+            implementation_blob = "\n\n".join(implementation_sections)
+            test_blob = "\n\n".join(test_sections)
             failing_tests = re.findall(r"FAILED\s+[\w./-]+::([\w_]+)", init_out)
-            non_test_files = [p for p in tb_paths if not Path(p).name.startswith("test_")]
             repair_state = {
                 "framework": det_info.get("framework", "pytest"),
                 "failing_file": non_test_files[0] if non_test_files else (tb_paths[0] if tb_paths else "unknown"),
@@ -664,10 +972,23 @@ def run_coding_agent() -> None:
             messages[-1]["content"] = (
                 f"{user_goal}\n\n"
                 f"Initial `{test_cmd}` failed (exit_code={init_exit}):\n{init_out}\n\n"
-                f"Source & test files:\n{files_blob}\n\n"
-                "Do NOT paste pytest output or explain in prose. Call `patch_file` or `write_file` now to fix the bug."
+                f"IMPLEMENTATION FILES — ONLY THESE MAY BE MODIFIED:\n"
+                f"{implementation_blob or '(No implementation files loaded; inspect the target with read_file.)'}\n\n"
+                f"READ-ONLY TEST EVIDENCE — NEVER USE AS PATCH TARGETS:\n"
+                f"{test_blob or '(No test source files loaded.)'}\n\n"
+                "Repair rules:\n"
+                "1. Modify only requested implementation files.\n"
+                "2. Copy patch_file target_block verbatim from an implementation file, never from test output or test source.\n"
+                "3. Do not modify tests or unrelated files unless explicitly requested.\n"
+                "4. Read and correct any failed patch using its returned tool result.\n"
+                "5. Run the full pytest suite after a successful implementation edit.\n"
+                "Call `patch_file` or `write_file` now to fix the bug."
             )
-            console.print(f"[bold yellow]✓ Loaded failing pytest output and {len(file_sections)} file(s) into context[/bold yellow]")
+            console.print(
+                f"[bold yellow]✓ Loaded repair context: "
+                f"{len(implementation_sections)} implementation file(s), "
+                f"{len(test_sections)} read-only test file(s)[/bold yellow]"
+            )
     if task_type in ("architecture", "review"):
         arch_required = set(required_files) if required_files else {"agent.py", "config.py", "planner.py"}
         repo_info = dispatch_tool("repository_summary", {"root": target_working_dir})
@@ -701,10 +1022,21 @@ def run_coding_agent() -> None:
     required_files = extract_mentioned_files(user_goal)
     tests_verified = False
     noop_rejected = False
+    edit_rejected = False
+    patch_file_rejected = False
+    patch_file_retry_used = False
+    patch_file_retry_pending = False
+    last_patch_error = ""
+    patch_file_retry_aborted = False
     empty_fallback_no_tools = False
     last_pytest_exit_code: Optional[int] = None
     cmd_failure_counts: Dict[Tuple[str, int, str], int] = {}
     rewrite_requested = False
+    rewrite_rejection_streak = 0
+    rewrite_attempts = 0
+    rewrite_target: Optional[str] = None
+    rewrite_fn: Optional[str] = None
+    rewrite_src: Optional[str] = None
     last_failure = ""
     empty_streak = 0
     rejection_streak = 0
@@ -717,6 +1049,7 @@ def run_coding_agent() -> None:
 
     try:
         for turn in range(1, max_turns + 1):
+            patch_file_retry_attempted = False
             console.print(f"\n[bold magenta]── Turn {turn}/{max_turns} Reasoning & Planning... ──[/bold magenta]")
 
             try:
@@ -729,7 +1062,7 @@ def run_coding_agent() -> None:
                     "model": active_model,
                     "messages": messages,
                     "temperature": 0.35 if rejection_streak > 0 else 0.15,
-                    "max_tokens": 512,
+                    "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "2048")) if task_type == "repair" else 512,
                     "frequency_penalty": 0.2,
                     "extra_body": {"options": {"num_ctx": 8192}},
                 }
@@ -744,20 +1077,27 @@ def run_coding_agent() -> None:
                     console.print("[bold red]✗ Ollama failed 3 consecutive times; aborting.[/bold red]")
                     break
                 if not rewrite_requested and requires_test_pass and not files_modified:
-                    cands = sorted(p.name for p in Path(target_working_dir).glob("*.py") if not p.name.startswith("test_"))
+                    cands = [
+                        str(p.relative_to(Path(target_working_dir)))
+                        for p in project_python_files(target_working_dir)
+                        if not is_test_file(p)
+                    ]
                     if cands:
                         if not last_failure:
                             _, last_failure = run_pytest(target_working_dir)
                         target, fn = pick_target(last_failure, cands, target_working_dir)
                         src = str(dispatch_tool("read_file", {"path": str(Path(target_working_dir) / target)}))
+                        rewrite_target = target
+                        rewrite_fn = fn
+                        rewrite_src = src
                         rewrite_requested = True
                         fnode = find_func(src, fn) if fn else None
                         fn_src = stub_function(src, fn) if fnode else src
                         console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
                         prompt_text = (
-                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src))
+                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal)
                             if fn
-                            else build_rewrite_prompt(target, src, last_failure)
+                            else build_rewrite_prompt(target, src, last_failure, goal=user_goal)
                         )
                         messages = [
                             {"role": "system", "content": "Return ONLY Python code inside a single ```python block. Never output diff format, unified diff syntax, JSON, prose, or tool calls. The first characters of your response MUST be ```python"},
@@ -786,26 +1126,182 @@ def run_coding_agent() -> None:
                 if empty_streak >= 3:
                     console.print("[bold red]✗ Model returned 3 empty replies; aborting.[/bold red]")
                     break
-                if rewrite_requested:
-                    salvaged = salvage_unified_diff(src, msg.content or "")
-                    if salvaged is not None:
-                        (Path(target_working_dir) / target).write_text(salvaged, encoding="utf-8")
-                        files_modified = True
-                        files_modified_set.add(target)
-                        requires_test_pass = True
-                        tests_verified = False
-                        needs_test_verification = True
-                        rewrite_requested = False
-                        console.print(f"[bold green]✓ Salvaged unified diff and applied fix to {target}[/bold green]")
-                        ok, out = run_pytest(target_working_dir)
-                        if ok:
-                            tests_verified = True
-                            needs_test_verification = False
-                            console.print("[bold green]✓ Verification passed: pytest exited with 0![/bold green]")
-                            break
-                    continue
             else:
                 empty_streak = 0
+
+            # Process code-only rewrite responses before generic no-tool handling.
+            if rewrite_requested and (msg.content or "").strip():
+                candidate = None
+                rewrite_error = None
+                code = extract_code_block(msg.content or "")
+
+                if rewrite_target is None or rewrite_src is None:
+                    rewrite_error = "Rewrite state is incomplete."
+                elif code is not None and rewrite_fn:
+                    candidate, rewrite_error = apply_function_rewrite(
+                        rewrite_src, rewrite_fn, code
+                    )
+                    if candidate is not None and rewrite_error is None:
+                        rewrite_error = validate_new_imports(
+                            rewrite_src, candidate, target_working_dir
+                        )
+                    if candidate is not None and rewrite_error is None:
+                        rewrite_error = module_level_code_error(candidate)
+                elif code is not None:
+                    candidate = code.rstrip() + "\n"
+                    rewrite_error = validate_rewrite(rewrite_src, candidate)
+                    if rewrite_error is None:
+                        rewrite_error = validate_new_imports(
+                            rewrite_src, candidate, target_working_dir
+                        )
+                    if rewrite_error is None:
+                        rewrite_error = validate_patch_relevance(
+                            rewrite_src, candidate, user_goal
+                        )
+                    if rewrite_error is None:
+                        rewrite_error = module_level_code_error(candidate)
+                else:
+                    candidate = salvage_unified_diff(
+                        rewrite_src, msg.content or ""
+                    )
+                    if candidate is None:
+                        rewrite_error = (
+                            "No valid Python code block or applicable diff was returned. "
+                            "Return the corrected function in a ```python block."
+                        )
+                    else:
+                        rewrite_error = validate_new_imports(
+                            rewrite_src, candidate, target_working_dir
+                        )
+                        if rewrite_error is None:
+                            rewrite_error = validate_patch_relevance(
+                                rewrite_src, candidate, user_goal
+                            )
+                        if rewrite_error is None:
+                            rewrite_error = module_level_code_error(candidate)
+
+                if candidate is not None and rewrite_error is None:
+                    try:
+                        ast.parse(candidate)
+                    except SyntaxError as exc:
+                        rewrite_error = f"Invalid Python syntax: {exc}"
+
+                if candidate is None or rewrite_error is not None:
+                    messages.append({
+                        "role": "assistant",
+                        "content": msg.content or "",
+                    })
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "Rewrite rejected; original file was not changed. "
+                            f"Reason: {rewrite_error or 'No candidate produced.'} "
+                            "Return one complete corrected function in a Python code block. "
+                          "Start def at column zero and use normal four-space body indentation."
+                        ),
+                    })
+                    rewrite_rejection_streak += 1
+                    console.print(
+                        f"[bold yellow]⚠ Rewrite rejected ({rewrite_rejection_streak}/3): {rewrite_error}[/bold yellow]"
+                    )
+                    if rewrite_rejection_streak >= 3:
+                        console.print("[bold red]✗ Three consecutive rewrite rejections; aborting fallback.[/bold red]")
+                        break
+                    continue
+
+                rewrite_rejection_streak = 0
+                target_path = Path(target_working_dir) / rewrite_target
+                target_path.write_text(candidate, encoding="utf-8")
+
+                files_modified = True
+                files_modified_set.add(rewrite_target)
+                requires_test_pass = True
+                tests_verified = False
+                needs_test_verification = True
+                rewrite_requested = False
+
+                messages.append({
+                    "role": "assistant",
+                    "content": msg.content or "",
+                })
+
+                console.print(
+                    f"[bold green]✓ Validated rewrite applied to {rewrite_target}[/bold green]"
+                )
+
+                ok, out = run_pytest(target_working_dir)
+                last_failure = out
+
+                if ok:
+                    tests_verified = True
+                    last_pytest_exit_code = 0
+                    needs_test_verification = False
+                    console.print(
+                        "[bold green]✓ Rewrite verification passed: pytest exited with 0![/bold green]"
+                    )
+                    break
+
+                tests_verified = False
+                last_pytest_exit_code = 1
+                needs_test_verification = True
+                rewrite_attempts += 1
+
+                if rewrite_attempts >= 3:
+                    console.print(
+                        "[bold red]✗ Three applied rewrites still fail pytest; "
+                        "stopping to avoid an endless repair loop.[/bold red]"
+                    )
+                    break
+
+                # Re-enter validated rewrite mode using the latest on-disk source.
+                target_path = Path(target_working_dir) / rewrite_target
+                rewrite_src = target_path.read_text(encoding="utf-8")
+                rewrite_requested = True
+                rewrite_rejection_streak = 0
+
+                fnode = find_func(rewrite_src, rewrite_fn) if rewrite_fn else None
+                fn_src = stub_function(rewrite_src, rewrite_fn) if fnode else rewrite_src
+
+                prompt_text = (
+                    build_function_prompt(
+                        rewrite_target,
+                        rewrite_fn,
+                        fn_src,
+                        failing_test_source(target_working_dir, out),
+                        out,
+                        note="The previous rewrite did not pass. Correct the current implementation; preserve its existing API and behavior.",
+                        imports=module_imports(rewrite_src),
+                        class_context=enclosing_class_context(rewrite_src, rewrite_fn),
+                        goal=user_goal,
+                    )
+                    if rewrite_fn
+                    else build_rewrite_prompt(
+                        rewrite_target,
+                        rewrite_src,
+                        out,
+                        tests=failing_test_source(target_working_dir, out),
+                        note="The previous rewrite did not pass. Correct the current implementation while preserving its API.",
+                        goal=user_goal,
+                    )
+                )
+
+                messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Return ONLY Python code inside a single ```python block. "
+                            "Do not use tools, diffs, JSON, or prose. "
+                            "For a function rewrite, return only that function."
+                        ),
+                    },
+                    {"role": "user", "content": prompt_text},
+                ]
+
+                console.print(
+                    "[bold yellow]⚠ Rewrite applied, but pytest still fails. "
+                    "Retrying with the latest source and validated rewrite mode.[/bold yellow]"
+                )
+                continue
 
             assistant_record: Dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
             if msg.tool_calls:
@@ -848,6 +1344,8 @@ def run_coding_agent() -> None:
                             tests_verified = True
                             last_pytest_exit_code = 0
                             console.print("[bold green]✓ Post-Patch Verification passed: pytest exited with 0![/bold green]")
+                            if files_modified:
+                                break
                             break
                         messages.append({
                             "role": "system",
@@ -886,19 +1384,27 @@ def run_coding_agent() -> None:
                     except Exception:
                         args = {}
 
+                if patch_file_retry_pending and fn_name == "patch_file":
+                    patch_file_retry_attempted = True
+
                 if fn_name == "run_command" and "cwd" not in args:
                     args["cwd"] = target_working_dir
 
                 if fn_name == "patch_file" and "content" in args and "target_block" not in args:
                     content = str(args["content"])
-                    placeholder = re.search(r"^\s*\.\.\.\s*$", content, re.M)
-                    try:
-                        ast.parse(content)
-                        parses = True
-                    except SyntaxError:
-                        parses = False
-                    if placeholder or not parses:
-                        result = {"error": "patch_file content must be the complete, valid file with no '...' placeholders."}
+                    rel_target = str(args.get("path", ""))
+                    target_fp = Path(target_working_dir) / rel_target
+                    old_src = (
+                        target_fp.read_text(encoding="utf-8")
+                        if target_fp.is_file()
+                        else ""
+                    )
+                    validation_error = validate_full_file_replacement(
+                        old_src, content, user_goal
+                    )
+                    if validation_error:
+                        result = {"error": validation_error}
+                        edit_rejected = True
                         fn_name = "__rejected__"
                     else:
                         fn_name = "write_file"
@@ -910,7 +1416,20 @@ def run_coding_agent() -> None:
                 else:
                     try:
                         blocked_edit = False
-                        if fn_name in ("write_file", "patch_file"):
+                        if (
+                            patch_file_retry_pending
+                            and fn_name not in ("patch_file", "read_file")
+                        ):
+                            result = {
+                                "error": (
+                                    "The corrective retry must use patch_file. "
+                                    "Do not run commands or use another edit tool."
+                                )
+                            }
+                            patch_file_retry_aborted = True
+                            blocked_edit = True
+
+                        if not blocked_edit and fn_name in ("write_file", "patch_file"):
                             rel_target = str(args.get("path", ""))
                             if (
                                 task_type == "repair"
@@ -921,23 +1440,59 @@ def run_coding_agent() -> None:
                                 blocked_edit = True
                             else:
                                 target_fp = Path(target_working_dir) / rel_target
-                                if fn_name == "write_file" and target_fp.exists():
-                                    cur_src = target_fp.read_text(encoding="utf-8")
+                                if fn_name == "write_file":
                                     new_src = str(args.get("content", ""))
-                                    is_noop_edit = same_python(cur_src, new_src) if target_fp.suffix == ".py" else (canonical_source(cur_src) == canonical_source(new_src))
-                                    if is_noop_edit:
-                                        diag_msg = build_noop_diagnosis(rel_target, cur_src, last_failure or init_out)
-                                        result = {"error": f"No-op edit rejected: '{rel_target}' is unchanged."}
-                                        messages.append({"role": "system", "content": diag_msg})
-                                        noop_rejected = True
-                                        blocked_edit = True
-                        console.print(f"[red]NOOP GUARD[/red] noop_rejected={noop_rejected} fn_name={fn_name}")
-                        if noop_rejected and fn_name == "run_command":
-                            result = {
-                                "error": (
-                                    "Previous patch was rejected as a no-op. "
-                                    "You must generate a new patch before rerunning pytest."
+                                    file_exists = target_fp.is_file()
+                                    cur_src = (
+                                        target_fp.read_text(encoding="utf-8")
+                                        if file_exists
+                                        else ""
+                                    )
+
+                                    if target_fp.suffix == ".py":
+                                        validation_error = validate_full_file_replacement(
+                                            cur_src, new_src, user_goal
+                                        )
+                                        if validation_error:
+                                            result = {"error": validation_error}
+                                            edit_rejected = True
+                                            blocked_edit = True
+
+                                    if not blocked_edit and file_exists:
+                                        is_noop_edit = (
+                                            same_python(cur_src, new_src)
+                                            if target_fp.suffix == ".py"
+                                            else canonical_source(cur_src) == canonical_source(new_src)
+                                        )
+                                        if is_noop_edit:
+                                            diag_msg = build_noop_diagnosis(
+                                                rel_target, cur_src, last_failure or init_out
+                                            )
+                                            result = {
+                                                "error": f"No-op edit rejected: '{rel_target}' is unchanged."
+                                            }
+                                            messages.append({
+                                                "role": "system",
+                                                "content": diag_msg,
+                                            })
+                                            noop_rejected = True
+                                            blocked_edit = True
+                        if (
+                            noop_rejected
+                            or edit_rejected
+                            or patch_file_retry_pending
+                        ) and fn_name == "run_command":
+                            reason = (
+                                "A corrective patch is still required; pytest and other commands are blocked until an implementation edit succeeds."
+                                if patch_file_retry_pending
+                                else (
+                                    "Previous patch was rejected as a no-op."
+                                    if noop_rejected
+                                    else "Previous patch was rejected because its content was invalid Python."
                                 )
+                            )
+                            result = {
+                                "error": f"{reason} Generate a valid implementation edit before rerunning pytest."
                             }
                             blocked_edit = True
                         if fn_name == "run_command" and "pytest" in str(args.get("command", "")).lower():
@@ -948,12 +1503,33 @@ def run_coding_agent() -> None:
                                 args["command"] = f"{py_exe} -m pytest"
                             elif raw_cmd.startswith("pytest "):
                                 args["command"] = raw_cmd.replace("pytest", f"{py_exe} -m pytest", 1)
+                        bad_schema_key = is_regurgitated_schema(args)
+                        if bad_schema_key is not None:
+                            result = {
+                                "error": (
+                                    f"Tool schema detected in argument '{bad_schema_key}'. "
+                                    "Provide concrete string values, not JSON schema definitions."
+                                )
+                            }
+                            if "patch_file_retry_aborted" in locals():
+                                patch_file_retry_aborted = True
+                            blocked_edit = True
                         if not blocked_edit:
                             result = dispatch_tool(fn_name, args)
-                        if fn_name in ("write_file", "patch_file") and ((isinstance(result, str) and result.startswith("Successfully")) or (isinstance(result, dict) and "error" not in result)):
-                            requires_test_pass = True
-                            tests_verified = False
-                            needs_test_verification = True
+                        edit_succeeded = (
+                            fn_name in ("write_file", "patch_file")
+                            and isinstance(result, str)
+                            and result.startswith(("Successfully wrote", "Successfully patched"))
+                        )
+                        if fn_name in ("write_file", "patch_file"):
+                            if edit_succeeded:
+                                requires_test_pass = True
+                                tests_verified = False
+                                needs_test_verification = True
+                            else:
+                                edit_rejected = True
+                                if fn_name == "patch_file":
+                                    patch_file_rejected = True
                     except Exception as e:
                         result = {"error": f"Dispatcher exception on {fn_name}: {e}"}
 
@@ -963,6 +1539,10 @@ def run_coding_agent() -> None:
 
                 if fn_name in ("patch_file", "write_file") and isinstance(result, str) and result.startswith("Successfully"):
                     noop_rejected = False
+                    edit_rejected = False
+                    patch_file_rejected = False
+                    patch_file_retry_used = False
+                    patch_file_retry_pending = False
                     files_modified = True
                     mod_rel = str(args.get("path", "")).lstrip("./")
                     if mod_rel:
@@ -1046,10 +1626,75 @@ def run_coding_agent() -> None:
                     last_failure = (
                         result.get("stdout", "") or result.get("stderr", "")
                     )
-            if noop_rejected and task_type == "repair" and not rewrite_requested:
+
+                # Return every executed tool result to the model.
+                tool_result_content = (
+                    result
+                    if isinstance(result, str)
+                    else json.dumps(result, ensure_ascii=False, default=str)
+                )
+                if msg.tool_calls:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": tool_result_content,
+                    })
+                else:
+                    # Inline tool calls have no OpenAI tool_call_id.
+                    messages.append({
+                        "role": "system",
+                        "content": f"Tool result for {fn_name}: {tool_result_content}",
+                    })
+
+            if patch_file_retry_pending and not patch_file_retry_attempted:
+                console.print(
+                    "[bold red]✗ Corrective turn ended without a patch_file attempt; aborting repair.[/bold red]"
+                )
+                break
+
+            if patch_file_retry_aborted:
+                console.print(
+                    "[bold red]✗ Corrective retry used an invalid tool; aborting repair.[/bold red]"
+                )
+                break
+
+            if patch_file_retry_pending and patch_file_rejected:
+                console.print(
+                    "[bold red]✗ Corrective patch_file attempt failed; aborting without AST fallback.[/bold red]"
+                )
+                break
+
+            if (
+                patch_file_rejected
+                and task_type == "repair"
+                and not patch_file_retry_used
+            ):
+                patch_file_rejected = False
+                patch_file_retry_used = True
+                last_patch_error = str(result.get("error", result) if isinstance(result, dict) else result)
+                patch_file_retry_pending = True
+                edit_rejected = False
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        f"Previous patch_file result:\n{last_patch_error}\n\n"
+                        "Inspect the exact file lines and produce one corrected patch_file call."
+                    ),
+                })
+                console.print(
+                    "[bold yellow]⚠ patch_file failed; allowing one corrective model turn.[/bold yellow]"
+                )
+                continue
+
+            if (
+                (noop_rejected or edit_rejected)
+                and task_type == "repair"
+                and not rewrite_requested
+                and not patch_file_retry_pending
+            ):
                 cands = [
                     p for p in tb_paths
-                    if not Path(p).name.startswith("test_") and (Path(target_working_dir) / p).exists()
+                    if not is_test_file(Path(p)) and (Path(target_working_dir) / p).exists()
                 ]
                 if cands:
                     target = cands[0]
@@ -1059,11 +1704,23 @@ def run_coding_agent() -> None:
                         fn = "allow"
                     fnode = find_func(src, fn) if fn else None
                     fn_src = stub_function(src, fn) if fnode else src
-                    diag_msg = build_noop_diagnosis(target, src, last_failure or init_out)
+                    diag_msg = (
+                        build_noop_diagnosis(target, src, last_failure or init_out)
+                        if noop_rejected
+                        else (
+                            "The previous full-file patch was rejected because it was not valid complete Python source. "
+                            "Return a corrected implementation function in a single ```python block. "
+                            "Do not return JSON, tool calls, placeholders, or test-file changes."
+                        )
+                    )
+                    rewrite_target = target
+                    rewrite_fn = fn
+                    rewrite_src = src
                     rewrite_requested = True
                     noop_rejected = False
+                    edit_rejected = False
                     console.print(
-                        f"[bold yellow]⚠ No-op edit rejected: forcing AST function rewrite of {fn or target}...[/bold yellow]"
+                        f"[bold yellow]⚠ Rejected edit: forcing AST rewrite of {fn or target}...[/bold yellow]"
                     )
                     base_prompt = (
                         build_function_prompt(
@@ -1073,9 +1730,11 @@ def run_coding_agent() -> None:
                             failing_test_source(target_working_dir, last_failure or init_out),
                             last_failure or init_out,
                             imports=module_imports(src),
+                            class_context=enclosing_class_context(src, fn),
+                            goal=user_goal,
                         )
                         if fn
-                        else build_rewrite_prompt(target, src, last_failure or init_out)
+                        else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
                     )
                     messages = [
                         {
@@ -1100,7 +1759,11 @@ def run_coding_agent() -> None:
 
         if tests_verified:
             changed = show_git_diff_and_checkpoint(target_working_dir)
-            if changed and Confirm.ask("[bold yellow]Do you want to create a branch, commit, and open a GitHub PR?[/bold yellow]", default=False):
+            try:
+                want_pr = bool(changed) and sys.stdin.isatty() and Confirm.ask("[bold yellow]Do you want to create a branch, commit, and open a GitHub PR?[/bold yellow]", default=False)
+            except EOFError:
+                want_pr = False
+            if want_pr:
                 branch_name = Prompt.ask("Enter branch name", default="fix/autonomous-patch")
                 pr_title = Prompt.ask("Enter PR title", default=f"Fix: {user_goal[:60]}")
                 dispatch_tool("git_create_branch", {"branch_name": branch_name, "cwd": target_working_dir})
