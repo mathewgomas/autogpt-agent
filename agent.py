@@ -1753,6 +1753,53 @@ def run_coding_agent() -> None:
             if files_modified and tests_verified:
                 break
 
+            if same_failure_count == 3 and task_type == "repair" and not rewrite_requested:
+                cands = [
+                    cand for cand in tb_paths
+                    if not is_test_file(Path(cand)) and (Path(target_working_dir) / cand).exists()
+                ]
+                target, fn = pick_target(last_failure or init_out, cands, target_working_dir)
+                if target:
+                    src = (Path(target_working_dir) / target).read_text(encoding="utf-8")
+                    fnode = find_func(src, fn) if fn else None
+                    fn_src = stub_function(src, fn) if fnode else src
+                    rewrite_target = target
+                    rewrite_fn = fn
+                    rewrite_src = src
+                    rewrite_requested = True
+                    console.print(
+                        f"[bold yellow]⚠ Repeated pytest failure (3x): forcing AST rewrite of {fn or target}...[/bold yellow]"
+                    )
+                    base_prompt = (
+                        build_function_prompt(
+                            target,
+                            fn,
+                            fn_src,
+                            failing_test_source(target_working_dir, last_failure or init_out),
+                            last_failure or init_out,
+                            imports=module_imports(src),
+                            class_context=enclosing_class_context(src, fn),
+                            goal=user_goal,
+                        )
+                        if fn
+                        else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
+                    )
+                    messages = [
+                        {
+                            "role": "system",
+                            "content": "Return ONLY Python code inside a single ```python block. Never output diff format, unified diff syntax, JSON, prose, or tool calls. The first characters of your response MUST be ```python",
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"{base_prompt}\n\n"
+                                "Compare the actual vs expected values in the AssertionError carefully "
+                                "(check sign +/- for tax/discounts and / 100.0 for percentages)."
+                            ),
+                        },
+                    ]
+                    continue
+
             if same_failure_count >= 5:
                 console.print("[bold red]✗ Identical pytest failure repeated 5 times; aborting loop.[/bold red]")
                 break

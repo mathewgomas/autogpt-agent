@@ -393,3 +393,178 @@ def test_repair_requires_patch_and_verified_green_before_completion() -> None:
     assert "You described a fix but did not execute it. Use write_file or patch_file." in source
     assert "You have not yet produced a verified fix. Continue using tools. Do not summarize." in source
     assert "tests_verified and last_pytest_exit_code == 0" in source
+
+
+def test_apply_function_rewrite_preserves_class_methods() -> None:
+    from agent import apply_function_rewrite, stub_function
+
+    src = (
+        "class Counter:\n"
+        "    def __init__(self, value: int) -> None:\n"
+        "        self.value = value\n"
+        "\n"
+        "    def increment(self, amount: int) -> int:\n"
+        "        return self.value - amount\n"
+        "\n"
+        "    def reset(self) -> None:\n"
+        "        self.value = 0\n"
+    )
+
+    # Finds and stubs a method without losing its class indentation.
+    stub = stub_function(src, "increment")
+    assert "    def increment(self, amount: int) -> int:" in stub
+    assert "TODO: write the correct body" in stub
+
+    # Rewrites only increment(), preserving the constructor and reset().
+    patched, err = apply_function_rewrite(
+        src,
+        "increment",
+        "def increment(self, amount: int) -> int:\n"
+        "    return self.value + amount\n",
+    )
+
+    assert err is None
+    assert patched is not None
+    assert "class Counter:" in patched
+    assert "self.value = value" in patched
+    assert "return self.value + amount" in patched
+    assert "def reset(self) -> None:" in patched
+    assert "self.value = 0" in patched
+    assert "return self.value - amount" not in patched
+
+
+def test_recursive_discovery_finds_nested_methods_and_tests(tmp_path: Path) -> None:
+    from agent import failing_test_source, pick_target, project_python_files
+
+    app_dir = tmp_path / "app"
+    tests_dir = tmp_path / "tests"
+    ignored_dir = tmp_path / ".venv" / "lib"
+    app_dir.mkdir()
+    tests_dir.mkdir()
+    ignored_dir.mkdir(parents=True)
+
+    (app_dir / "limiter.py").write_text(
+        "class SlidingWindowLimiter:\n"
+        "    def allow(self, now: float) -> bool:\n"
+        "        return False\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_limiter.py").write_text(
+        "def test_boundary():\n"
+        "    assert limiter.allow(10.0) is True\n",
+        encoding="utf-8",
+    )
+    (ignored_dir / "ignored.py").write_text("def ignored(): pass\n", encoding="utf-8")
+
+    candidates = [
+        str(p.relative_to(tmp_path))
+        for p in project_python_files(str(tmp_path))
+        if not p.name.startswith("test_")
+    ]
+
+    failure = (
+        "_____ test_boundary _____\n"
+        ">       assert limiter.allow(10.0) is True\n"
+        "E       assert False is True"
+    )
+
+    assert candidates == ["app/limiter.py"]
+    assert pick_target(failure, candidates, str(tmp_path)) == (
+        "app/limiter.py",
+        "allow",
+    )
+    assert failing_test_source(str(tmp_path), failure) == (
+        "def test_boundary():\n"
+        "    assert limiter.allow(10.0) is True"
+    )
+
+
+def test_is_test_file_filters_test_modules_and_directories() -> None:
+    from agent import is_test_file
+
+    assert is_test_file(Path("tests/test_limiter.py"))
+    assert is_test_file(Path("tests/conftest.py"))
+    assert is_test_file(Path("app/limiter_test.py"))
+    assert is_test_file(Path("test/test_helpers.py"))
+
+    assert not is_test_file(Path("app/limiter.py"))
+    assert not is_test_file(Path("src/conftest_utils.py"))
+
+
+def test_method_rewrite_rejects_unknown_import(tmp_path: Path) -> None:
+    from agent import apply_function_rewrite, validate_new_imports
+
+    original = (
+        "class Limiter:\n"
+        "    def allow(self, now: float) -> bool:\n"
+        "        return False\n"
+    )
+    rewritten = (
+        "def allow(self, now: float) -> bool:\n"
+        "    import definitely_missing_package_xyz\n"
+        "    return True\n"
+    )
+
+    candidate, error = apply_function_rewrite(original, "allow", rewritten)
+    assert error is None
+    assert candidate is not None
+
+    error = validate_new_imports(original, candidate, str(tmp_path))
+    assert error is not None
+    assert "Hallucinated import 'definitely_missing_package_xyz'" in error
+
+
+def test_extract_inline_tool_calls_fenced_python_triple_quoted_content() -> None:
+    from agent import extract_inline_tool_calls
+
+    response = '''```json
+{
+  "name": "patch_file",
+  "arguments": {
+    "path": "app/rate_limiter.py",
+    "content": """
+from collections import deque
+
+class SlidingWindowLimiter:
+    def allow(self, now):
+        return True
+"""
+  }
+}
+```'''
+
+    calls = extract_inline_tool_calls(response)
+
+    assert len(calls) == 1
+    assert calls[0]["name"] == "patch_file"
+    assert calls[0]["arguments"]["path"] == "app/rate_limiter.py"
+    assert "class SlidingWindowLimiter:" in calls[0]["arguments"]["content"]
+
+
+def test_extract_inline_tool_calls_python_style_call_with_multiline_content() -> None:
+    from agent import extract_inline_tool_calls
+
+    response = '''```python
+patch_file({
+    "path": "app/rate_limiter.py",
+    "content": """def allow(self, now):
+    return True
+"""
+})
+```'''
+
+    calls = extract_inline_tool_calls(response)
+
+    assert len(calls) == 1
+    assert calls[0]["name"] == "patch_file"
+    assert "def allow(self, now):" in calls[0]["arguments"]["content"]
+
+
+def test_extract_inline_tool_calls_rejects_unknown_tool() -> None:
+    from agent import extract_inline_tool_calls
+
+    response = '''```json
+{"name": "delete_everything", "arguments": {"path": "app.py"}}
+```'''
+
+    assert extract_inline_tool_calls(response) == []
