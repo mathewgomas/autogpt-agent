@@ -42,6 +42,18 @@ def test_patch_file_applies_surgical_fix_and_validates_syntax(tmp_path: Path) ->
     assert "return a * b" in read_file(str(target))
 
 
+
+def test_patch_file_rejects_empty_replacement_without_changing_file(tmp_path: Path) -> None:
+    target = tmp_path / "sample.py"
+    original = "def value():\n    return 1\n"
+    target.write_text(original, encoding="utf-8")
+
+    for replacement in ("", "   \n\t"):
+        result = patch_file(str(target), "    return 1", replacement)
+        assert "Rejected patch" in result
+        assert target.read_text(encoding="utf-8") == original
+
+
 def test_registry_dispatch_and_tree_view(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")

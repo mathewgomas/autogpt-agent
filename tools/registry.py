@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from tools.file_tools import read_file, write_file
+from tools.file_tools import read_file, write_file, patch_file
 from tools.search_text import search_text
 from tools.test_discovery import detect_test_command
 from tools.repository_summary import repository_summary
@@ -107,6 +107,22 @@ TOOL_DEFINITIONS = [
                     "path": {"type": "string", "description": "Relative file path to read."}
                 },
                 "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "patch_file",
+            "description": "Replaces one exact, unique block of text in an existing file. Read the file first and provide the exact target block.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Target file path."},
+                    "target_block": {"type": "string", "description": "Exact existing text to replace."},
+                    "replacement_block": {"type": "string", "description": "Replacement text."}
+                },
+                "required": ["path", "target_block", "replacement_block"]
             }
         }
     },
@@ -237,6 +253,18 @@ def _dispatch_tool(tool_name: str, arguments: dict):
         if not path or not isinstance(path, str):
             return {"error": "Missing or invalid 'path' parameter. Must be a valid string path."}
         return read_file(path)
+
+    elif tool_name == "patch_file":
+        path = arguments.get("path")
+        target_block = arguments.get("target_block")
+        replacement_block = arguments.get("replacement_block")
+        if not isinstance(path, str) or not path:
+            return {"error": "Missing or invalid 'path' parameter."}
+        if not isinstance(target_block, str) or not target_block:
+            return {"error": "Missing or invalid 'target_block' parameter."}
+        if not isinstance(replacement_block, str):
+            return {"error": "Missing or invalid 'replacement_block' parameter."}
+        return patch_file(path, target_block, replacement_block)
 
     elif tool_name == "write_file":
         path = arguments.get("path")

@@ -33,6 +33,16 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
     if not target.exists():
         return f"Error: File '{path}' does not exist"
     content = target.read_text(encoding="utf-8")
+    if not isinstance(replacement_block, str) or not replacement_block.strip():
+        return (
+            f"Rejected patch: replacement_block is empty for '{path}'. "
+            "Provide a non-empty replacement."
+        )
+    if not isinstance(target_block, str) or not target_block.strip():
+        return (
+            f"Rejected patch: target_block is empty for '{path}'. "
+            "Copy an exact block from the implementation file with read_file."
+        )
     if target_block not in content:
         return f"Error: target_block not found in '{path}'. Check exact lines with read_file first."
     if content.count(target_block) > 1:
@@ -41,6 +51,12 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
             "Include the enclosing `def ...:` function header in `target_block` and `replacement_block` to make it unique."
         )
     patched = content.replace(target_block, replacement_block, 1)
+    if patched == content:
+        return (
+            f"Rejected patch: replacement makes no changes to '{path}'. "
+            "Provide a different replacement_block."
+        )
+
     check = validate_syntax(path, patched)
     if not check["valid"]:
         return f"Rejected patch: {check['error']}."

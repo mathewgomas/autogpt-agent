@@ -84,6 +84,8 @@ def classify_goal(goal: str) -> str:
     return "bugfix"
 
 
+
+
 def extract_code_block(content: str) -> Optional[str]:
     """Extracts code from the first fenced code block."""
     m = FENCE_RE.search(content or "")
@@ -694,6 +696,22 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     return msg
 
 
+def edit_error_text(result: Any) -> str:
+    """Bounded single-line error string from a tool result."""
+    text = result.get("error", result) if isinstance(result, dict) else result
+    return re.sub(r"\s+", " ", str(text)).strip()[:500]
+
+
+def describe_edit_rejection(fn_name: str, error: str) -> str:
+    """Corrective guidance for the rewrite fallback, built from the real tool error."""
+    return (
+        f"The previous {fn_name or 'edit'} call was rejected.\n"
+        f"Tool error: {error or 'no error text was returned'}\n"
+        "Return a corrected implementation function in a single ```python block. "
+        "Do not return JSON, tool calls, placeholders, or test-file changes."
+    )
+
+
 def build_rewrite_prompt(target: str, src: str, failure: str = "", tests: str = "", note: str = "", goal: str = "") -> str:
     msg = f"{note}\n\n" if note else ""
     if goal:
@@ -1025,11 +1043,8 @@ def run_coding_agent() -> None:
     tests_verified = False
     noop_rejected = False
     edit_rejected = False
-    patch_file_rejected = False
-    patch_file_retry_used = False
-    patch_file_retry_pending = False
-    last_patch_error = ""
-    patch_file_retry_aborted = False
+    last_edit_error = ""
+    last_edit_fn = ""
     empty_fallback_no_tools = False
     last_pytest_exit_code: Optional[int] = None
     cmd_failure_counts: Dict[Tuple[str, int, str], int] = {}
@@ -1051,7 +1066,6 @@ def run_coding_agent() -> None:
 
     try:
         for turn in range(1, max_turns + 1):
-            patch_file_retry_attempted = False
             console.print(f"\n[bold magenta]── Turn {turn}/{max_turns} Reasoning & Planning... ──[/bold magenta]")
 
             try:
@@ -1069,7 +1083,10 @@ def run_coding_agent() -> None:
                     "extra_body": {"options": {"num_ctx": 8192}},
                 }
                 if not rewrite_requested and not empty_fallback_no_tools:
-                    req_kwargs["tools"] = repair_tools if task_type == "repair" else TOOL_DEFINITIONS
+                    if task_type == "repair":
+                        req_kwargs["tools"] = repair_tools
+                    else:
+                        req_kwargs["tools"] = TOOL_DEFINITIONS
                     req_kwargs["tool_choice"] = "auto"
                 response = client.chat.completions.create(**req_kwargs)
             except (APITimeoutError, APIConnectionError, APIError) as exc:
@@ -1386,9 +1403,6 @@ def run_coding_agent() -> None:
                     except Exception:
                         args = {}
 
-                if patch_file_retry_pending and fn_name == "patch_file":
-                    patch_file_retry_attempted = True
-
                 if fn_name == "run_command" and "cwd" not in args:
                     args["cwd"] = target_working_dir
 
@@ -1418,19 +1432,6 @@ def run_coding_agent() -> None:
                 else:
                     try:
                         blocked_edit = False
-                        if (
-                            patch_file_retry_pending
-                            and fn_name not in ("patch_file", "read_file")
-                        ):
-                            result = {
-                                "error": (
-                                    "The corrective retry must use patch_file. "
-                                    "Do not run commands or use another edit tool."
-                                )
-                            }
-                            patch_file_retry_aborted = True
-                            blocked_edit = True
-
                         if not blocked_edit and fn_name in ("write_file", "patch_file"):
                             rel_target = str(args.get("path", ""))
                             if (
@@ -1479,19 +1480,11 @@ def run_coding_agent() -> None:
                                             })
                                             noop_rejected = True
                                             blocked_edit = True
-                        if (
-                            noop_rejected
-                            or edit_rejected
-                            or patch_file_retry_pending
-                        ) and fn_name == "run_command":
+                        if (noop_rejected or edit_rejected) and fn_name == "run_command":
                             reason = (
-                                "A corrective patch is still required; pytest and other commands are blocked until an implementation edit succeeds."
-                                if patch_file_retry_pending
-                                else (
-                                    "Previous patch was rejected as a no-op."
-                                    if noop_rejected
-                                    else "Previous patch was rejected because its content was invalid Python."
-                                )
+                                "Previous patch was rejected as a no-op."
+                                if noop_rejected
+                                else f"Previous {last_edit_fn or 'edit'} was rejected: {last_edit_error or 'see the tool result'}"
                             )
                             result = {
                                 "error": f"{reason} Generate a valid implementation edit before rerunning pytest."
@@ -1513,8 +1506,6 @@ def run_coding_agent() -> None:
                                     "Provide concrete string values, not JSON schema definitions."
                                 )
                             }
-                            if "patch_file_retry_aborted" in locals():
-                                patch_file_retry_aborted = True
                             blocked_edit = True
                         if not blocked_edit:
                             result = dispatch_tool(fn_name, args)
@@ -1530,8 +1521,8 @@ def run_coding_agent() -> None:
                                 needs_test_verification = True
                             else:
                                 edit_rejected = True
-                                if fn_name == "patch_file":
-                                    patch_file_rejected = True
+                                last_edit_fn = fn_name
+                                last_edit_error = edit_error_text(result)
                     except Exception as e:
                         result = {"error": f"Dispatcher exception on {fn_name}: {e}"}
 
@@ -1542,9 +1533,8 @@ def run_coding_agent() -> None:
                 if fn_name in ("patch_file", "write_file") and isinstance(result, str) and result.startswith("Successfully"):
                     noop_rejected = False
                     edit_rejected = False
-                    patch_file_rejected = False
-                    patch_file_retry_used = False
-                    patch_file_retry_pending = False
+                    last_edit_error = ""
+                    last_edit_fn = ""
                     files_modified = True
                     mod_rel = str(args.get("path", "")).lstrip("./")
                     if mod_rel:
@@ -1648,51 +1638,10 @@ def run_coding_agent() -> None:
                         "content": f"Tool result for {fn_name}: {tool_result_content}",
                     })
 
-            if patch_file_retry_pending and not patch_file_retry_attempted:
-                console.print(
-                    "[bold red]✗ Corrective turn ended without a patch_file attempt; aborting repair.[/bold red]"
-                )
-                break
-
-            if patch_file_retry_aborted:
-                console.print(
-                    "[bold red]✗ Corrective retry used an invalid tool; aborting repair.[/bold red]"
-                )
-                break
-
-            if patch_file_retry_pending and patch_file_rejected:
-                console.print(
-                    "[bold red]✗ Corrective patch_file attempt failed; aborting without AST fallback.[/bold red]"
-                )
-                break
-
-            if (
-                patch_file_rejected
-                and task_type == "repair"
-                and not patch_file_retry_used
-            ):
-                patch_file_rejected = False
-                patch_file_retry_used = True
-                last_patch_error = str(result.get("error", result) if isinstance(result, dict) else result)
-                patch_file_retry_pending = True
-                edit_rejected = False
-                messages.append({
-                    "role": "system",
-                    "content": (
-                        f"Previous patch_file result:\n{last_patch_error}\n\n"
-                        "Inspect the exact file lines and produce one corrected patch_file call."
-                    ),
-                })
-                console.print(
-                    "[bold yellow]⚠ patch_file failed; allowing one corrective model turn.[/bold yellow]"
-                )
-                continue
-
             if (
                 (noop_rejected or edit_rejected)
                 and task_type == "repair"
                 and not rewrite_requested
-                and not patch_file_retry_pending
             ):
                 cands = [
                     p for p in tb_paths
@@ -1709,11 +1658,7 @@ def run_coding_agent() -> None:
                     diag_msg = (
                         build_noop_diagnosis(target, src, last_failure or init_out)
                         if noop_rejected
-                        else (
-                            "The previous full-file patch was rejected because it was not valid complete Python source. "
-                            "Return a corrected implementation function in a single ```python block. "
-                            "Do not return JSON, tool calls, placeholders, or test-file changes."
-                        )
+                        else describe_edit_rejection(last_edit_fn, last_edit_error)
                     )
                     rewrite_target = target
                     rewrite_fn = fn
@@ -1738,6 +1683,7 @@ def run_coding_agent() -> None:
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
                     )
+                    console.print(f"[dim]DIAG: {diag_msg}[/dim]")
                     messages = [
                         {
                             "role": "system",
