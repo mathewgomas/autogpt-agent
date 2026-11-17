@@ -204,6 +204,74 @@ def test_first_function_and_pick_target_where_fallback(tmp_path: Path) -> None:
     assert pick_target(where_failure, ["invoice.py"], str(tmp_path)) == ("invoice.py", "calculate_invoice_total")
 
 
+
+def test_expand_local_imports_discovers_direct_and_package_imports(tmp_path):
+    from agent import expand_local_imports
+
+    (tmp_path / "invoice.py").write_text(
+        "from pricing import apply_discount\n"
+        "import tax\n"
+        "from ledger import rates\n"
+        "import json\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pricing.py").write_text(
+        "def apply_discount(total, rate):\n    return total * (1-rate)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tax.py").write_text(
+        "def calculate_tax(total):\n    return total * 0.1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ledger").mkdir()
+    (tmp_path / "ledger" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "ledger" / "rates.py").write_text(
+        "def get_rate():\n    return 0.1\n", encoding="utf-8"
+    )
+    (tmp_path / "pricing.py").write_text(
+        "from helpers import normalize\n"
+        "def apply_discount(total, rate):\n    return total * (1-rate)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "helpers.py").write_text(
+        "def normalize(value):\n    return value\n", encoding="utf-8"
+    )
+    (tmp_path / "unrelated.py").write_text(
+        "def unrelated():\n    pass\n",
+        encoding="utf-8",
+    )
+
+    result = expand_local_imports(["invoice.py"], str(tmp_path))
+
+    assert result == [
+        "invoice.py", "ledger/__init__.py", "ledger/rates.py",
+        "pricing.py", "tax.py",
+    ]
+
+
+def test_expand_local_imports_does_not_duplicate_seeds_or_follow_missing_modules(tmp_path):
+    from agent import expand_local_imports
+
+    (tmp_path / "invoice.py").write_text(
+        "from missing_package import calculate\n"
+        "from pricing import apply_discount\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pricing.py").write_text(
+        "def apply_discount(total, rate):\n    return total\n",
+        encoding="utf-8",
+    )
+
+    result = expand_local_imports(
+        ["invoice.py", "pricing.py"], str(tmp_path)
+    )
+
+    assert result == ["invoice.py", "pricing.py"]
+
+
+
+
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 

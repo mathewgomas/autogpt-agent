@@ -437,6 +437,76 @@ def project_python_files(cwd: str) -> List[Path]:
     )
 
 
+def _resolve_workspace_module(mod_name: str, root: Path) -> List[str]:
+    """Resolve an unambiguous dotted module name to workspace-relative Python file(s)."""
+    parts = [part for part in (mod_name or "").split(".") if part]
+    if not parts:
+        return []
+    rel_base = Path(*parts)
+    candidates = [
+        rel_base.with_suffix(".py"),
+        rel_base / "__init__.py",
+    ]
+    resolved: List[str] = []
+    for cand in candidates:
+        full = (root / cand).resolve()
+        try:
+            rel = full.relative_to(root)
+        except ValueError:
+            continue
+        if full.is_file():
+            resolved.append(rel.as_posix())
+    return resolved if len(resolved) == 1 else []
+
+
+def expand_local_imports(seed_paths: Iterable[str], cwd: str) -> List[str]:
+    """Expand seed paths with direct, unambiguous local workspace imports only."""
+    root = Path(cwd).resolve()
+    discovered: Set[str] = set()
+    seeds: List[str] = []
+
+    for raw in seed_paths:
+        rel = str(raw).lstrip("./")
+        if not rel:
+            continue
+        full = (root / rel).resolve()
+        try:
+            norm = full.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if full.is_file() and norm not in discovered:
+            discovered.add(norm)
+            seeds.append(norm)
+
+    # Inspect only the original seeds. Newly discovered modules are not traversed.
+    for rel_path in seeds:
+        full_path = root / rel_path
+        if full_path.suffix != ".py":
+            continue
+        try:
+            tree = ast.parse(full_path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+
+        for node in ast.walk(tree):
+            module_names = []
+            if isinstance(node, ast.Import):
+                module_names.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                module_names.append(node.module)
+                module_names.extend(
+                    f"{node.module}.{alias.name}"
+                    for alias in node.names
+                    if alias.name != "*"
+                )
+
+            for module_name in module_names:
+                for match in _resolve_workspace_module(module_name, root):
+                    discovered.add(match)
+
+    return sorted(discovered)
+
+
 def is_test_file(path: Path, root: Optional[Path] = None) -> bool:
     """Identify pytest test modules and configuration files.
 
@@ -1008,13 +1078,12 @@ def run_coding_agent() -> None:
             goal_files = re.findall(r"([\w./-]+\.py)", user_goal)
             failed_test_paths = re.findall(r"FAILED\s+([\w./-]+\.py)::", init_out)
             raw_tb_paths = re.findall(r"([\w./-]+\.py):\d+", init_out)
-            tb_paths = sorted(
-                {
-                    p
-                    for p in (raw_tb_paths + failed_test_paths + goal_files)
-                    if (Path(target_working_dir) / p).exists() and "site-packages" not in p
-                }
-            )
+            seed_tb_paths = [
+                p
+                for p in (raw_tb_paths + failed_test_paths + goal_files)
+                if (Path(target_working_dir) / p).exists() and "site-packages" not in p
+            ]
+            tb_paths = expand_local_imports(seed_tb_paths, target_working_dir)
             if not tb_paths:
                 tb_paths = [
                     f for f in goal_files
