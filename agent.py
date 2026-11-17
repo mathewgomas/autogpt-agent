@@ -23,6 +23,7 @@ from memory.memory import load_recent_memories, save_memory
 from tools.code_index import format_repo_digest
 from tools.test_discovery import detect_test_command
 from tools.symbols import Symbol, format_candidates, list_symbols, resolve_symbol
+from tools.excerpts import build_excerpt
 from tools.registry import TOOL_DEFINITIONS, dispatch_tool
 
 console = Console()
@@ -459,6 +460,15 @@ def is_test_file(path: Path, root: Optional[Path] = None) -> bool:
     )
 
 
+def failure_names(failure: str) -> List[str]:
+    """Function and class names called by the failing assertions, in order of appearance."""
+    asserts = "\n".join(l for l in failure.splitlines() if l.lstrip().startswith(">"))
+    skip = {"assert", "round", "len", "int", "float", "str", "sum", "abs"}
+    names = [n for n in re.findall(r"(\w+)\(", asserts) if n not in skip]
+    names += [n for n in re.findall(r"=\s*(\w+)\(", failure) if n not in skip]
+    return names
+
+
 def _qualify_from_failure(failure: str, name: str, matches: List[Symbol]) -> str:
     """Resolve an ambiguous method name from `receiver = ClassName(...)` in pytest output."""
     receivers = re.findall(rf"(\w+)\.{re.escape(name)}\(", failure)
@@ -470,12 +480,36 @@ def _qualify_from_failure(failure: str, name: str, matches: List[Symbol]) -> str
     return ""
 
 
+def qualify_excerpt_names(
+    failure: str, names: List[str], source: str
+) -> List[str]:
+    """Qualify excerpt targets using symbols and evidence from one source file."""
+    symbols = list_symbols(source)
+    qualified: List[str] = []
+
+    for name in names:
+        matches = [
+            sym for sym in symbols
+            if sym.name == name
+            or sym.qualname == name
+            or sym.qualname.endswith("." + name)
+        ]
+
+        if len(matches) > 1:
+            resolved = _qualify_from_failure(failure, name, matches)
+            qualified.append(resolved or name)
+        elif len(matches) == 1:
+            qualified.append(matches[0].qualname)
+        else:
+            # Preserve class names and other useful names not represented as functions.
+            qualified.append(name)
+
+    return list(dict.fromkeys(qualified))
+
+
 def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
     """Find the file and function or method called by the failing assertion."""
-    asserts = "\n".join(l for l in failure.splitlines() if l.lstrip().startswith(">"))
-    skip = {"assert", "round", "len", "int", "float", "str", "sum", "abs"}
-    names = [n for n in re.findall(r"(\w+)\(", asserts) if n not in skip]
-    names += [n for n in re.findall(r"=\s*(\w+)\(", failure) if n not in skip]
+    names = failure_names(failure)
 
     for name in names:
         for candidate in candidates:
@@ -990,14 +1024,20 @@ def run_coding_agent() -> None:
             non_test_files = [p for p in tb_paths if not is_test_file(Path(p))]
             test_files = [p for p in tb_paths if is_test_file(Path(p))]
 
+            excerpt_names = failure_names(init_out)
+            excerpt_chars = int(os.getenv("REPAIR_EXCERPT_CHARS", "2000"))
             implementation_sections: List[str] = []
             for rel_f in non_test_files[:3]:
                 full_f = Path(target_working_dir) / rel_f
                 files_read.add(rel_f)
                 files_read.add(str(full_f))
+                source = full_f.read_text(encoding="utf-8")
+                file_excerpt_names = qualify_excerpt_names(
+                    init_out, excerpt_names, source
+                )
                 implementation_sections.append(
                     f"--- {rel_f} ---\n"
-                    f"{full_f.read_text(encoding='utf-8')[:2000]}"
+                    f"{build_excerpt(source, file_excerpt_names, excerpt_chars)}"
                 )
 
             test_sections: List[str] = []
