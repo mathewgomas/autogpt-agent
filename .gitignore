@@ -2,5 +2,6 @@
 __pycache__/
 .env
 logs/
-memory/
+/memory/*
+!/memory/memory.py
 *.log

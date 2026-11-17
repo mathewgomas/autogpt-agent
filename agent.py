@@ -1683,7 +1683,6 @@ def run_coding_agent() -> None:
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
                     )
-                    console.print(f"[dim]DIAG: {diag_msg}[/dim]")
                     messages = [
                         {
                             "role": "system",
