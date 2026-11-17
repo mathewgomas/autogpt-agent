@@ -320,6 +320,69 @@ def test_local_callee_context_fails_closed_on_relative_or_missing_imports(tmp_pa
 
     assert local_callee_context(rel_src, "run", str(tmp_path)) == ""
 
+
+def test_pick_target_switches_after_partial_multifile_fix(tmp_path):
+    from agent import pick_target
+
+    (tmp_path / "pricing.py").write_text(
+        "def apply_discount(price: float, discount_pct: float) -> float:\n"
+        "    return round(price * (1 - discount_pct / 100), 2)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "invoice.py").write_text(
+        "from pricing import apply_discount\n\n"
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    discounted = apply_discount(price, discount_pct)\n"
+        "    return round(discounted * (1 - tax_rate), 2)\n",
+        encoding="utf-8",
+    )
+
+    partial_failure = (
+        "============================= test session starts ==============================\n"
+        "test_billing.py .F                                                       [100%]\n"
+        "=================================== FAILURES ===================================\n"
+        "_________________________ test_calculate_invoice_total _________________________\n"
+        "    def test_calculate_invoice_total():\n"
+        ">       assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n"
+        "E       assert 171.0 == 189.0\n"
+        "E        +  where 171.0 = calculate_invoice_total(200.0, 10.0, 0.05)\n"
+        "FAILED test_billing.py::test_calculate_invoice_total\n"
+    )
+
+    assert pick_target(partial_failure, ["pricing.py", "invoice.py"], str(tmp_path)) == (
+        "invoice.py",
+        "calculate_invoice_total",
+    )
+
+
+def test_rank_repair_targets_orders_upstream_callees_before_callers(tmp_path):
+    from agent import rank_repair_targets
+
+    (tmp_path / "pricing.py").write_text(
+        "def apply_discount(price: float, discount_pct: float) -> float:\n"
+        "    return round(price - discount_pct, 2)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "invoice.py").write_text(
+        "from pricing import apply_discount\n\n"
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    discounted = apply_discount(price, discount_pct)\n"
+        "    return round(discounted, 2)\n",
+        encoding="utf-8",
+    )
+
+    both_failing = (
+        "=================================== FAILURES ===================================\n"
+        ">       assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n"
+        ">       assert apply_discount(200.0, 10.0) == 180.0\n"
+    )
+
+    ranked = rank_repair_targets(both_failing, ["invoice.py", "pricing.py"], str(tmp_path))
+    assert ranked == [
+        ("pricing.py", "apply_discount"),
+        ("invoice.py", "calculate_invoice_total"),
+    ]
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 

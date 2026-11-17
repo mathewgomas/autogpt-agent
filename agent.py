@@ -532,11 +532,12 @@ def is_test_file(path: Path, root: Optional[Path] = None) -> bool:
 
 def failure_names(failure: str) -> List[str]:
     """Function and class names called by the failing assertions, in order of appearance."""
-    asserts = "\n".join(l for l in failure.splitlines() if l.lstrip().startswith(">"))
+    fail_section = failure.split("= FAILURES =", 1)[-1]
+    asserts = "\n".join(l for l in fail_section.splitlines() if l.lstrip().startswith(">"))
     skip = {"assert", "round", "len", "int", "float", "str", "sum", "abs"}
     names = [n for n in re.findall(r"(\w+)\(", asserts) if n not in skip]
-    names += [n for n in re.findall(r"=\s*(\w+)\(", failure) if n not in skip]
-    return names
+    names += [n for n in re.findall(r"=\s*(\w+)\(", fail_section) if n not in skip]
+    return list(dict.fromkeys(names))
 
 
 def _qualify_from_failure(failure: str, name: str, matches: List[Symbol]) -> str:
@@ -577,31 +578,85 @@ def qualify_excerpt_names(
     return list(dict.fromkeys(qualified))
 
 
-def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
-    """Find the file and function or method called by the failing assertion."""
-    names = failure_names(failure)
+def rank_repair_targets(failure: str, candidates: List[str], cwd: str) -> List[Tuple[str, str]]:
+    """Return failing (file, function) pairs ordered with upstream callees before callers."""
+    root = Path(cwd).resolve()
+    cand_set = {Path(c).as_posix() for c in candidates}
+    defined_syms: Dict[str, List[Symbol]] = {}
+    sources: Dict[str, str] = {}
+    imports_map: Dict[str, Set[str]] = {}
 
-    for name in names:
+    for candidate in candidates:
+        norm_cand = Path(candidate).as_posix()
+        fp = Path(cwd, candidate)
+        try:
+            source = fp.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        sources[candidate] = source
+        defined_syms[candidate] = list_symbols(source)
+        deps: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for match in _resolve_workspace_module(alias.name, root):
+                        if match in cand_set and match != norm_cand:
+                            deps.add(match)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                for match in _resolve_workspace_module(node.module, root):
+                    if match in cand_set and match != norm_cand:
+                        deps.add(match)
+        imports_map[norm_cand] = deps
+
+    fail_section = failure.split("= FAILURES =", 1)[-1]
+    candidate_names = failure_names(failure)
+    if not candidate_names:
+        candidate_names = list(
+            dict.fromkeys(re.findall(r"FAILED\s+[^\s:]+::test_([A-Za-z0-9_]+)", fail_section))
+        )
+
+    pairs: List[Tuple[str, str]] = []
+    for name in candidate_names:
         for candidate in candidates:
-            try:
-                source = Path(cwd, candidate).read_text(encoding="utf-8")
-                tree = ast.parse(source)
-            except (OSError, SyntaxError, UnicodeDecodeError):
+            if candidate not in sources:
                 continue
-
-            matches = [s for s in list_symbols(source) if s.name == name]
+            matches = [s for s in defined_syms[candidate] if s.name == name]
             if len(matches) > 1:
-                qualified = _qualify_from_failure(failure, name, matches)
-                if qualified:
-                    return candidate, qualified
-                return candidate, name
-            if matches or any(
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name == name
-                for node in ast.walk(tree)
-            ):
-                return candidate, name
+                qualified = _qualify_from_failure(failure, name, matches) or name
+                pair = (candidate, qualified)
+            elif len(matches) == 1:
+                pair = (candidate, name)
+            else:
+                continue
+            if pair not in pairs:
+                pairs.append(pair)
 
+    ordered: List[Tuple[str, str]] = []
+    visited: Set[Tuple[str, str]] = set()
+
+    def visit(pair: Tuple[str, str]) -> None:
+        if pair in visited:
+            return
+        visited.add(pair)
+        norm_file = Path(pair[0]).as_posix()
+        for dep_norm in sorted(imports_map.get(norm_file, set())):
+            for other in pairs:
+                if Path(other[0]).as_posix() == dep_norm:
+                    visit(other)
+        ordered.append(pair)
+
+    for pair in pairs:
+        visit(pair)
+
+    return ordered
+
+
+def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
+    """Find the highest-priority file and function or method called by the failing assertion."""
+    ranked = rank_repair_targets(failure, candidates, cwd)
+    if ranked:
+        return ranked[0]
     return (candidates[0], "") if candidates else ("", "")
 
 
@@ -1492,6 +1547,20 @@ def run_coding_agent() -> None:
                         "stopping to avoid an endless repair loop.[/bold red]"
                     )
                     break
+
+                # Re-evaluate failing target from fresh pytest output after partial repair.
+                cands = [
+                    cand for cand in tb_paths
+                    if not is_test_file(Path(cand)) and (Path(target_working_dir) / cand).exists()
+                ]
+                next_target, next_fn = pick_target(out, cands, target_working_dir)
+                if next_target and (next_target != rewrite_target or next_fn != rewrite_fn):
+                    console.print(
+                        f"[bold cyan]→ Re-attributed failing target to {next_target}::{next_fn or '<module>'}[/bold cyan]"
+                    )
+                    rewrite_target = next_target
+                    rewrite_fn = next_fn
+                    rewrite_attempts = 0
 
                 # Re-enter validated rewrite mode using the latest on-disk source.
                 target_path = Path(target_working_dir) / rewrite_target
