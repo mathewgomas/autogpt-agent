@@ -436,8 +436,18 @@ def project_python_files(cwd: str) -> List[Path]:
     )
 
 
-def is_test_file(path: Path) -> bool:
-    """Identify pytest test modules and configuration files."""
+def is_test_file(path: Path, root: Optional[Path] = None) -> bool:
+    """Identify pytest test modules and configuration files.
+
+    Directory names are judged relative to the workspace root (the working directory
+    when no root is given), so a workspace that merely lives under a directory named
+    "test" or "tests" is not misclassified.
+    """
+    if path.is_absolute():
+        try:
+            path = path.relative_to(root if root is not None else Path.cwd())
+        except (ValueError, OSError):
+            pass
     parts = {part.lower() for part in path.parts}
     name = path.name.lower()
     return (
@@ -575,11 +585,11 @@ def enclosing_class_context(src: str, fn: str) -> str:
 
 
 def failing_test_source(cwd: str, failure: str) -> str:
-    m = re.search(r"_{3,} (test_\w+) _{3,}", failure)
+    m = re.search(r"_{3,} ((?:\w+\.)*test_\w+)(?:\[[^\]\n]*\])? _{3,}", failure)
     if not m:
         return ""
     for p in project_python_files(cwd):
-        if not is_test_file(p):
+        if not is_test_file(p, Path(cwd)):
             continue
         try:
             src = p.read_text(encoding="utf-8")
@@ -1002,7 +1012,10 @@ def run_coding_agent() -> None:
 
             implementation_blob = "\n\n".join(implementation_sections)
             test_blob = "\n\n".join(test_sections)
-            failing_tests = re.findall(r"FAILED\s+[\w./-]+::([\w_]+)", init_out)
+            failing_tests = [
+                t.replace("::", ".")
+                for t in re.findall(r"FAILED\s+[\w./-]+::([\w:]+)", init_out)
+            ]
             repair_state = {
                 "framework": det_info.get("framework", "pytest"),
                 "failing_file": non_test_files[0] if non_test_files else (tb_paths[0] if tb_paths else "unknown"),
@@ -1456,7 +1469,7 @@ def run_coding_agent() -> None:
                             rel_target = str(args.get("path", ""))
                             if (
                                 task_type == "repair"
-                                and (Path(rel_target).name.startswith("test_") or "/tests/" in f"/{rel_target}")
+                                and is_test_file(Path(rel_target), Path(target_working_dir))
                                 and not any(w in user_goal.lower() for w in ("update test", "modify test", "add test", "fix test"))
                             ):
                                 result = {"error": f"Blocked: do not modify test file '{rel_target}'. Fix the implementation file instead."}
