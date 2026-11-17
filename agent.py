@@ -22,6 +22,7 @@ from planner import plan_tasks
 from memory.memory import load_recent_memories, save_memory
 from tools.code_index import format_repo_digest
 from tools.test_discovery import detect_test_command
+from tools.symbols import Symbol, format_candidates, list_symbols, resolve_symbol
 from tools.registry import TOOL_DEFINITIONS, dispatch_tool
 
 console = Console()
@@ -448,6 +449,17 @@ def is_test_file(path: Path) -> bool:
     )
 
 
+def _qualify_from_failure(failure: str, name: str, matches: List[Symbol]) -> str:
+    """Resolve an ambiguous method name from `receiver = ClassName(...)` in pytest output."""
+    receivers = re.findall(rf"(\w+)\.{re.escape(name)}\(", failure)
+    for receiver in dict.fromkeys(receivers):
+        for cls in re.findall(rf"\b{re.escape(receiver)}\s*=\s*(\w+)\(", failure):
+            hits = [m for m in matches if m.class_path and m.class_path[-1] == cls]
+            if len(hits) == 1:
+                return hits[0].qualname
+    return ""
+
+
 def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
     """Find the file and function or method called by the failing assertion."""
     asserts = "\n".join(l for l in failure.splitlines() if l.lstrip().startswith(">"))
@@ -463,7 +475,13 @@ def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str
             except (OSError, SyntaxError, UnicodeDecodeError):
                 continue
 
-            if any(
+            matches = [s for s in list_symbols(source) if s.name == name]
+            if len(matches) > 1:
+                qualified = _qualify_from_failure(failure, name, matches)
+                if qualified:
+                    return candidate, qualified
+                return candidate, name
+            if matches or any(
                 isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and node.name == name
                 for node in ast.walk(tree)
@@ -484,17 +502,12 @@ def first_function(src: str) -> str:
 
 
 def find_func(src: str, name: str) -> Optional[ast.FunctionDef]:
-    """Find a top-level function or a class method by name."""
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return None
+    """Find a top-level function or class method by bare or qualified name.
 
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name == name:
-                return node
-    return None
+    Returns None when the name is missing or ambiguous; use resolve_symbol for candidates.
+    """
+    symbol, _ = resolve_symbol(src, name)
+    return symbol.node if symbol else None
 
 
 def stub_function(src: str, fn: str) -> str:
@@ -538,7 +551,7 @@ def enclosing_class_context(src: str, fn: str) -> str:
         ]
 
         if not any(
-            child.name == fn and child.lineno == target.lineno
+            child.name == target.name and child.lineno == target.lineno
             for child in methods
         ):
             continue
@@ -589,20 +602,26 @@ def apply_function_rewrite(
     except SyntaxError as exc:
         return None, f"Syntax error: {exc}"
 
-    old_fn = find_func(src, fn)
-    if old_fn is None:
+    short = fn.rsplit(".", 1)[-1]
+    old_symbol, candidates = resolve_symbol(src, fn)
+    if old_symbol is None:
+        if candidates:
+            return None, (
+                f"`{fn}` is ambiguous; use one of: {format_candidates(candidates)}."
+            )
         return None, f"Function or method `{fn}` not found."
+    old_fn = old_symbol.node
 
     new_fn = next(
         (
             node for node in ast.walk(new_tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == fn
+            and node.name == short
         ),
         None,
     )
     if new_fn is None:
-        return None, f"Your reply must define `{fn}`."
+        return None, f"Your reply must define `{short}`."
 
     if type(old_fn) is not type(new_fn):
         return None, f"Keep the original function type for `{fn}`."
@@ -646,7 +665,7 @@ def apply_function_rewrite(
         (
             node for node in ast.walk(updated_tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == fn
+            and node.name == short
             and node.lineno == old_fn.lineno
         ),
         None,
@@ -668,6 +687,7 @@ def module_imports(src: str) -> str:
 
 
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "") -> str:
+    short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
     if goal:
         msg += (
@@ -684,12 +704,12 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
             f"Enclosing class context (existing attributes and constructor; do not change):\n"
             f"```python\n{class_context}\n```\n\n"
         )
-    msg += f"Current `{fn}` in {target} (body removed, it was wrong):\n```python\n{fn_src}\n```\n\n"
+    msg += f"Current `{short}` in {target} (body removed, it was wrong):\n```python\n{fn_src}\n```\n\n"
     m = re.search(r">\s+assert (.+)", failure)
     if m:
         msg += f"The test asserts: {m.group(1)}. "
     msg += (
-        f"Write the complete `{fn}` with a correct body so the test passes. Keep the same name and signature. "
+        f"Write the complete `{short}` with a correct body so the test passes. Keep the same name and signature. "
         f"Reply with just that one function in a ```python block, starting at column zero with def or async def. "
         f"Indent the function body normally with four spaces. No class wrapper, imports, tests, or explanation."
     )
