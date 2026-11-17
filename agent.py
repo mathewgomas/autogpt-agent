@@ -800,7 +800,81 @@ def module_imports(src: str) -> str:
     )
 
 
-def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "") -> str:
+def local_callee_context(src: str, fn: str, cwd: str, budget: int = 1200) -> str:
+    """Return source definitions of unambiguous workspace-imported functions called by `fn`."""
+    if not fn or not cwd:
+        return ""
+    fnode = find_func(src, fn)
+    if fnode is None:
+        return ""
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return ""
+
+    root = Path(cwd).resolve()
+    from_imports: Dict[str, Tuple[str, str]] = {}
+    module_aliases: Dict[str, str] = {}
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local_name = alias.asname or alias.name
+                from_imports[local_name] = (node.module, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local_alias = alias.asname or alias.name.split(".")[0]
+                if "." not in alias.name or alias.asname:
+                    module_aliases[local_alias] = alias.name
+
+    targets: List[Tuple[str, str]] = []
+    for node in ast.walk(fnode):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id in from_imports:
+            pair = from_imports[node.func.id]
+            if pair not in targets:
+                targets.append(pair)
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in module_aliases
+        ):
+            pair = (module_aliases[node.func.value.id], node.func.attr)
+            if pair not in targets:
+                targets.append(pair)
+
+    sections: List[str] = []
+    used = 0
+    for mod_name, sym_name in targets:
+        matches = _resolve_workspace_module(mod_name, root)
+        if len(matches) != 1:
+            continue
+        rel_mod = matches[0]
+        try:
+            mod_src = (root / rel_mod).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        sym, ambiguous = resolve_symbol(mod_src, sym_name)
+        if sym is None or ambiguous:
+            continue
+        mod_lines = mod_src.splitlines()
+        snippet = "\n".join(mod_lines[sym.node.lineno - 1 : sym.node.end_lineno])
+        block = f"# From {rel_mod}:\n{snippet}"
+        if used + len(block) > budget and sections:
+            break
+        if len(block) > budget and not sections:
+            continue
+        sections.append(block)
+        used += len(block)
+
+    return "\n\n".join(sections)
+
+
+def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
     if goal:
@@ -817,6 +891,11 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
         msg += (
             f"Enclosing class context (existing attributes and constructor; do not change):\n"
             f"```python\n{class_context}\n```\n\n"
+        )
+    if callee_context:
+        msg += (
+            f"Imported local callee definitions (read-only context; do not modify here):\n"
+            f"```python\n{callee_context}\n```\n\n"
         )
     msg += f"Current `{short}` in {target} (body removed, it was wrong):\n```python\n{fn_src}\n```\n\n"
     m = re.search(r">\s+assert (.+)", failure)
@@ -1434,6 +1513,7 @@ def run_coding_agent() -> None:
                         imports=module_imports(rewrite_src),
                         class_context=enclosing_class_context(rewrite_src, rewrite_fn),
                         goal=user_goal,
+                        callee_context=local_callee_context(rewrite_src, rewrite_fn, target_working_dir),
                     )
                     if rewrite_fn
                     else build_rewrite_prompt(
@@ -1821,6 +1901,7 @@ def run_coding_agent() -> None:
                             imports=module_imports(src),
                             class_context=enclosing_class_context(src, fn),
                             goal=user_goal,
+                            callee_context=local_callee_context(src, fn, target_working_dir),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
@@ -1867,6 +1948,7 @@ def run_coding_agent() -> None:
                             imports=module_imports(src),
                             class_context=enclosing_class_context(src, fn),
                             goal=user_goal,
+                            callee_context=local_callee_context(src, fn, target_working_dir),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)

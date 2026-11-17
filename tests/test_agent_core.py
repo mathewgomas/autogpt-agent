@@ -272,6 +272,54 @@ def test_expand_local_imports_does_not_duplicate_seeds_or_follow_missing_modules
 
 
 
+
+def test_local_callee_context_includes_unambiguous_called_functions(tmp_path):
+    from agent import local_callee_context
+
+    (tmp_path / "pricing.py").write_text(
+        "def apply_discount(price: float, discount_pct: float) -> float:\n"
+        "    return round(price * (1 - discount_pct / 100), 2)\n\n"
+        "def unused_helper() -> None:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tax.py").write_text(
+        "def add_tax(amount: float, rate: float) -> float:\n"
+        "    return round(amount * (1 + rate), 2)\n",
+        encoding="utf-8",
+    )
+    invoice_src = (
+        "from pricing import apply_discount, unused_helper\n"
+        "import tax\n\n"
+        "def calculate_invoice_total(price: float, discount_pct: float, rate: float) -> float:\n"
+        "    discounted = apply_discount(price, discount_pct)\n"
+        "    return tax.add_tax(discounted, rate)\n"
+    )
+
+    ctx = local_callee_context(invoice_src, "calculate_invoice_total", str(tmp_path))
+
+    assert "def apply_discount(" in ctx
+    assert "def add_tax(" in ctx
+    assert "unused_helper" not in ctx
+
+
+def test_local_callee_context_fails_closed_on_relative_or_missing_imports(tmp_path):
+    from agent import local_callee_context
+
+    (tmp_path / "pricing.py").write_text(
+        "def apply_discount(price: float) -> float:\n"
+        "    return price\n",
+        encoding="utf-8",
+    )
+    rel_src = (
+        "from .pricing import apply_discount\n"
+        "from missing_mod import ghost\n\n"
+        "def run(x: float) -> float:\n"
+        "    return ghost(apply_discount(x))\n"
+    )
+
+    assert local_callee_context(rel_src, "run", str(tmp_path)) == ""
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 
