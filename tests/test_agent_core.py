@@ -411,7 +411,7 @@ def test_function_source_for_prompt_shows_body_on_retry() -> None:
     stubbed = function_source_for_prompt(src, "calculate_invoice_total", show_existing_body=False)
     full = function_source_for_prompt(src, "calculate_invoice_total", show_existing_body=True)
 
-    assert "..." in stubbed
+    assert "TODO" in stubbed and "tax_rate / 100" not in stubbed
     assert "tax_rate / 100" in full
 
     prompt = build_function_prompt(
