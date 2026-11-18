@@ -1124,6 +1124,11 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
             v for v in div_vars
             if isinstance(bound_args.get(v), (int, float)) and 0 < abs(bound_args[v]) < 1
         ]
+        undivided_pct_vars = undivided_percentage_vars(fn_src, bound_args)
+        percentage_named = [
+            v for v in undivided_pct_vars
+            if "pct" in v.lower() or "percent" in v.lower()
+        ]
         if decimal_div_vars:
             bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
             bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
@@ -1145,6 +1150,20 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
                 f"- Bound call inputs: ({bindings_str})\n"
                 f"- Bug: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage.\n"
                 f"- Required change: Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. {pct_note}\n\n"
+            )
+        elif percentage_named:
+            bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+            bad_pct = ", ".join(f"`{k}={bound_args[k]!r}`" for k in percentage_named)
+            callee_hint = ""
+            if callee_context:
+                m_callee = re.search(r"def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", callee_context)
+                if m_callee:
+                    callee_hint = f" or call `{m_callee.group(1)}(...)`"
+            msg += (
+                f"CRITICAL ARITHMETIC FIX:\n"
+                f"- Bound call inputs: ({bindings_str})\n"
+                f"- Bug: {bad_pct} is a 0-100 percentage, not a decimal fraction, so multiplying by `{percentage_named[0]}` directly scales by {bound_args[percentage_named[0]]!r}x.\n"
+                f"- Required change: Divide `{percentage_named[0]}` by 100 (`{percentage_named[0]} / 100`){callee_hint}, while keeping decimal rates (< 1) undivided.\n\n"
             )
         elif div_vars:
             vlist = ", ".join(f"`{v}`" for v in div_vars)

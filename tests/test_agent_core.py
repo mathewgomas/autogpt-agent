@@ -521,6 +521,45 @@ def test_undivided_percentage_vars_positive_and_negative_cases() -> None:
     # Negative 4: empty or non-numeric bound_args
     assert undivided_percentage_vars(pos_src, {}) == []
 
+
+def test_build_function_prompt_flags_undivided_percentage_parameter() -> None:
+    from agent import build_function_prompt
+
+    failed_fn = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    subtotal = price * (1 - discount_pct)\n"
+        "    return round(subtotal * (1 + tax_rate), 2)\n"
+    )
+    failure = (
+        ">       assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n"
+        "E       assert -1890.0 == 189.0\n"
+    )
+    prompt = build_function_prompt(
+        "invoice.py",
+        "calculate_invoice_total",
+        failed_fn,
+        "def test_calculate_invoice_total():\n    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n",
+        failure,
+        callee_context="# From pricing.py:\ndef apply_discount(price: float, discount_pct: float) -> float:\n    return price * (1 - discount_pct / 100)\n",
+    )
+    assert "`discount_pct=10.0`" in prompt
+    assert "`discount_pct / 100`" in prompt
+    assert "`apply_discount(...)`" in prompt
+
+    # Non-percentage quantity > 1 must NOT trigger percentage guidance
+    qty_fn = (
+        "def line_total(unit_price: float, quantity: int) -> float:\n"
+        "    return unit_price * quantity\n"
+    )
+    qty_prompt = build_function_prompt(
+        "cart.py",
+        "line_total",
+        qty_fn,
+        "def test_line_total():\n    assert line_total(20.0, 10) == 200.0\n",
+        ">       assert line_total(20.0, 10) == 200.0\nE       assert 0.0 == 200.0\n",
+    )
+    assert "CRITICAL ARITHMETIC FIX:" not in qty_prompt
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 
