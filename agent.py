@@ -763,6 +763,50 @@ def _div_by_100_vars(fn_src: str) -> List[str]:
     return found
 
 
+def undivided_percentage_vars(
+    fn_src: str,
+    bound_args: Dict[str, Any],
+) -> List[str]:
+    """Return parameter names bound to >1 values used in arithmetic without `/ 100` or helper delegation."""
+    if not bound_args:
+        return []
+    try:
+        tree = ast.parse(fn_src)
+    except SyntaxError:
+        return []
+
+    div100 = set(_div_by_100_vars(fn_src))
+    delegated: set[str] = set()
+    arithmetic_uses: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for arg in node.args:
+                if isinstance(arg, ast.Name):
+                    delegated.add(arg.id)
+            for kw in node.keywords:
+                if isinstance(kw.value, ast.Name):
+                    delegated.add(kw.value.id)
+        elif isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Mult, ast.Sub, ast.Add, ast.Div)
+        ):
+            for operand in (node.left, node.right):
+                if isinstance(operand, ast.Name):
+                    arithmetic_uses.add(operand.id)
+
+    flagged: List[str] = []
+    for name, val in bound_args.items():
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        if abs(val) <= 1:
+            continue
+        if name in div100 or name in delegated:
+            continue
+        if name in arithmetic_uses and name not in flagged:
+            flagged.append(name)
+    return flagged
+
+
 def function_source_for_prompt(src: str, fn: str, show_existing_body: bool = False) -> str:
     """Return full function source on same-target retries, or stubbed signature initially."""
     fnode = find_func(src, fn) if fn else None

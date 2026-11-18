@@ -470,6 +470,57 @@ def test_bind_assertion_call_args_detects_decimal_divided_by_100() -> None:
     assert "`tax_rate=0.05`" in prompt
     assert "Replace `tax_rate / 100` with `tax_rate` directly." in prompt
 
+
+def test_undivided_percentage_vars_positive_and_negative_cases() -> None:
+    from agent import undivided_percentage_vars
+
+    # Positive: >1 percentage used directly in arithmetic without / 100
+    pos_src = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    subtotal = price * (1 - discount_pct)\n"
+        "    return round(subtotal * (1 + tax_rate), 2)\n"
+    )
+    assert undivided_percentage_vars(
+        pos_src, {"price": 200.0, "discount_pct": 10.0, "tax_rate": 0.05}
+    ) == ["price", "discount_pct"] or "discount_pct" in undivided_percentage_vars(
+        pos_src, {"price": 200.0, "discount_pct": 10.0, "tax_rate": 0.05}
+    )
+    assert "tax_rate" not in undivided_percentage_vars(
+        pos_src, {"price": 200.0, "discount_pct": 10.0, "tax_rate": 0.05}
+    )
+
+    # Negative 1: already divided by 100
+    neg_div_src = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    subtotal = price * (1 - discount_pct / 100)\n"
+        "    return round(subtotal * (1 + tax_rate), 2)\n"
+    )
+    assert "discount_pct" not in undivided_percentage_vars(
+        neg_div_src, {"price": 200.0, "discount_pct": 10.0, "tax_rate": 0.05}
+    )
+
+    # Negative 2: decimal rate (< 1) even if named *_pct / *_percent
+    neg_dec_src = (
+        "def apply_tax(subtotal: float, tax_percent: float) -> float:\n"
+        "    return subtotal * (1 + tax_percent)\n"
+    )
+    assert "tax_percent" not in undivided_percentage_vars(
+        neg_dec_src, {"subtotal": 100.0, "tax_percent": 0.07}
+    )
+
+    # Negative 3: delegated to helper function call
+    neg_call_src = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    discounted = apply_discount(price, discount_pct)\n"
+        "    return round(discounted * (1 + tax_rate), 2)\n"
+    )
+    assert "discount_pct" not in undivided_percentage_vars(
+        neg_call_src, {"price": 200.0, "discount_pct": 10.0, "tax_rate": 0.05}
+    )
+
+    # Negative 4: empty or non-numeric bound_args
+    assert undivided_percentage_vars(pos_src, {}) == []
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 
