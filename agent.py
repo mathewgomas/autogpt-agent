@@ -1047,6 +1047,38 @@ def describe_edit_rejection(fn_name: str, error: str) -> str:
     )
 
 
+def describe_rewrite_rejection(
+    rewrite_error: Optional[str],
+    rewrite_src: Optional[str],
+    rewrite_fn: Optional[str],
+) -> str:
+    """Build corrective guidance when a function/file rewrite candidate is rejected."""
+    detail = ""
+    if (
+        rewrite_error == "Your function logic is unchanged."
+        and rewrite_src
+        and rewrite_fn
+    ):
+        fnode = find_func(rewrite_src, rewrite_fn)
+        if fnode is not None:
+            current_body = "\n".join(
+                rewrite_src.splitlines()[fnode.lineno - 1 : fnode.end_lineno]
+            )
+            detail = (
+                f"\nCurrent failing implementation (do NOT repeat this unchanged):\n"
+                f"```python\n{current_body}\n```\n"
+                "Change the arithmetic or logic so it satisfies the failing assertion "
+                "(check whether rate inputs such as 0.05 are already decimal fractions rather than 0-100 percentages).\n"
+            )
+    return (
+        "Rewrite rejected; original file was not changed. "
+        f"Reason: {rewrite_error or 'No candidate produced.'} "
+        f"{detail}"
+        "Return one complete corrected function in a Python code block. "
+        "Start def at column zero and use normal four-space body indentation."
+    )
+
+
 def build_rewrite_prompt(target: str, src: str, failure: str = "", tests: str = "", note: str = "", goal: str = "") -> str:
     msg = f"{note}\n\n" if note else ""
     if goal:
@@ -1557,11 +1589,8 @@ def run_coding_agent() -> None:
                     })
                     messages.append({
                         "role": "system",
-                        "content": (
-                            "Rewrite rejected; original file was not changed. "
-                            f"Reason: {rewrite_error or 'No candidate produced.'} "
-                            "Return one complete corrected function in a Python code block. "
-                          "Start def at column zero and use normal four-space body indentation."
+                        "content": describe_rewrite_rejection(
+                            rewrite_error, rewrite_src, rewrite_fn
                         ),
                     })
                     rewrite_rejection_streak += 1
