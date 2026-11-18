@@ -6,13 +6,20 @@ from openai import OpenAI
 from config import CODER_MODEL, FAST_MODEL, LLM_API_KEY, LLM_BASE_URL, REVIEW_MODEL
 
 
-def apply_seed_options(kwargs: Dict[str, Any]) -> Dict[str, Any]:
-    """Return request kwargs with optional deterministic seed settings applied."""
+def apply_seed_options(kwargs: Dict[str, Any], attempt: int = 0) -> Dict[str, Any]:
+    """Return request kwargs with optional deterministic seed settings applied.
+
+    Attempt 0 is fully greedy (temperature 0). Retries use seed + attempt and keep the
+    caller's temperature, so a rejected answer is not reproduced verbatim while the
+    whole run stays reproducible for a given SEED.
+    """
     result = dict(kwargs)
     seed_val = os.getenv("SEED") or os.getenv("LLM_SEED")
     if seed_val is not None and seed_val != "":
-        result["temperature"] = 0
-        result["seed"] = int(seed_val)
+        retry = max(0, int(attempt))
+        if retry == 0:
+            result["temperature"] = 0
+        result["seed"] = int(seed_val) + retry
     return result
 
 

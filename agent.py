@@ -1635,7 +1635,7 @@ def run_coding_agent() -> None:
                 req_kwargs: Dict[str, Any] = {
                     "model": active_model,
                     "messages": messages,
-                    "temperature": 0.35 if rejection_streak > 0 else 0.15,
+                    "temperature": 0.35 if (rejection_streak > 0 or rewrite_rejection_streak > 0) else 0.15,
                     "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "2048")) if task_type == "repair" else 512,
                     "frequency_penalty": 0.2,
                     "extra_body": {"options": {"num_ctx": 8192}},
@@ -1646,7 +1646,9 @@ def run_coding_agent() -> None:
                     else:
                         req_kwargs["tools"] = TOOL_DEFINITIONS
                     req_kwargs["tool_choice"] = "auto"
-                req_kwargs = apply_seed_options(req_kwargs)
+                req_kwargs = apply_seed_options(
+                    req_kwargs, attempt=rejection_streak + rewrite_rejection_streak
+                )
                 response = client.chat.completions.create(**req_kwargs)
             except (APITimeoutError, APIConnectionError, APIError) as exc:
                 empty_streak += 1
