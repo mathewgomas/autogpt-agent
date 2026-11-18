@@ -699,6 +699,50 @@ def stub_function(src: str, fn: str) -> str:
 
 
 
+def bind_assertion_call_args(fn_src: str, fn_name: str, failure: str) -> Dict[str, Any]:
+    """Bind parameter names in `fn_src` to literal arguments from `> assert fn(...)` in `failure`."""
+    short = fn_name.rsplit(".", 1)[-1]
+    try:
+        fn_tree = ast.parse(fn_src)
+    except SyntaxError:
+        return {}
+    fnode = next(
+        (
+            n for n in ast.walk(fn_tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == short
+        ),
+        None,
+    )
+    if fnode is None:
+        return {}
+    params = [a.arg for a in fnode.args.args if a.arg not in ("self", "cls")]
+
+    m = re.search(rf">\s+assert\s+({re.escape(short)}\([^\n]+?\))\s*(?:==|!=|<=|>=|<|>)", failure)
+    if not m:
+        return {}
+    try:
+        call_expr = ast.parse(m.group(1), mode="eval").body
+    except SyntaxError:
+        return {}
+    if not isinstance(call_expr, ast.Call):
+        return {}
+
+    bound: Dict[str, Any] = {}
+    for idx, arg_node in enumerate(call_expr.args):
+        if idx < len(params):
+            try:
+                bound[params[idx]] = ast.literal_eval(arg_node)
+            except Exception:
+                pass
+    for kw in call_expr.keywords:
+        if kw.arg:
+            try:
+                bound[kw.arg] = ast.literal_eval(kw.value)
+            except Exception:
+                pass
+    return bound
+
+
 def _div_by_100_vars(fn_src: str) -> List[str]:
     """Return variable names divided by 100 in `fn_src`."""
     try:
@@ -1062,8 +1106,21 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     if m_eval:
         msg += f"Latest assertion failure: {m_eval.group(1).strip()}. Verify your arithmetic matches the expected value. "
         if "..." not in fn_src:
+            bound_args = bind_assertion_call_args(fn_src, short, failure)
             div_vars = _div_by_100_vars(fn_src)
-            if div_vars:
+            decimal_div_vars = [
+                v for v in div_vars
+                if isinstance(bound_args.get(v), (int, float)) and 0 < abs(bound_args[v]) < 1
+            ]
+            if decimal_div_vars:
+                bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+                bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
+                msg += (
+                    f"Bound call inputs: ({bindings_str}). "
+                    f"Error: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage. "
+                    f"Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. "
+                )
+            elif div_vars:
                 vlist = ", ".join(f"`{v}`" for v in div_vars)
                 msg += (
                     f"Note: Your code divides {vlist} by 100. "

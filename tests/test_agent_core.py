@@ -442,6 +442,33 @@ def test_build_function_prompt_flags_div_by_100_on_numeric_mismatch() -> None:
     assert "`tax_rate`" in prompt
     assert "without dividing by 100" in prompt
 
+
+def test_bind_assertion_call_args_detects_decimal_divided_by_100() -> None:
+    from agent import bind_assertion_call_args, build_function_prompt
+
+    failed_fn = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    subtotal = price * (1 - discount_pct / 100)\n"
+        "    return round(subtotal * (1 + tax_rate / 100), 2)\n"
+    )
+    failure = (
+        ">       assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n"
+        "E       assert 180.09 == 189.0\n"
+    )
+    bound = bind_assertion_call_args(failed_fn, "calculate_invoice_total", failure)
+    assert bound == {"price": 200.0, "discount_pct": 10.0, "tax_rate": 0.05}
+
+    prompt = build_function_prompt(
+        "invoice.py",
+        "calculate_invoice_total",
+        failed_fn,
+        "def test_calculate_invoice_total():\n    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n",
+        failure,
+    )
+    assert "Bound call inputs: (price=200.0, discount_pct=10.0, tax_rate=0.05)" in prompt
+    assert "`tax_rate=0.05`" in prompt
+    assert "Replace `tax_rate / 100` with `tax_rate` directly." in prompt
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 
