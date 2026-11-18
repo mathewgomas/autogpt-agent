@@ -439,8 +439,9 @@ def test_build_function_prompt_flags_div_by_100_on_numeric_mismatch() -> None:
         "def test_calculate_invoice_total():\n    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n",
         ">       assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\nE       assert 180.09 == 189.0\n",
     )
-    assert "`tax_rate`" in prompt
-    assert "without dividing by 100" in prompt
+    assert "`tax_rate=0.05`" in prompt
+    assert "Replace `tax_rate / 100` with `tax_rate` directly." in prompt
+    assert "`discount_pct=10.0`" in prompt
 
 
 def test_bind_assertion_call_args_detects_decimal_divided_by_100() -> None:

@@ -842,7 +842,7 @@ def failure_evidence(failure: str, limit: int = 1800) -> str:
 
 
 def rewrite_limit_reached(
-    target_attempts: int, total_attempts: int, per_target: int = 3, total: int = 5
+    target_attempts: int, total_attempts: int, per_target: int = 4, total: int = 6
 ) -> bool:
     """True when either the per-target or the global rewrite budget is spent."""
     return target_attempts >= per_target or total_attempts >= total
@@ -1115,10 +1115,23 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
             if decimal_div_vars:
                 bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
                 bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
+                pct_args = [
+                    f"`{k}={v!r}`"
+                    for k, v in bound_args.items()
+                    if k not in decimal_div_vars
+                    and ("pct" in k or "percent" in k or k in div_vars)
+                    and isinstance(v, (int, float))
+                    and abs(v) >= 1
+                ]
+                pct_note = (
+                    f" Keep dividing percentage parameter(s) {', '.join(pct_args)} (>= 1) by 100 (or use imported helper functions). "
+                    if pct_args
+                    else " "
+                )
                 msg += (
                     f"Bound call inputs: ({bindings_str}). "
                     f"Error: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage. "
-                    f"Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. "
+                    f"Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly.{pct_note}"
                 )
             elif div_vars:
                 vlist = ", ".join(f"`{v}`" for v in div_vars)
