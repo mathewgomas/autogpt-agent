@@ -6,6 +6,16 @@ from openai import OpenAI
 from config import CODER_MODEL, FAST_MODEL, LLM_API_KEY, LLM_BASE_URL, REVIEW_MODEL
 
 
+def apply_seed_options(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Return request kwargs with optional deterministic seed settings applied."""
+    result = dict(kwargs)
+    seed_val = os.getenv("SEED") or os.getenv("LLM_SEED")
+    if seed_val is not None and seed_val != "":
+        result["temperature"] = 0
+        result["seed"] = int(seed_val)
+    return result
+
+
 def _build_client(timeout: float) -> OpenAI:
     return OpenAI(
         base_url=LLM_BASE_URL,
@@ -28,7 +38,7 @@ def chat_completion(
     kwargs: Dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "temperature": 0 if (os.getenv("SEED") or os.getenv("LLM_SEED")) else temperature,
+        "temperature": temperature,
         "max_tokens": max_tokens,
         "frequency_penalty": 0.2,
         "extra_body": {
@@ -37,12 +47,10 @@ def chat_completion(
             }
         },
     }
-    seed_val = os.getenv("SEED") or os.getenv("LLM_SEED")
-    if seed_val is not None and seed_val != "":
-        kwargs["seed"] = int(seed_val)
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
+    kwargs = apply_seed_options(kwargs)
     return client.chat.completions.create(**kwargs)
 
 

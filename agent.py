@@ -5,6 +5,7 @@ import time
 import shutil
 import re
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -17,7 +18,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 
 from config import CODER_MODEL, ENABLE_DEEP_REVIEW, FAST_MODEL, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, REVIEW_MODEL
-from llm import coder_llm, planner_llm, review_llm
+from llm import apply_seed_options, coder_llm, planner_llm, review_llm
 from planner import plan_tasks
 from memory.memory import load_recent_memories, save_memory
 from tools.code_index import format_repo_digest
@@ -1364,6 +1365,7 @@ def run_coding_agent() -> None:
                     else:
                         req_kwargs["tools"] = TOOL_DEFINITIONS
                     req_kwargs["tool_choice"] = "auto"
+                req_kwargs = apply_seed_options(req_kwargs)
                 response = client.chat.completions.create(**req_kwargs)
             except (APITimeoutError, APIConnectionError, APIError) as exc:
                 empty_streak += 1
