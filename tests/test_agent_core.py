@@ -400,6 +400,30 @@ def test_describe_rewrite_rejection_surfaces_unchanged_body() -> None:
     assert "tax_rate / 100" in msg
     assert "decimal fractions" in msg
 
+
+def test_function_source_for_prompt_shows_body_on_retry() -> None:
+    from agent import build_function_prompt, function_source_for_prompt
+
+    src = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    return round(price * (1 + tax_rate / 100), 2)\n"
+    )
+    stubbed = function_source_for_prompt(src, "calculate_invoice_total", show_existing_body=False)
+    full = function_source_for_prompt(src, "calculate_invoice_total", show_existing_body=True)
+
+    assert "..." in stubbed
+    assert "tax_rate / 100" in full
+
+    prompt = build_function_prompt(
+        "invoice.py",
+        "calculate_invoice_total",
+        full,
+        "def test_calculate_invoice_total():\n    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n",
+        ">       assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\nE       assert 180.09 == 189.0\n",
+    )
+    assert "previous attempt failed" in prompt
+    assert "180.09 == 189.0" in prompt
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 

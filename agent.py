@@ -698,6 +698,16 @@ def stub_function(src: str, fn: str) -> str:
     return "\n".join(header + [f"{indent}# TODO: write the correct body"])
 
 
+
+def function_source_for_prompt(src: str, fn: str, show_existing_body: bool = False) -> str:
+    """Return full function source on same-target retries, or stubbed signature initially."""
+    fnode = find_func(src, fn) if fn else None
+    if fnode is None:
+        return src
+    if show_existing_body:
+        return "\n".join(src.splitlines()[fnode.lineno - 1 : fnode.end_lineno])
+    return stub_function(src, fn)
+
 def enclosing_class_context(src: str, fn: str) -> str:
     """Return the enclosing class header and constructor, excluding the target method."""
     try:
@@ -1019,10 +1029,18 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
             f"Imported local callee definitions (read-only context; do not modify here):\n"
             f"```python\n{callee_context}\n```\n\n"
         )
-    msg += f"Current `{short}` in {target} (body removed, it was wrong):\n```python\n{fn_src}\n```\n\n"
+    body_note = (
+        "previous attempt failed; inspect the math/logic and replace it"
+        if "..." not in fn_src
+        else "body removed, it was wrong"
+    )
+    msg += f"Current `{short}` in {target} ({body_note}):\n```python\n{fn_src}\n```\n\n"
     m = re.search(r">\s+assert (.+)", failure)
     if m:
         msg += f"The test asserts: {m.group(1)}. "
+    m_eval = re.search(r"E\s+assert\s+([^\n]+)", failure)
+    if m_eval:
+        msg += f"Latest assertion failure: {m_eval.group(1).strip()}. Verify your arithmetic matches the expected value. "
     msg += (
         f"Write the complete `{short}` with a correct body so the test passes. Keep the same name and signature. "
         f"Reply with just that one function in a ```python block, starting at column zero with def or async def. "
@@ -1667,8 +1685,11 @@ def run_coding_agent() -> None:
                 rewrite_requested = True
                 rewrite_rejection_streak = 0
 
-                fnode = find_func(rewrite_src, rewrite_fn) if rewrite_fn else None
-                fn_src = stub_function(rewrite_src, rewrite_fn) if fnode else rewrite_src
+                fn_src = function_source_for_prompt(
+                    rewrite_src,
+                    rewrite_fn or "",
+                    show_existing_body=(rewrite_attempts >= 1),
+                )
 
                 prompt_text = (
                     build_function_prompt(
