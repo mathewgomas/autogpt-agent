@@ -2225,9 +2225,10 @@ def run_coding_agent() -> None:
                     if not is_test_file(Path(p)) and (Path(target_working_dir) / p).exists()
                 ]
                 if cands:
-                    target = cands[0]
+                    target, fn = pick_target(last_failure or init_out, cands, target_working_dir)
+                    if not target:
+                        target, fn = cands[0], ""
                     src = (Path(target_working_dir) / target).read_text(encoding="utf-8")
-                    _, fn = pick_target(last_failure or init_out, [target], target_working_dir)
                     if not fn and "def allow(" in src:
                         fn = "allow"
                     fnode = find_func(src, fn) if fn else None
