@@ -842,7 +842,7 @@ def failure_evidence(failure: str, limit: int = 1800) -> str:
 
 
 def rewrite_limit_reached(
-    target_attempts: int, total_attempts: int, per_target: int = 3, total: int = 6
+    target_attempts: int, total_attempts: int, per_target: int = 3, total: int = 5
 ) -> bool:
     """True when either the per-target or the global rewrite budget is spent."""
     return target_attempts >= per_target or total_attempts >= total
