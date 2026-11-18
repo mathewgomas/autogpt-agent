@@ -529,12 +529,17 @@ def test_detect_test_command_and_repository_summary(tmp_path: Path) -> None:
 
 
 def test_planner_fallback_and_tier_constants(monkeypatch) -> None:
+    import importlib
+    import config
     import planner
-    from config import CODER_MODEL, FAST_MODEL, REVIEW_MODEL
 
-    assert FAST_MODEL == "qwen2.5:0.5b"
-    assert CODER_MODEL == "qwen2.5-coder:1.5b"
-    assert REVIEW_MODEL == "qwen2.5-coder:7b"
+    for var in ("FAST_MODEL", "CODER_MODEL", "REVIEW_MODEL", "LLM_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    importlib.reload(config)
+
+    assert config.FAST_MODEL == "qwen2.5:0.5b"
+    assert config.CODER_MODEL == "qwen2.5-coder:1.5b"
+    assert config.REVIEW_MODEL == "qwen2.5-coder:7b"
 
     # Verify graceful fallback when Ollama is offline in unit tests
     def _offline(*args, **kwargs):
