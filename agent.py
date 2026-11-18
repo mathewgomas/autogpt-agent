@@ -744,6 +744,72 @@ def enclosing_class_context(src: str, fn: str) -> str:
 
 
 
+def failure_evidence(failure: str, limit: int = 1800) -> str:
+    """Assertion, expected/actual and summary lines of a pytest failure, bounded.
+
+    A short report is returned unchanged. A long one keeps only the lines that carry
+    evidence (headings, `>` lines, `E` lines, file:line markers, FAILED summaries) and,
+    if that is still too long, its beginning and end, never just its tail.
+    """
+    if len(failure) <= limit:
+        return failure
+    keep = [
+        line.rstrip()
+        for line in failure.splitlines()
+        if line.lstrip().startswith((">", "E ", "FAILED", "ERROR"))
+        or re.match(r"\s*_{3,} .+ _{3,}\s*$", line)
+        or re.match(r"[\w./-]+\.py:\d+: ", line)
+    ]
+    text = "\n".join(keep) if keep else failure
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    return text[:head] + "\n# ... (omitted)\n" + text[-(limit - head):]
+
+
+def rewrite_limit_reached(
+    target_attempts: int, total_attempts: int, per_target: int = 3, total: int = 5
+) -> bool:
+    """True when either the per-target or the global rewrite budget is spent."""
+    return target_attempts >= per_target or total_attempts >= total
+
+
+def failing_test_context(src: str, node: ast.AST) -> str:
+    """Test source with its decorators and the same-file fixtures it uses."""
+    lines = src.splitlines()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        tree = None
+
+    def span(fn):
+        return min([fn.lineno] + [d.lineno for d in fn.decorator_list]), fn.end_lineno
+
+    fixtures = {}
+    if tree is not None:
+        for top in tree.body:
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                "fixture" in ast.unparse(d) for d in top.decorator_list
+            ):
+                fixtures[top.name] = top
+
+    needed = []
+    pending = [a.arg for a in node.args.args + node.args.kwonlyargs]
+    while pending:
+        fx = fixtures.get(pending.pop())
+        if fx is None or fx is node or fx in needed:
+            continue
+        needed.append(fx)
+        pending.extend(a.arg for a in fx.args.args + fx.args.kwonlyargs)
+    needed.sort(key=lambda fx: fx.lineno)
+
+    parts = []
+    for fn in [*needed, node]:
+        start, end = span(fn)
+        parts.append("\n".join(lines[start - 1:end]))
+    return "\n\n".join(parts)
+
+
 def failing_test_source(cwd: str, failure: str) -> str:
     m = re.search(r"_{3,} ((?:\w+\.)*test_\w+)(?:\[[^\]\n]*\])? _{3,}", failure)
     if not m:
@@ -757,7 +823,7 @@ def failing_test_source(cwd: str, failure: str) -> str:
             continue
         node = find_func(src, m.group(1))
         if node:
-            return "\n".join(src.splitlines()[node.lineno - 1 : node.end_lineno])
+            return failing_test_context(src, node)
     return ""
 
 
@@ -940,7 +1006,7 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
         )
     if test_src:
         msg += f"Failing test (do not change):\n```python\n{test_src}\n```\n\n"
-    msg += f"Pytest says:\n{failure[-600:]}\n\n"
+    msg += f"Pytest says:\n{failure_evidence(failure)}\n\n"
     if imports:
         msg += f"Available imports in {target}:\n```python\n{imports}\n```\n\n"
     if class_context:
@@ -1328,6 +1394,7 @@ def run_coding_agent() -> None:
     rewrite_requested = False
     rewrite_rejection_streak = 0
     rewrite_attempts = 0
+    rewrite_total_attempts = 0
     rewrite_target: Optional[str] = None
     rewrite_fn: Optional[str] = None
     rewrite_src: Optional[str] = None
@@ -1542,10 +1609,11 @@ def run_coding_agent() -> None:
                 last_pytest_exit_code = 1
                 needs_test_verification = True
                 rewrite_attempts += 1
+                rewrite_total_attempts += 1
 
-                if rewrite_attempts >= 3:
+                if rewrite_limit_reached(rewrite_attempts, rewrite_total_attempts):
                     console.print(
-                        "[bold red]✗ Three applied rewrites still fail pytest; "
+                        "[bold red]✗ Rewrite budget spent and pytest still fails; "
                         "stopping to avoid an endless repair loop.[/bold red]"
                     )
                     break
@@ -2033,8 +2101,9 @@ def run_coding_agent() -> None:
                             "role": "user",
                             "content": (
                                 f"{base_prompt}\n\n"
-                                "Compare the actual vs expected values in the AssertionError carefully "
-                                "(check sign +/- for tax/discounts and / 100.0 for percentages)."
+                                "Compare the actual vs expected values in the AssertionError carefully. "
+                                "Infer units and conventions (for example percent versus fraction) from the "
+                                "test's inputs and expected values, not from assumptions."
                             ),
                         },
                     ]

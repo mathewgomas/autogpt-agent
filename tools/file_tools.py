@@ -1,4 +1,5 @@
 import ast
+import re
 from pathlib import Path
 from typing import Dict, Any
 
@@ -49,6 +50,13 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
         return (
             f"Error: target_block matches {content.count(target_block)} locations in '{path}'. "
             "Include the enclosing `def ...:` function header in `target_block` and `replacement_block` to make it unique."
+        )
+    header = target_block.strip()
+    if re.match(r"(async\s+)?def\s", header) and header.endswith(":"):
+        return (
+            f"Rejected patch: target_block in '{path}' is only a function header, "
+            "so the old body would remain. Include the entire function (header and "
+            "body) in target_block and replacement_block."
         )
     patched = content.replace(target_block, replacement_block, 1)
     if patched == content:
