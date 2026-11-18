@@ -424,6 +424,24 @@ def test_function_source_for_prompt_shows_body_on_retry() -> None:
     assert "previous attempt failed" in prompt
     assert "180.09 == 189.0" in prompt
 
+
+def test_build_function_prompt_flags_div_by_100_on_numeric_mismatch() -> None:
+    from agent import build_function_prompt
+
+    failed_fn = (
+        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    return round(price * (1 + tax_rate / 100), 2)\n"
+    )
+    prompt = build_function_prompt(
+        "invoice.py",
+        "calculate_invoice_total",
+        failed_fn,
+        "def test_calculate_invoice_total():\n    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n",
+        ">       assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\nE       assert 180.09 == 189.0\n",
+    )
+    assert "`tax_rate`" in prompt
+    assert "without dividing by 100" in prompt
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 

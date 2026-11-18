@@ -699,6 +699,26 @@ def stub_function(src: str, fn: str) -> str:
 
 
 
+def _div_by_100_vars(fn_src: str) -> List[str]:
+    """Return variable names divided by 100 in `fn_src`."""
+    try:
+        tree = ast.parse(fn_src)
+    except SyntaxError:
+        return []
+    found: List[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and isinstance(node.right, ast.Constant)
+            and node.right.value in (100, 100.0)
+            and isinstance(node.left, ast.Name)
+            and node.left.id not in found
+        ):
+            found.append(node.left.id)
+    return found
+
+
 def function_source_for_prompt(src: str, fn: str, show_existing_body: bool = False) -> str:
     """Return full function source on same-target retries, or stubbed signature initially."""
     fnode = find_func(src, fn) if fn else None
@@ -1041,6 +1061,15 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     m_eval = re.search(r"E\s+assert\s+([^\n]+)", failure)
     if m_eval:
         msg += f"Latest assertion failure: {m_eval.group(1).strip()}. Verify your arithmetic matches the expected value. "
+        if "..." not in fn_src:
+            div_vars = _div_by_100_vars(fn_src)
+            if div_vars:
+                vlist = ", ".join(f"`{v}`" for v in div_vars)
+                msg += (
+                    f"Note: Your code divides {vlist} by 100. "
+                    "If a rate argument is already a decimal fraction (such as 0.05 for 5%), "
+                    "use it directly without dividing by 100. "
+                )
     msg += (
         f"Write the complete `{short}` with a correct body so the test passes. Keep the same name and signature. "
         f"Reply with just that one function in a ```python block, starting at column zero with def or async def. "
