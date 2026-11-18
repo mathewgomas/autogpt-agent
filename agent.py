@@ -1073,6 +1073,42 @@ def local_callee_context(src: str, fn: str, cwd: str, budget: int = 1200) -> str
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
+    if "..." not in fn_src and re.search(r"E\s+assert\s+[^\n]+", failure):
+        bound_args = bind_assertion_call_args(fn_src, short, failure)
+        div_vars = _div_by_100_vars(fn_src)
+        decimal_div_vars = [
+            v for v in div_vars
+            if isinstance(bound_args.get(v), (int, float)) and 0 < abs(bound_args[v]) < 1
+        ]
+        if decimal_div_vars:
+            bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+            bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
+            pct_args = [
+                f"`{k}={v!r}`"
+                for k, v in bound_args.items()
+                if k not in decimal_div_vars
+                and ("pct" in k or "percent" in k or k in div_vars)
+                and isinstance(v, (int, float))
+                and abs(v) >= 1
+            ]
+            pct_note = (
+                f"Keep dividing percentage parameter(s) {', '.join(pct_args)} (>= 1) by 100 (or call imported helper functions). "
+                if pct_args
+                else ""
+            )
+            msg += (
+                f"CRITICAL ARITHMETIC FIX:\n"
+                f"- Bound call inputs: ({bindings_str})\n"
+                f"- Bug: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage.\n"
+                f"- Required change: Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. {pct_note}\n\n"
+            )
+        elif div_vars:
+            vlist = ", ".join(f"`{v}`" for v in div_vars)
+            msg += (
+                f"Note: Your code divides {vlist} by 100. "
+                "If a rate argument is already a decimal fraction (such as 0.05 for 5%), "
+                "use it directly without dividing by 100.\n\n"
+            )
     if goal:
         msg += (
             "Original repair requirement (must be followed):\n"
@@ -1105,41 +1141,7 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     m_eval = re.search(r"E\s+assert\s+([^\n]+)", failure)
     if m_eval:
         msg += f"Latest assertion failure: {m_eval.group(1).strip()}. Verify your arithmetic matches the expected value. "
-        if "..." not in fn_src:
-            bound_args = bind_assertion_call_args(fn_src, short, failure)
-            div_vars = _div_by_100_vars(fn_src)
-            decimal_div_vars = [
-                v for v in div_vars
-                if isinstance(bound_args.get(v), (int, float)) and 0 < abs(bound_args[v]) < 1
-            ]
-            if decimal_div_vars:
-                bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
-                bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
-                pct_args = [
-                    f"`{k}={v!r}`"
-                    for k, v in bound_args.items()
-                    if k not in decimal_div_vars
-                    and ("pct" in k or "percent" in k or k in div_vars)
-                    and isinstance(v, (int, float))
-                    and abs(v) >= 1
-                ]
-                pct_note = (
-                    f" Keep dividing percentage parameter(s) {', '.join(pct_args)} (>= 1) by 100 (or use imported helper functions). "
-                    if pct_args
-                    else " "
-                )
-                msg += (
-                    f"Bound call inputs: ({bindings_str}). "
-                    f"Error: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage. "
-                    f"Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly.{pct_note}"
-                )
-            elif div_vars:
-                vlist = ", ".join(f"`{v}`" for v in div_vars)
-                msg += (
-                    f"Note: Your code divides {vlist} by 100. "
-                    "If a rate argument is already a decimal fraction (such as 0.05 for 5%), "
-                    "use it directly without dividing by 100. "
-                )
+
     msg += (
         f"Write the complete `{short}` with a correct body so the test passes. Keep the same name and signature. "
         f"Reply with just that one function in a ```python block, starting at column zero with def or async def. "
@@ -1787,7 +1789,7 @@ def run_coding_agent() -> None:
                 fn_src = function_source_for_prompt(
                     rewrite_src,
                     rewrite_fn or "",
-                    show_existing_body=(rewrite_attempts >= 1),
+                    show_existing_body=True,
                 )
 
                 prompt_text = (
