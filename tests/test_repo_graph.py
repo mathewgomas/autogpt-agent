@@ -3,8 +3,11 @@ from pathlib import Path
 from tools.repo_graph import (
     CallEdge,
     RankedModule,
+    RepairPlan,
     RepoGraph,
     build_module_dependency_graph,
+    build_repair_plan,
+    format_repo_context,
     rank_relevant_modules,
     summarize_call_relationships,
     transitive_dependents,
@@ -197,3 +200,67 @@ def test_rank_relevant_modules_prioritizes_failing_callee_and_explains_reasons(t
     assert "unrelated.py" not in [r.module for r in ranked_1[:2]]
     assert ranked_1[0].score > ranked_1[1].score
     assert len(ranked_1[0].reasons) >= 1
+
+
+# 6. Layer 3: Repair planning, callee-first repair ordering, and bounded impacted-module context
+def test_build_repair_plan_orders_three_module_chain_callee_first_and_formats_context(tmp_path):
+    _write(
+        tmp_path,
+        "tax.py",
+        "def calc_tax(amount, rate):\n"
+        "    return amount * rate * 100\n",
+    )
+    _write(
+        tmp_path,
+        "pricing.py",
+        "def apply_discount(price, pct):\n"
+        "    return price * (1 - pct / 100)\n",
+    )
+    _write(
+        tmp_path,
+        "billing.py",
+        "from pricing import apply_discount\n"
+        "from tax import calc_tax\n\n"
+        "def build_total(price, pct, rate):\n"
+        "    sub = apply_discount(price, pct)\n"
+        "    return sub + calc_tax(sub, rate)\n",
+    )
+    _write(
+        tmp_path,
+        "unrelated.py",
+        "def noop():\n"
+        "    return None\n",
+    )
+
+    failure = (
+        "=================================== FAILURES ===================================\n"
+        "_______________________________ test_calc_tax __________________________________\n"
+        "test_billing.py:5: in test_calc_tax\n"
+        "    assert calc_tax(180.0, 0.05) == 9.0\n"
+        "E   assert 900.0 == 9.0\n"
+        "_____________________________ test_build_total _________________________________\n"
+        "test_billing.py:9: in test_build_total\n"
+        "    assert build_total(200.0, 10.0, 0.05) == 189.0\n"
+        "E   assert 1080.0 == 189.0\n"
+        "FAILED test_billing.py::test_calc_tax - assert 900.0 == 9.0\n"
+        "FAILED test_billing.py::test_build_total - assert 1080.0 == 189.0\n"
+    )
+
+    plan = build_repair_plan(str(tmp_path), failure, max_modules=4, budget=1600)
+    assert isinstance(plan, RepairPlan)
+    assert plan.primary_target == "tax.py"
+    # Both upstream callees (tax.py highest-scored, pricing.py transitive callee) precede caller billing.py
+    assert [t.module for t in plan.ordered_targets] == ["tax.py", "pricing.py", "billing.py"]
+    assert "unrelated.py" not in [t.module for t in plan.ordered_targets]
+
+    # Impacted-module context surfaces primary target + caller reference cleanly
+    assert "Primary target: tax.py" in plan.impacted_context
+    assert "billing.py:" in plan.impacted_context
+    assert "build_total -> tax.py::calc_tax" in plan.impacted_context
+    assert "unrelated.py" not in plan.impacted_context
+
+    # Deterministic & character-budget bounded
+    assert plan == build_repair_plan(str(tmp_path), failure, max_modules=4, budget=1600)
+    tight = format_repo_context(str(tmp_path), failure, budget=140)
+    assert len(tight) <= 140
+    assert tight != ""

@@ -492,3 +492,157 @@ def rank_relevant_modules(
 
     ranked.sort(key=lambda r: (-r.score, r.module))
     return ranked
+
+
+@dataclass(frozen=True)
+class RepairPlan:
+    primary_target: Optional[str]
+    ordered_targets: Tuple[RankedModule, ...]
+    impacted_context: str
+    verification_steps: Tuple[str, ...]
+
+
+def _order_targets_callee_first(
+    graph: RepoGraph,
+    ranked_targets: Sequence[RankedModule],
+) -> List[RankedModule]:
+    """Order implicated modules so upstream callees appear before downstream callers (cycle-safe)."""
+    by_mod = {r.module: r for r in ranked_targets}
+    target_set = set(by_mod.keys())
+    in_degree: Dict[str, int] = {m: 0 for m in target_set}
+    dependents_map: Dict[str, List[str]] = {m: [] for m in target_set}
+
+    # Edge dep -> mod means `dep` must be repaired before `mod` (since `mod` imports `dep`)
+    for mod in target_set:
+        for dep in graph.imports_of.get(mod, []):
+            if dep in target_set and dep != mod:
+                in_degree[mod] += 1
+                dependents_map[dep].append(mod)
+
+    ready = sorted(
+        [m for m, deg in in_degree.items() if deg == 0],
+        key=lambda m: (-by_mod[m].score, m),
+    )
+    ordered: List[RankedModule] = []
+    visited: Set[str] = set()
+
+    while ready:
+        curr = ready.pop(0)
+        if curr in visited:
+            continue
+        visited.add(curr)
+        ordered.append(by_mod[curr])
+        for nxt in dependents_map[curr]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0 and nxt not in visited:
+                ready.append(nxt)
+                ready.sort(key=lambda m: (-by_mod[m].score, m))
+
+    # Break any remaining cycle deterministically by highest score then module name
+    remaining = sorted(
+        [by_mod[m] for m in target_set if m not in visited],
+        key=lambda r: (-r.score, r.module),
+    )
+    ordered.extend(remaining)
+    return ordered
+
+
+def format_repo_context(
+    cwd: str,
+    failure: str,
+    graph: Optional[RepoGraph] = None,
+    call_edges: Optional[Sequence[CallEdge]] = None,
+    max_modules: int = 4,
+    max_edges: int = 12,
+    budget: int = 1600,
+) -> str:
+    """Format a deterministic, character-bounded impacted-module context summary."""
+    if budget <= 0:
+        return ""
+    repo = graph if graph is not None else build_module_dependency_graph(cwd)
+    edges = list(call_edges) if call_edges is not None else summarize_call_relationships(cwd, graph=repo)
+    implicated = [r for r in rank_relevant_modules(repo, edges, failure) if r.score > 0][:max_modules]
+    if not implicated:
+        return ""
+
+    ordered = _order_targets_callee_first(repo, implicated)
+    primary = ordered[0]
+    focus_set = {r.module for r in ordered}
+
+    lines: List[str] = [
+        f"Primary target: {primary.module} (score={primary.score}; {'; '.join(primary.reasons)})"
+    ]
+
+    for r in ordered:
+        deps = transitive_dependencies(repo, r.module)
+        rev = transitive_dependents(repo, r.module)
+        dep_str = ", ".join(deps["transitive"]) if deps["transitive"] else "none"
+        rev_str = ", ".join(rev["direct"]) if rev["direct"] else "none"
+        lines.append(
+            f"- {r.module} (score={r.score}): depends_on=[{dep_str}] | referenced_by=[{rev_str}]"
+        )
+
+    relevant_edges = [
+        e for e in edges
+        if e.caller_module in focus_set or e.callee_module in focus_set
+    ][:max_edges]
+    if relevant_edges:
+        lines.append("Cross-module call relationships:")
+        for e in relevant_edges:
+            lines.append(
+                f"- {e.caller_module}:{e.line} {e.caller_symbol} -> {e.callee_module}::{e.callee_symbol}"
+            )
+
+    out_lines: List[str] = []
+    used = 0
+    for line in lines:
+        add_len = len(line) + (1 if out_lines else 0)
+        if used + add_len > budget:
+            if not out_lines:
+                trimmed = line[: max(0, budget - 3)] + ("..." if budget > 3 else "")
+                if trimmed:
+                    out_lines.append(trimmed[:budget])
+            break
+        out_lines.append(line)
+        used += add_len
+
+    return "\n".join(out_lines)
+
+
+def build_repair_plan(
+    cwd: str,
+    failure: str,
+    graph: Optional[RepoGraph] = None,
+    call_edges: Optional[Sequence[CallEdge]] = None,
+    max_modules: int = 4,
+    max_edges: int = 12,
+    budget: int = 1600,
+) -> RepairPlan:
+    """Build a deterministic, callee-first repair and verification plan from repository graph signals."""
+    repo = graph if graph is not None else build_module_dependency_graph(cwd)
+    edges = list(call_edges) if call_edges is not None else summarize_call_relationships(cwd, graph=repo)
+    implicated = [r for r in rank_relevant_modules(repo, edges, failure) if r.score > 0][:max_modules]
+    ordered = tuple(_order_targets_callee_first(repo, implicated))
+    primary_target = ordered[0].module if ordered else None
+    impacted_context = format_repo_context(
+        cwd,
+        failure,
+        graph=repo,
+        call_edges=edges,
+        max_modules=max_modules,
+        max_edges=max_edges,
+        budget=budget,
+    )
+
+    verification_steps: List[str] = []
+    for r in ordered:
+        verification_steps.append(f"Verify unit behavior of {r.module}")
+    if ordered:
+        verification_steps.append("Run full pytest suite to confirm zero regressions")
+
+    return RepairPlan(
+        primary_target=primary_target,
+        ordered_targets=ordered,
+        impacted_context=impacted_context,
+        verification_steps=tuple(verification_steps),
+    )
