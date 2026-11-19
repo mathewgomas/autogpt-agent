@@ -2293,8 +2293,6 @@ def run_coding_agent() -> None:
                     if not target:
                         target, fn = cands[0], ""
                     src = (Path(target_working_dir) / target).read_text(encoding="utf-8")
-                    if not fn and "def allow(" in src:
-                        fn = "allow"
                     fnode = find_func(src, fn) if fn else None
                     fn_src = stub_function(src, fn) if fnode else src
                     diag_msg = (
