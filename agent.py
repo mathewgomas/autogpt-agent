@@ -1736,7 +1736,7 @@ def run_coding_agent() -> None:
                         fn_src = stub_function(src, fn) if fnode else src
                         console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
                         prompt_text = (
-                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), repo_context=_build_repo_context(target_working_dir, last_failure))
+                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), trace=(trace_failing_call(target_working_dir, target, fn, src, last_failure) if _trace_prompt_enabled() else ""), repo_context=_build_repo_context(target_working_dir, last_failure))
                             if fn
                             else build_rewrite_prompt(target, src, last_failure, goal=user_goal)
                         )
@@ -2344,6 +2344,11 @@ def run_coding_agent() -> None:
                             class_context=enclosing_class_context(src, fn),
                             goal=user_goal,
                             callee_context=local_callee_context(src, fn, target_working_dir),
+                            trace=(
+                                trace_failing_call(target_working_dir, target, fn, src, last_failure or init_out)
+                                if _trace_prompt_enabled()
+                                else ""
+                            ),
                             repo_context=_build_repo_context(target_working_dir, last_failure or init_out),
                         )
                         if fn
@@ -2392,6 +2397,11 @@ def run_coding_agent() -> None:
                             class_context=enclosing_class_context(src, fn),
                             goal=user_goal,
                             callee_context=local_callee_context(src, fn, target_working_dir),
+                            trace=(
+                                trace_failing_call(target_working_dir, target, fn, src, last_failure or init_out)
+                                if _trace_prompt_enabled()
+                                else ""
+                            ),
                             repo_context=_build_repo_context(target_working_dir, last_failure or init_out),
                         )
                         if fn
