@@ -1257,6 +1257,11 @@ def describe_edit_rejection(fn_name: str, error: str) -> str:
     )
 
 
+def _trace_prompt_enabled() -> bool:
+    """Return True only when ENABLE_TRACE_PROMPT is explicitly enabled (opt-in; default off for 3B stability)."""
+    return os.environ.get("ENABLE_TRACE_PROMPT", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def trace_failing_call(cwd: str, target: str, fn: str, src: str, failure: str) -> str:
     """Compact behavioral diagnosis of the failing call (summarized from raw sys.settrace output)."""
     if not (cwd and target and fn):
@@ -1827,12 +1832,16 @@ def run_coding_agent() -> None:
                         "role": "assistant",
                         "content": msg.content or "",
                     })
-                    rewrite_trace = trace_failing_call(
-                        target_working_dir,
-                        rewrite_target or "",
-                        rewrite_fn or "",
-                        rewrite_src or "",
-                        last_failure or init_out,
+                    rewrite_trace = (
+                        trace_failing_call(
+                            target_working_dir,
+                            rewrite_target or "",
+                            rewrite_fn or "",
+                            rewrite_src or "",
+                            last_failure or init_out,
+                        )
+                        if _trace_prompt_enabled()
+                        else ""
                     )
                     messages.append({
                         "role": "system",
@@ -1935,7 +1944,11 @@ def run_coding_agent() -> None:
                         class_context=enclosing_class_context(rewrite_src, rewrite_fn),
                         goal=user_goal,
                         callee_context=local_callee_context(rewrite_src, rewrite_fn, target_working_dir),
-                        trace=trace_failing_call(target_working_dir, rewrite_target, rewrite_fn, rewrite_src, out),
+                        trace=(
+                            trace_failing_call(target_working_dir, rewrite_target, rewrite_fn, rewrite_src, out)
+                            if _trace_prompt_enabled()
+                            else ""
+                        ),
                         repo_context=_build_repo_context(target_working_dir, out),
                     )
                     if rewrite_fn

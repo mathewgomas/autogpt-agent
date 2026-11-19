@@ -107,3 +107,16 @@ def test_trace_failing_call_traces_stateful_method_sequence(tmp_path):
     assert "TokenBucket.consume(amount=2, now=2.0) -> True" in traced
     assert "unchanged across calls:" in traced and "last_ts" in traced
     assert "self=TokenBucket(" not in traced
+
+
+def test_trace_prompt_injection_is_opt_in(monkeypatch):
+    from agent import _trace_prompt_enabled
+
+    monkeypatch.delenv("ENABLE_TRACE_PROMPT", raising=False)
+    assert _trace_prompt_enabled() is False
+
+    monkeypatch.setenv("ENABLE_TRACE_PROMPT", "0")
+    assert _trace_prompt_enabled() is False
+
+    monkeypatch.setenv("ENABLE_TRACE_PROMPT", "1")
+    assert _trace_prompt_enabled() is True
