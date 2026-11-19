@@ -113,5 +113,22 @@ benchmark-multifile-3: check-local
 	@echo "[4/4] Asserting green pytest suite across all 3 modules..."
 	@$(PYTEST) $(MULTIFILE3_DIR) && echo "  ✓ BENCHMARK-MULTIFILE-3 PASSED: Autonomous agent fixed the 3-module dependency chain!" || (echo "  ✗ BENCHMARK-MULTIFILE-3 FAILED: pytest did not pass" && exit 1)
 
+STATEFUL_DIR := /tmp/benchmark_stateful
+
+benchmark-stateful: check-local
+	@echo "[1/4] Initializing stateful TokenBucket benchmark fixture at $(STATEFUL_DIR)..."
+	@rm -rf $(STATEFUL_DIR) && mkdir -p $(STATEFUL_DIR)
+	@printf 'class TokenBucket:\n    def __init__(self, capacity: int, refill_per_sec: float) -> None:\n        self.capacity = capacity\n        self.refill_per_sec = refill_per_sec\n        self.tokens = float(capacity)\n        self.last_ts = 0.0\n\n    def consume(self, amount: int, now: float) -> bool:\n        elapsed = max(0.0, now - self.last_ts)\n        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n        if self.tokens >= amount:\n            self.tokens -= amount\n            return True\n        return False\n' > $(STATEFUL_DIR)/rate_limiter.py
+	@printf 'from rate_limiter import TokenBucket\n\ndef test_token_bucket_multi_call_refill():\n    bucket = TokenBucket(10, 1.0)\n    assert bucket.consume(8, now=0.0) is True\n    assert bucket.consume(4, now=2.0) is True\n    assert bucket.consume(2, now=2.0) is False\n' > $(STATEFUL_DIR)/test_rate_limiter.py
+	@printf '__pycache__/\n*.pyc\n' > $(STATEFUL_DIR)/.gitignore && git -C $(STATEFUL_DIR) init -q && git -C $(STATEFUL_DIR) config user.email "agent@local" && git -C $(STATEFUL_DIR) config user.name "AutoGPT"
+	@git -C $(STATEFUL_DIR) add . && git -C $(STATEFUL_DIR) commit -q -m "Initial buggy stateful TokenBucket"
+	@echo "[2/4] Verifying baseline stateful pytest failure capture..."
+	@$(PYTHON) -c 'from tools.registry import dispatch_tool; res = dispatch_tool("run_command", {"command": "pytest", "cwd": "$(STATEFUL_DIR)"}); assert res["exit_code"] == 1; print("  ✓ Baseline stateful failure captured")'
+	@curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"$(MODEL)","keep_alive":"30m"}' >/dev/null || true
+	@echo "[3/4] Executing autonomous agent on rate_limiter.py..."
+	@printf "Run pytest in $(STATEFUL_DIR), fix the bugs in rate_limiter.py, and verify tests pass.\n$(STATEFUL_DIR)\nn\n" | $(PYTHON) agent.py
+	@echo "[4/4] Asserting green pytest suite on stateful TokenBucket..."
+	@$(PYTEST) $(STATEFUL_DIR) && echo "  ✓ BENCHMARK-STATEFUL PASSED: Autonomous agent fixed TokenBucket!" || (echo "  ✗ BENCHMARK-STATEFUL FAILED: pytest did not pass" && exit 1)
+
 ci-local: test benchmark-auto
 	@echo "  ✓ CI-LOCAL PASSED: Unit tests and single-file TDD benchmark green!"
