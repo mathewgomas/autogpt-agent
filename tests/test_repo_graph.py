@@ -1,0 +1,199 @@
+from pathlib import Path
+
+from tools.repo_graph import (
+    CallEdge,
+    RankedModule,
+    RepoGraph,
+    build_module_dependency_graph,
+    rank_relevant_modules,
+    summarize_call_relationships,
+    transitive_dependents,
+    transitive_dependencies,
+)
+
+
+def _write(base: Path, rel: str, content: str) -> Path:
+    p = base / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
+# 1. Module discovery: workspace boundaries, excluded dirs, explicit file lists, syntax errors
+def test_module_discovery_excludes_ignored_dirs_and_handles_syntax_errors(tmp_path):
+    _write(tmp_path, "pkg/__init__.py", "")
+    _write(tmp_path, "pkg/core.py", "def compute(x):\n    return x + 1\n")
+    _write(tmp_path, "pkg/broken.py", "def oops(:\n    pass\n")
+    _write(tmp_path, ".venv/lib/site.py", "def ignored():\n    pass\n")
+    _write(tmp_path, "__pycache__/cached.py", "def ignored():\n    pass\n")
+    _write(tmp_path, ".git/hooks/pre.py", "def ignored():\n    pass\n")
+
+    graph = build_module_dependency_graph(str(tmp_path))
+    assert isinstance(graph, RepoGraph)
+    assert graph.modules == ["pkg/__init__.py", "pkg/core.py"]
+    assert "pkg/broken.py" in graph.syntax_errors
+    assert not any(m.startswith((".venv", "__pycache__", ".git")) for m in graph.modules)
+
+    explicit = build_module_dependency_graph(
+        str(tmp_path), files=["pkg/core.py", "../outside.py"]
+    )
+    assert explicit.modules == ["pkg/core.py"]
+
+
+# 2. Import graph: absolute imports, aliases, package imports, relative imports, ambiguous resolutions
+def test_import_graph_resolves_absolute_aliased_package_and_relative_imports(tmp_path):
+    _write(tmp_path, "billing/__init__.py", "from .tax import calc_tax\n")
+    _write(tmp_path, "billing/tax.py", "def calc_tax(amount, rate):\n    return amount * rate\n")
+    _write(
+        tmp_path,
+        "billing/pricing.py",
+        "from . import tax as tax_mod\n"
+        "from billing.tax import calc_tax as compute_tax\n"
+        "def apply_discount(price, pct):\n"
+        "    return price * (1 - pct / 100)\n",
+    )
+    _write(
+        tmp_path,
+        "billing/invoice.py",
+        "import billing.pricing as pr\n"
+        "from billing import calc_tax\n"
+        "def total(price, pct, rate):\n"
+        "    sub = pr.apply_discount(price, pct)\n"
+        "    return sub + calc_tax(sub, rate)\n",
+    )
+
+    graph = build_module_dependency_graph(str(tmp_path))
+    assert graph.imports_of["billing/__init__.py"] == ["billing/tax.py"]
+    assert graph.imports_of["billing/pricing.py"] == ["billing/tax.py"]
+    assert sorted(graph.imports_of["billing/invoice.py"]) == [
+        "billing/__init__.py",
+        "billing/pricing.py",
+    ]
+    assert sorted(graph.imported_by["billing/tax.py"]) == [
+        "billing/__init__.py",
+        "billing/pricing.py",
+    ]
+    # Internal import-binding index retains symbol/module bindings and aliases
+    assert "pr" in graph.import_bindings["billing/invoice.py"]
+    assert "calc_tax" in graph.import_bindings["billing/invoice.py"]
+
+
+def test_import_graph_skips_ambiguous_bare_module_matches(tmp_path):
+    _write(tmp_path, "svc_a/util.py", "def helper():\n    return 1\n")
+    _write(tmp_path, "svc_b/util.py", "def helper():\n    return 2\n")
+    _write(
+        tmp_path,
+        "consumer.py",
+        "from util import helper\n\ndef run():\n    return helper()\n",
+    )
+
+    graph = build_module_dependency_graph(str(tmp_path))
+    assert graph.imports_of["consumer.py"] == []
+
+
+# 3. Dependency traversal: deterministic ordering, cycles, direct vs transitive results
+def test_dependency_traversal_handles_cycles_and_separates_direct_from_transitive(tmp_path):
+    _write(tmp_path, "a.py", "import b\n")
+    _write(tmp_path, "b.py", "import c\n")
+    _write(tmp_path, "c.py", "import a\n")  # cycle a -> b -> c -> a
+
+    graph = build_module_dependency_graph(str(tmp_path))
+
+    deps = transitive_dependencies(graph, "a.py")
+    assert deps == {"direct": ["b.py"], "transitive": ["b.py", "c.py"]}
+
+    rev = transitive_dependents(graph, "c.py")
+    assert rev == {"direct": ["b.py"], "transitive": ["b.py", "a.py"]}
+
+
+# 4. Call relationships: imported aliases, qualified methods, class-aware resolution, unresolved/ambiguous
+def test_summarize_call_relationships_resolves_cross_module_functions_and_methods(tmp_path):
+    _write(
+        tmp_path,
+        "pricing.py",
+        "def apply_discount(price, pct):\n"
+        "    return price * (1 - pct / 100)\n\n"
+        "class TaxEngine:\n"
+        "    def compute(self, amount):\n"
+        "        return amount * 0.05\n",
+    )
+    _write(
+        tmp_path,
+        "invoice.py",
+        "from pricing import apply_discount as disc, TaxEngine\n\n"
+        "class InvoiceBuilder:\n"
+        "    def build(self, price, pct):\n"
+        "        sub = disc(price, pct)\n"
+        "        eng = TaxEngine()\n"
+        "        return sub + eng.compute(sub) + unknown_helper(sub)\n",
+    )
+
+    graph = build_module_dependency_graph(str(tmp_path))
+    edges = summarize_call_relationships(str(tmp_path), graph=graph)
+    assert all(isinstance(e, CallEdge) for e in edges)
+
+    pairs = {(e.caller_module, e.caller_symbol, e.callee_module, e.callee_symbol) for e in edges}
+    assert ("invoice.py", "InvoiceBuilder.build", "pricing.py", "apply_discount") in pairs
+    assert ("invoice.py", "InvoiceBuilder.build", "pricing.py", "TaxEngine") in pairs
+    assert ("invoice.py", "InvoiceBuilder.build", "pricing.py", "TaxEngine.compute") in pairs
+    assert not any(e.callee_symbol == "unknown_helper" for e in edges)
+
+
+# 5. Failure ranking: traceback matches, failing symbols, dependency distance, call edges, stability
+def test_rank_relevant_modules_prioritizes_failing_callee_and_explains_reasons(tmp_path):
+    _write(
+        tmp_path,
+        "pricing.py",
+        "def apply_discount(price, discount_pct):\n"
+        "    return round(price - discount_pct, 2)\n",
+    )
+    _write(
+        tmp_path,
+        "invoice.py",
+        "from pricing import apply_discount\n\n"
+        "def calculate_invoice_total(price, discount_pct, tax_rate):\n"
+        "    discounted = apply_discount(price, discount_pct)\n"
+        "    return round(discounted * (1 + tax_rate), 2)\n",
+    )
+    _write(
+        tmp_path,
+        "unrelated.py",
+        "def format_currency(val):\n"
+        "    return f'${val:.2f}'\n",
+    )
+    _write(
+        tmp_path,
+        "test_billing.py",
+        "from pricing import apply_discount\n"
+        "from invoice import calculate_invoice_total\n\n"
+        "def test_apply_discount():\n"
+        "    assert apply_discount(200.0, 10.0) == 180.0\n\n"
+        "def test_calculate_invoice_total():\n"
+        "    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n",
+    )
+
+    failure = (
+        "=================================== FAILURES ===================================\n"
+        "_____________________________ test_apply_discount ______________________________\n"
+        "test_billing.py:5: in test_apply_discount\n"
+        "    assert apply_discount(200.0, 10.0) == 180.0\n"
+        "E   assert 190.0 == 180.0\n"
+        "_________________________ test_calculate_invoice_total _________________________\n"
+        "test_billing.py:8: in test_calculate_invoice_total\n"
+        "    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n"
+        "E   assert 199.5 == 189.0\n"
+        "FAILED test_billing.py::test_apply_discount - assert 190.0 == 180.0\n"
+        "FAILED test_billing.py::test_calculate_invoice_total - assert 199.5 == 189.0\n"
+    )
+
+    graph = build_module_dependency_graph(str(tmp_path))
+    edges = summarize_call_relationships(str(tmp_path), graph=graph)
+    ranked_1 = rank_relevant_modules(graph, edges, failure)
+    ranked_2 = rank_relevant_modules(graph, edges, failure)
+
+    assert ranked_1 == ranked_2
+    assert all(isinstance(r, RankedModule) for r in ranked_1)
+    assert [r.module for r in ranked_1[:2]] == ["pricing.py", "invoice.py"]
+    assert "unrelated.py" not in [r.module for r in ranked_1[:2]]
+    assert ranked_1[0].score > ranked_1[1].score
+    assert len(ranked_1[0].reasons) >= 1

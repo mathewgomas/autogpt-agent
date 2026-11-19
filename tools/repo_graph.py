@@ -1,0 +1,494 @@
+"""Read-only repository dependency graph, call-relationship summary, and failure-relevance ranking."""
+from __future__ import annotations
+
+import ast
+import re
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from tools.symbols import Symbol, list_symbols, resolve_symbol
+
+SKIP_DIRS: Set[str] = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    "dist",
+    "build",
+}
+
+
+@dataclass(frozen=True)
+class ImportBinding:
+    local_name: str
+    target_module: str                   # workspace-relative POSIX path, e.g. "billing/tax.py"
+    target_symbol: Optional[str] = None  # symbol name inside target_module, or None for module import
+
+
+@dataclass(frozen=True)
+class CallEdge:
+    caller_module: str
+    caller_symbol: str
+    callee_module: str
+    callee_symbol: str
+    line: int
+
+
+@dataclass(frozen=True)
+class RankedModule:
+    module: str
+    score: float
+    reasons: Tuple[str, ...]
+
+
+@dataclass
+class RepoGraph:
+    root: str
+    modules: List[str]
+    imports_of: Dict[str, List[str]]
+    imported_by: Dict[str, List[str]]
+    defined_symbols: Dict[str, List[Symbol]]
+    defined_classes: Dict[str, List[str]]
+    import_bindings: Dict[str, Dict[str, ImportBinding]]
+    syntax_errors: Dict[str, str] = field(default_factory=dict)
+
+
+def _is_test_module(rel_posix: str) -> bool:
+    p = Path(rel_posix)
+    name = p.name
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+        or "tests" in p.parts
+    )
+
+
+def _discover_python_files(root: Path, files: Optional[Sequence[str]] = None) -> List[str]:
+    if files is not None:
+        discovered: Set[str] = set()
+        for f in files:
+            cand = (root / f).resolve()
+            try:
+                rel = cand.relative_to(root)
+            except ValueError:
+                continue
+            if not cand.is_file() or cand.suffix != ".py":
+                continue
+            if any(part in SKIP_DIRS for part in rel.parts):
+                continue
+            discovered.add(rel.as_posix())
+        return sorted(discovered)
+
+    discovered_all: List[str] = []
+    for p in sorted(root.rglob("*.py")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        if any(part in SKIP_DIRS for part in rel.parts):
+            continue
+        discovered_all.append(rel.as_posix())
+    return discovered_all
+
+
+def _module_candidates_for_dotted(
+    dotted: str, known_modules: Set[str]
+) -> List[str]:
+    """Resolve an absolute dotted module path to workspace-relative .py paths."""
+    if not dotted:
+        return []
+    parts = dotted.split(".")
+    rel_stem = "/".join(parts)
+    exact_hits: List[str] = []
+    for suffix in (f"{rel_stem}.py", f"{rel_stem}/__init__.py"):
+        if suffix in known_modules and suffix not in exact_hits:
+            exact_hits.append(suffix)
+    if exact_hits:
+        return exact_hits
+
+    if len(parts) == 1:
+        suffix_hits = sorted(
+            m for m in known_modules if m.endswith(f"/{parts[0]}.py")
+        )
+        if len(suffix_hits) == 1:
+            return suffix_hits
+    return []
+
+
+def _resolve_relative_module(
+    importer: str, level: int, module: Optional[str], known_modules: Set[str]
+) -> List[str]:
+    """Resolve relative import (`level >= 1`) from `importer` to workspace module paths."""
+    importer_parts = Path(importer).parts
+    pkg_parts = list(importer_parts[:-1])
+    up = level - 1
+    if up > len(pkg_parts):
+        return []
+    base_parts = pkg_parts[: len(pkg_parts) - up]
+    target_parts = base_parts + module.split(".") if module else base_parts
+
+    if not target_parts:
+        return []
+    rel_stem = "/".join(target_parts)
+    hits: List[str] = []
+    for candidate in (f"{rel_stem}.py", f"{rel_stem}/__init__.py"):
+        if candidate in known_modules and candidate not in hits:
+            hits.append(candidate)
+    return hits
+
+
+def build_module_dependency_graph(
+    cwd: str, files: Optional[Sequence[str]] = None
+) -> RepoGraph:
+    """Build a read-only module dependency graph and internal import-binding index."""
+    root = Path(cwd).resolve()
+    candidates = _discover_python_files(root, files=files)
+
+    parsed_trees: Dict[str, ast.AST] = {}
+    syntax_errors: Dict[str, str] = {}
+    defined_symbols: Dict[str, List[Symbol]] = {}
+    defined_classes: Dict[str, List[str]] = {}
+
+    for rel in candidates:
+        try:
+            src = (root / rel).read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=rel)
+        except SyntaxError as exc:
+            syntax_errors[rel] = f"{exc.msg} (line {exc.lineno})"
+            continue
+        except (OSError, UnicodeDecodeError) as exc:
+            syntax_errors[rel] = str(exc)
+            continue
+
+        parsed_trees[rel] = tree
+        defined_symbols[rel] = list_symbols(src)
+        defined_classes[rel] = [
+            n.name for n in tree.body if isinstance(n, ast.ClassDef)
+        ]
+
+    modules = sorted(parsed_trees.keys())
+    known_modules = set(modules)
+
+    imports_of: Dict[str, List[str]] = {m: [] for m in modules}
+    imported_by: Dict[str, List[str]] = {m: [] for m in modules}
+    import_bindings: Dict[str, Dict[str, ImportBinding]] = {m: {} for m in modules}
+
+    def _add_dep(src_mod: str, dst_mod: str) -> None:
+        if dst_mod == src_mod or dst_mod not in known_modules:
+            return
+        if dst_mod not in imports_of[src_mod]:
+            imports_of[src_mod].append(dst_mod)
+        if src_mod not in imported_by[dst_mod]:
+            imported_by[dst_mod].append(src_mod)
+
+    for rel in modules:
+        tree = parsed_trees[rel]
+        bindings = import_bindings[rel]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    matches = _module_candidates_for_dotted(alias.name, known_modules)
+                    local_name = alias.asname or alias.name.split(".")[0]
+                    for m in matches:
+                        _add_dep(rel, m)
+                    if len(matches) == 1:
+                        bindings[local_name] = ImportBinding(
+                            local_name=local_name,
+                            target_module=matches[0],
+                            target_symbol=None,
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base_matches = _resolve_relative_module(
+                        rel, node.level, node.module, known_modules
+                    )
+                else:
+                    base_matches = _module_candidates_for_dotted(
+                        node.module or "", known_modules
+                    )
+
+                for alias in node.names:
+                    if alias.name == "*":
+                        for m in base_matches:
+                            _add_dep(rel, m)
+                        continue
+
+                    local_name = alias.asname or alias.name
+                    sub_dotted = (
+                        f"{node.module}.{alias.name}" if node.module else alias.name
+                    )
+                    sub_matches = (
+                        _resolve_relative_module(rel, node.level, sub_dotted, known_modules)
+                        if node.level > 0
+                        else _module_candidates_for_dotted(sub_dotted, known_modules)
+                    )
+                    if sub_matches:
+                        for m in sub_matches:
+                            _add_dep(rel, m)
+                        if len(sub_matches) == 1:
+                            bindings[local_name] = ImportBinding(
+                                local_name=local_name,
+                                target_module=sub_matches[0],
+                                target_symbol=None,
+                            )
+                        continue
+
+                    for m in base_matches:
+                        _add_dep(rel, m)
+                    if len(base_matches) == 1:
+                        bindings[local_name] = ImportBinding(
+                            local_name=local_name,
+                            target_module=base_matches[0],
+                            target_symbol=alias.name,
+                        )
+
+    for m in modules:
+        imports_of[m].sort()
+        imported_by[m].sort()
+
+    return RepoGraph(
+        root=str(root),
+        modules=modules,
+        imports_of=imports_of,
+        imported_by=imported_by,
+        defined_symbols=defined_symbols,
+        defined_classes=defined_classes,
+        import_bindings=import_bindings,
+        syntax_errors=syntax_errors,
+    )
+
+
+def _bfs_neighbors(
+    adjacency: Dict[str, List[str]], start: str
+) -> Dict[str, List[str]]:
+    if start not in adjacency:
+        return {"direct": [], "transitive": []}
+    direct = sorted(adjacency.get(start, []))
+    visited: Set[str] = {start}
+    ordered: List[str] = []
+    queue: deque[str] = deque(direct)
+    for node in direct:
+        visited.add(node)
+    while queue:
+        curr = queue.popleft()
+        ordered.append(curr)
+        for nxt in sorted(adjacency.get(curr, [])):
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    return {"direct": direct, "transitive": ordered}
+
+
+def transitive_dependencies(graph: RepoGraph, module: str) -> Dict[str, List[str]]:
+    """Return deterministic direct and transitive upstream modules imported by `module`."""
+    return _bfs_neighbors(graph.imports_of, module)
+
+
+def transitive_dependents(graph: RepoGraph, module: str) -> Dict[str, List[str]]:
+    """Return deterministic direct and transitive downstream modules that import `module`."""
+    return _bfs_neighbors(graph.imported_by, module)
+
+
+def _resolve_target_symbol(
+    graph: RepoGraph, target_module: str, symbol_name: str
+) -> Optional[str]:
+    """Resolve `symbol_name` to a canonical function/method qualname or class name in `target_module`."""
+    root = Path(graph.root)
+    try:
+        src = (root / target_module).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    sym, ambiguous = resolve_symbol(src, symbol_name)
+    if sym is not None and not ambiguous:
+        return sym.qualname
+    if symbol_name in graph.defined_classes.get(target_module, []):
+        return symbol_name
+    return None
+
+
+def summarize_call_relationships(
+    cwd: str,
+    graph: Optional[RepoGraph] = None,
+    files: Optional[Sequence[str]] = None,
+) -> List[CallEdge]:
+    """Summarize cross-module function, class instantiation, and method call edges."""
+    repo = graph if graph is not None else build_module_dependency_graph(cwd, files=files)
+    edges: List[CallEdge] = []
+    seen: Set[Tuple[str, str, str, str, int]] = set()
+
+    for rel in repo.modules:
+        bindings = repo.import_bindings.get(rel, {})
+        if not bindings:
+            continue
+        symbols = repo.defined_symbols.get(rel, [])
+        if not symbols:
+            continue
+
+        for sym in symbols:
+            local_instances: Dict[str, Tuple[str, str]] = {}
+            for node in ast.walk(sym.node):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                    if isinstance(node.value.func, ast.Name) and node.value.func.id in bindings:
+                        b = bindings[node.value.func.id]
+                        if b.target_symbol and b.target_symbol in repo.defined_classes.get(b.target_module, []):
+                            for tgt in node.targets:
+                                if isinstance(tgt, ast.Name):
+                                    local_instances[tgt.id] = (b.target_module, b.target_symbol)
+
+            for node in ast.walk(sym.node):
+                if not isinstance(node, ast.Call):
+                    continue
+                callee_mod: Optional[str] = None
+                callee_sym: Optional[str] = None
+
+                if isinstance(node.func, ast.Name) and node.func.id in bindings:
+                    b = bindings[node.func.id]
+                    if b.target_symbol:
+                        resolved = _resolve_target_symbol(repo, b.target_module, b.target_symbol)
+                        if resolved:
+                            callee_mod, callee_sym = b.target_module, resolved
+                elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                    recv = node.func.value.id
+                    attr = node.func.attr
+                    if recv in bindings:
+                        b = bindings[recv]
+                        if b.target_symbol is None:
+                            resolved = _resolve_target_symbol(repo, b.target_module, attr)
+                            if resolved:
+                                callee_mod, callee_sym = b.target_module, resolved
+                        else:
+                            resolved = _resolve_target_symbol(
+                                repo, b.target_module, f"{b.target_symbol}.{attr}"
+                            )
+                            if resolved:
+                                callee_mod, callee_sym = b.target_module, resolved
+                    elif recv in local_instances:
+                        inst_mod, inst_cls = local_instances[recv]
+                        resolved = _resolve_target_symbol(
+                            repo, inst_mod, f"{inst_cls}.{attr}"
+                        )
+                        if resolved:
+                            callee_mod, callee_sym = inst_mod, resolved
+
+                if callee_mod and callee_sym:
+                    key = (rel, sym.qualname, callee_mod, callee_sym, node.lineno)
+                    if key not in seen:
+                        seen.add(key)
+                        edges.append(
+                            CallEdge(
+                                caller_module=rel,
+                                caller_symbol=sym.qualname,
+                                callee_module=callee_mod,
+                                callee_symbol=callee_sym,
+                                line=node.lineno,
+                            )
+                        )
+
+    edges.sort(key=lambda e: (e.caller_module, e.line, e.caller_symbol, e.callee_module, e.callee_symbol))
+    return edges
+
+
+def _extract_failure_signals(failure: str) -> Tuple[Set[str], Set[str]]:
+    """Extract mentioned file paths and candidate function/test symbol names from pytest output."""
+    fail_section = failure.split("= FAILURES =", 1)[-1]
+    mentioned_paths: Set[str] = set()
+    for m in re.finditer(r"([A-Za-z0-9_./\\-]+\.py):\d+", fail_section):
+        mentioned_paths.add(Path(m.group(1)).as_posix())
+    for m in re.finditer(r"FAILED\s+([^\s:]+\.py)", fail_section):
+        mentioned_paths.add(Path(m.group(1)).as_posix())
+
+    symbol_names: Set[str] = set()
+    for m in re.finditer(r"FAILED\s+[^\s:]+::test_([A-Za-z0-9_]+)", fail_section):
+        symbol_names.add(m.group(1))
+    for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", fail_section):
+        name = m.group(1)
+        if not name.startswith("test_") and name not in {"assert", "len", "round", "int", "float", "str", "list", "dict", "set"}:
+            symbol_names.add(name)
+    return mentioned_paths, symbol_names
+
+
+def rank_relevant_modules(
+    graph: RepoGraph,
+    call_edges: Sequence[CallEdge],
+    failure: str,
+) -> List[RankedModule]:
+    """Rank non-test workspace modules by failure evidence, call graph, and dependency distance."""
+    mentioned_paths, symbol_names = _extract_failure_signals(failure or "")
+    impl_modules = [m for m in graph.modules if not _is_test_module(m)]
+
+    mod_symbol_names: Dict[str, Set[str]] = {
+        m: {s.name for s in graph.defined_symbols.get(m, [])} | set(graph.defined_classes.get(m, []))
+        for m in impl_modules
+    }
+
+    seed_modules: Set[str] = set()
+    for m in impl_modules:
+        if m in mentioned_paths or any(mp.endswith("/" + m) or m.endswith("/" + mp) for mp in mentioned_paths):
+            seed_modules.add(m)
+        if mod_symbol_names[m] & symbol_names:
+            seed_modules.add(m)
+
+    upstream_dist: Dict[str, int] = {}
+    q: deque[Tuple[str, int]] = deque((s, 0) for s in sorted(seed_modules))
+    while q:
+        curr, d = q.popleft()
+        if curr in upstream_dist and upstream_dist[curr] <= d:
+            continue
+        upstream_dist[curr] = d
+        for dep in graph.imports_of.get(curr, []):
+            if dep in mod_symbol_names and (dep not in upstream_dist or upstream_dist[dep] > d + 1):
+                q.append((dep, d + 1))
+
+    callee_counts: Dict[str, int] = {m: 0 for m in impl_modules}
+    caller_counts: Dict[str, int] = {m: 0 for m in impl_modules}
+    for edge in call_edges:
+        if edge.callee_module in callee_counts and edge.caller_module in seed_modules:
+            callee_counts[edge.callee_module] += 1
+        if edge.caller_module in caller_counts and edge.callee_module in seed_modules:
+            caller_counts[edge.caller_module] += 1
+
+    ranked: List[RankedModule] = []
+    for m in impl_modules:
+        score = 0.0
+        reasons: List[str] = []
+
+        if m in mentioned_paths or any(mp.endswith("/" + m) or m.endswith("/" + mp) for mp in mentioned_paths):
+            score += 4.0
+            reasons.append("mentioned in failing traceback")
+
+        matched_syms = sorted(mod_symbol_names[m] & symbol_names)
+        if matched_syms:
+            score += 3.0 * len(matched_syms)
+            reasons.append(f"defines failing symbol(s): {', '.join(matched_syms)}")
+
+        down_dependents = [
+            dep for dep in graph.imported_by.get(m, []) if dep in seed_modules and dep != m
+        ]
+        if down_dependents and m in seed_modules:
+            score += 2.5
+            reasons.append(f"upstream callee of failing module(s): {', '.join(sorted(down_dependents))}")
+
+        if m in upstream_dist and upstream_dist[m] > 0:
+            dist = upstream_dist[m]
+            score += round(2.0 / dist, 3)
+            reasons.append(f"transitive upstream dependency (distance {dist})")
+
+        if callee_counts[m] > 0:
+            score += 1.5 * callee_counts[m]
+            reasons.append(f"called {callee_counts[m]} time(s) by implicated module(s)")
+
+        if caller_counts[m] > 0:
+            score += 0.5 * caller_counts[m]
+            reasons.append(f"calls {caller_counts[m]} implicated callee(s)")
+
+        if not reasons:
+            reasons.append("no direct failure or dependency signal")
+
+        ranked.append(RankedModule(module=m, score=round(score, 3), reasons=tuple(reasons)))
+
+    ranked.sort(key=lambda r: (-r.score, r.module))
+    return ranked
