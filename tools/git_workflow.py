@@ -145,6 +145,13 @@ def git_branch(
     }
 
 
+STAGE_EXCLUDES = [
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/.pytest_cache/**",
+]
+
+
 def git_commit(
     message: str,
     cwd: Optional[str] = None,
@@ -165,10 +172,12 @@ def git_commit(
         if add_proc.returncode != 0:
             return {"ok": False, "cwd": str(repo_dir), "error": add_proc.stderr.strip()}
     elif stage_all:
-        add_proc = _run_git(["add", "-A"], repo_dir)
+        add_proc = _run_git(["add", "-A", "--", ".", *STAGE_EXCLUDES], repo_dir)
         if add_proc.returncode != 0:
             return {"ok": False, "cwd": str(repo_dir), "error": add_proc.stderr.strip()}
 
+    staged_proc = _run_git(["diff", "--cached", "--name-only"], repo_dir)
+    staged_files = sorted(staged_proc.stdout.splitlines())
     commit_proc = _run_git(["commit", "-m", commit_msg], repo_dir)
     if commit_proc.returncode != 0:
         err = (commit_proc.stderr or commit_proc.stdout or "git commit failed").strip()
@@ -180,5 +189,6 @@ def git_commit(
         "cwd": str(repo_dir),
         "commit": sha_proc.stdout.strip(),
         "message": commit_msg,
+        "staged_files": staged_files,
         "output": commit_proc.stdout.strip(),
     }

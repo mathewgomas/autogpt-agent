@@ -1,3 +1,4 @@
+import shlex
 import ast
 import json
 import os
@@ -2420,7 +2421,7 @@ def run_coding_agent() -> None:
                 diff_res = dispatch_tool("git_diff", {"cwd": target_working_dir})
                 diff_preview = (diff_res.get("diff") or "")[:4000]
                 if diff_preview:
-                    console.print(Panel(diff_preview, title="Staged Repair Diff Preview", border_style="cyan"))
+                    console.print(Panel(diff_preview, title="Repair Diff Preview (tracked files only)", border_style="cyan"))
 
                 default_branch = f"fix/autonomous-repair-{int(time.time())}"
                 branch_name = Prompt.ask(
@@ -2448,9 +2449,9 @@ def run_coding_agent() -> None:
                             f"[bold green]✓ Committed {commit_res.get('commit')} on branch {branch_name}[/bold green]"
                         )
                         if shutil.which("gh"):
-                            run_command(f"git push -u origin {branch_name}", target_working_dir)
+                            run_command(f"git push -u origin {shlex.quote(branch_name)}", target_working_dir)
                             run_command(
-                                f'gh pr create --title "{commit_msg}" --body "Automated test-verified repair."',
+                                f"gh pr create --title {shlex.quote(commit_msg)} --body {shlex.quote('Automated test-verified repair.')}",
                                 target_working_dir,
                             )
                     else:
