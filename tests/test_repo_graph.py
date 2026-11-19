@@ -264,3 +264,42 @@ def test_build_repair_plan_orders_three_module_chain_callee_first_and_formats_co
     tight = format_repo_context(str(tmp_path), failure, budget=140)
     assert len(tight) <= 140
     assert tight != ""
+
+
+# 7. Prompt integration: _build_repo_context() and build_function_prompt(..., repo_context=...)
+def test_build_repo_context_skips_single_module_and_includes_multimodule_architecture(tmp_path):
+    from agent import _build_repo_context, build_function_prompt
+
+    # Single-module workspace returns empty context (no noise for single-file tasks)
+    _write(tmp_path, "solo.py", "def add(a, b):\n    return a - b\n")
+    _write(tmp_path, "test_solo.py", "from solo import add\ndef test_add():\n    assert add(1, 2) == 3\n")
+    assert _build_repo_context(str(tmp_path), "FAILED test_solo.py::test_add\nsolo.py:2: in add\n") == ""
+
+    # Multi-module workspace returns bounded architectural summary & renders inside build_function_prompt
+    _write(tmp_path, "tax.py", "def calc_tax(amount, rate):\n    return amount * rate * 100\n")
+    _write(
+        tmp_path,
+        "billing.py",
+        "from tax import calc_tax\n\n"
+        "def total(amount, rate):\n"
+        "    return amount + calc_tax(amount, rate)\n",
+    )
+    failure = (
+        "FAILED test_billing.py::test_calc_tax - assert 500.0 == 5.0\n"
+        "tax.py:2: in calc_tax\n"
+        "    return amount * rate * 100\n"
+    )
+    ctx = _build_repo_context(str(tmp_path), failure)
+    assert "Primary target: tax.py" in ctx
+    assert "total -> tax.py::calc_tax" in ctx
+
+    prompt = build_function_prompt(
+        "tax.py",
+        "calc_tax",
+        "def calc_tax(amount, rate):\n    return amount * rate * 100\n",
+        "def test_calc_tax():\n    assert calc_tax(100.0, 0.05) == 5.0\n",
+        failure,
+        repo_context=ctx,
+    )
+    assert "Repository dependency & call context (read-only architectural overview):" in prompt
+    assert "Primary target: tax.py" in prompt

@@ -1114,9 +1114,30 @@ def local_callee_context(src: str, fn: str, cwd: str, budget: int = 1200) -> str
     return "\n\n".join(sections)
 
 
-def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "") -> str:
+def _build_repo_context(cwd: str, failure: str) -> str:
+    """Return bounded cross-module architectural context when multiple implementation modules exist."""
+    if not cwd or not failure:
+        return ""
+    try:
+        from tools.repo_graph import build_module_dependency_graph, format_repo_context, _is_test_module
+
+        graph = build_module_dependency_graph(cwd)
+        impl_mods = [m for m in graph.modules if not _is_test_module(m)]
+        if len(impl_mods) < 2:
+            return ""
+        return format_repo_context(cwd, failure, graph=graph, max_modules=4, max_edges=8, budget=900)
+    except Exception:
+        return ""
+
+
+def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
+    if repo_context:
+        msg += (
+            "Repository dependency & call context (read-only architectural overview):\n"
+            f"```\n{repo_context}\n```\n\n"
+        )
     if "..." not in fn_src and re.search(r"E\s+assert\s+[^\n]+", failure):
         bound_args = bind_assertion_call_args(fn_src, short, failure)
         div_vars = _div_by_100_vars(fn_src)
@@ -1705,7 +1726,7 @@ def run_coding_agent() -> None:
                         fn_src = stub_function(src, fn) if fnode else src
                         console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
                         prompt_text = (
-                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal)
+                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), repo_context=_build_repo_context(target_working_dir, last_failure))
                             if fn
                             else build_rewrite_prompt(target, src, last_failure, goal=user_goal)
                         )
@@ -1910,6 +1931,7 @@ def run_coding_agent() -> None:
                         goal=user_goal,
                         callee_context=local_callee_context(rewrite_src, rewrite_fn, target_working_dir),
                         trace=trace_failing_call(target_working_dir, rewrite_target, rewrite_fn, rewrite_src, out),
+                        repo_context=_build_repo_context(target_working_dir, out),
                     )
                     if rewrite_fn
                     else build_rewrite_prompt(
@@ -2299,6 +2321,7 @@ def run_coding_agent() -> None:
                             class_context=enclosing_class_context(src, fn),
                             goal=user_goal,
                             callee_context=local_callee_context(src, fn, target_working_dir),
+                            repo_context=_build_repo_context(target_working_dir, last_failure or init_out),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
@@ -2346,6 +2369,7 @@ def run_coding_agent() -> None:
                             class_context=enclosing_class_context(src, fn),
                             goal=user_goal,
                             callee_context=local_callee_context(src, fn, target_working_dir),
+                            repo_context=_build_repo_context(target_working_dir, last_failure or init_out),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
