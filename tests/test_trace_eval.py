@@ -68,3 +68,42 @@ def test_function_prompt_includes_the_trace_when_given():
         trace="compute(a=10, b=1)\n-> 6.0",
     )
     assert "Evaluating the current implementation" in msg and "-> 6.0" in msg
+
+
+def test_trace_failing_call_traces_stateful_method_sequence(tmp_path):
+    bucket_src = (
+        "class TokenBucket:\n"
+        "    def __init__(self, capacity: int, refill_per_sec: float) -> None:\n"
+        "        self.capacity = capacity\n"
+        "        self.refill_per_sec = refill_per_sec\n"
+        "        self.tokens = float(capacity)\n"
+        "        self.last_ts = 0.0\n\n"
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n"
+        "        if self.tokens >= amount:\n"
+        "            self.tokens -= amount\n"
+        "            return True\n"
+        "        return False\n"
+    )
+    test_src = (
+        "from rate_limiter import TokenBucket\n\n"
+        "def test_token_bucket_multi_call_refill():\n"
+        "    bucket = TokenBucket(capacity=10, refill_per_sec=1.0)\n"
+        "    assert bucket.consume(8, now=0.0) is True\n"
+        "    assert bucket.consume(4, now=2.0) is True\n"
+        "    assert bucket.consume(2, now=2.0) is False\n"
+    )
+    (tmp_path / "rate_limiter.py").write_text(bucket_src, encoding="utf-8")
+    (tmp_path / "test_rate_limiter.py").write_text(test_src, encoding="utf-8")
+
+    failure = (
+        ">       assert bucket.consume(2, now=2.0) is False\n"
+        "E       assert True is False\n"
+        "FAILED test_rate_limiter.py::test_token_bucket_multi_call_refill - assert True is False\n"
+    )
+    traced = trace_failing_call(str(tmp_path), "rate_limiter.py", "TokenBucket.consume", bucket_src, failure)
+    assert "TokenBucket.consume(amount=8, now=0.0) -> True" in traced
+    assert "TokenBucket.consume(amount=2, now=2.0) -> True" in traced
+    assert "unchanged across calls:" in traced and "last_ts" in traced
+    assert "self=TokenBucket(" not in traced

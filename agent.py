@@ -1258,19 +1258,23 @@ def describe_edit_rejection(fn_name: str, error: str) -> str:
 
 
 def trace_failing_call(cwd: str, target: str, fn: str, src: str, failure: str) -> str:
-    """Value trace of the call in the failing assertion, if it targets `fn` with literal inputs."""
-    if not (cwd and target and fn) or "." in fn:
+    """Compact behavioral diagnosis of the failing call (summarized from raw sys.settrace output)."""
+    if not (cwd and target and fn):
         return ""
-    node = find_func(src, fn)
-    if node is None:
-        return ""
-    params = [a.arg for a in node.args.args if a.arg not in ("self", "cls")]
-    bound = bind_assertion_call_args(src, fn, failure)
-    if not params or any(p not in bound for p in params):
-        return ""
-    from tools.trace_eval import trace_call
+    from tools.trace_eval import summarize_trace, trace_call, trace_pytest_node
 
-    return trace_call(cwd, target, fn, {p: bound[p] for p in params})
+    raw = ""
+    if "." not in fn:
+        node = find_func(src, fn)
+        if node is not None:
+            params = [a.arg for a in node.args.args if a.arg not in ("self", "cls")]
+            bound = bind_assertion_call_args(src, fn, failure)
+            if params and all(p in bound for p in params):
+                raw = trace_call(cwd, target, fn, {p: bound[p] for p in params})
+
+    if not raw:
+        raw = trace_pytest_node(cwd, failure, target_module=target)
+    return summarize_trace(raw, failure=failure)
 
 
 def describe_rewrite_rejection(
