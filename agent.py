@@ -1114,7 +1114,7 @@ def local_callee_context(src: str, fn: str, cwd: str, budget: int = 1200) -> str
     return "\n\n".join(sections)
 
 
-def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "") -> str:
+def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
     if "..." not in fn_src and re.search(r"E\s+assert\s+[^\n]+", failure):
@@ -1201,6 +1201,12 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     m = re.search(r">\s+assert (.+)", failure)
     if m:
         msg += f"The test asserts: {m.group(1)}. "
+    if trace:
+        msg += (
+            "\n\nEvaluating the current implementation with the failing call's inputs gives:\n"
+            f"```\n{trace}\n```\n"
+            "Compare each value with what the test expects and change the step where it goes wrong.\n\n"
+        )
     m_eval = re.search(r"E\s+assert\s+([^\n]+)", failure)
     if m_eval:
         msg += f"Latest assertion failure: {m_eval.group(1).strip()}. Verify your arithmetic matches the expected value. "
@@ -1229,10 +1235,27 @@ def describe_edit_rejection(fn_name: str, error: str) -> str:
     )
 
 
+def trace_failing_call(cwd: str, target: str, fn: str, src: str, failure: str) -> str:
+    """Value trace of the call in the failing assertion, if it targets `fn` with literal inputs."""
+    if not (cwd and target and fn) or "." in fn:
+        return ""
+    node = find_func(src, fn)
+    if node is None:
+        return ""
+    params = [a.arg for a in node.args.args if a.arg not in ("self", "cls")]
+    bound = bind_assertion_call_args(src, fn, failure)
+    if not params or any(p not in bound for p in params):
+        return ""
+    from tools.trace_eval import trace_call
+
+    return trace_call(cwd, target, fn, {p: bound[p] for p in params})
+
+
 def describe_rewrite_rejection(
     rewrite_error: Optional[str],
     rewrite_src: Optional[str],
     rewrite_fn: Optional[str],
+    trace: str = "",
 ) -> str:
     """Build corrective guidance when a function/file rewrite candidate is rejected."""
     detail = ""
@@ -1249,8 +1272,15 @@ def describe_rewrite_rejection(
             detail = (
                 f"\nCurrent failing implementation (do NOT repeat this unchanged):\n"
                 f"```python\n{current_body}\n```\n"
-                "Change the arithmetic or logic so it satisfies the failing assertion "
-                "(check whether rate inputs such as 0.05 are already decimal fractions rather than 0-100 percentages).\n"
+            )
+            if trace:
+                detail += (
+                    "Evaluating it with the failing call's inputs gives:\n"
+                    f"```\n{trace}\n```\n"
+                )
+            detail += (
+                "Change the arithmetic or logic so it satisfies the failing assertion; "
+                "compare each value above with what the test expects.\n"
             )
     return (
         "Rewrite rejected; original file was not changed. "
@@ -1771,10 +1801,20 @@ def run_coding_agent() -> None:
                         "role": "assistant",
                         "content": msg.content or "",
                     })
+                    rewrite_trace = trace_failing_call(
+                        target_working_dir,
+                        rewrite_target or "",
+                        rewrite_fn or "",
+                        rewrite_src or "",
+                        last_failure or init_out,
+                    )
                     messages.append({
                         "role": "system",
                         "content": describe_rewrite_rejection(
-                            rewrite_error, rewrite_src, rewrite_fn
+                            rewrite_error,
+                            rewrite_src,
+                            rewrite_fn,
+                            trace=rewrite_trace,
                         ),
                     })
                     rewrite_rejection_streak += 1
@@ -1869,6 +1909,7 @@ def run_coding_agent() -> None:
                         class_context=enclosing_class_context(rewrite_src, rewrite_fn),
                         goal=user_goal,
                         callee_context=local_callee_context(rewrite_src, rewrite_fn, target_working_dir),
+                        trace=trace_failing_call(target_working_dir, rewrite_target, rewrite_fn, rewrite_src, out),
                     )
                     if rewrite_fn
                     else build_rewrite_prompt(

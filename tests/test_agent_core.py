@@ -387,19 +387,17 @@ def test_rank_repair_targets_orders_upstream_callees_before_callers(tmp_path):
 def test_describe_rewrite_rejection_surfaces_unchanged_body() -> None:
     from agent import describe_rewrite_rejection
 
-    src = (
-        "def calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n"
-        "    return round(price * (1 + tax_rate / 100), 2)\n"
-    )
+    src = "def f(x: int) -> int:\n    return x + 1\n"
     msg = describe_rewrite_rejection(
         "Your function logic is unchanged.",
         src,
-        "calculate_invoice_total",
+        "f",
+        trace="f(x=2)\n-> 3",
     )
     assert "do NOT repeat this unchanged" in msg
-    assert "tax_rate / 100" in msg
-    assert "decimal fractions" in msg
-
+    assert "return x + 1" in msg
+    assert "-> 3" in msg
+    assert "compare each value above with what the test expects" in msg
 
 def test_function_source_for_prompt_shows_body_on_retry() -> None:
     from agent import build_function_prompt, function_source_for_prompt
