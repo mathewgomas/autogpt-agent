@@ -2045,7 +2045,14 @@ def run_coding_agent() -> None:
             sig = json.dumps([(n, a) for _, n, a in normalized_calls], sort_keys=True, default=str)
             if sig == last_sig:
                 repeat_streak += 1
-                if repeat_streak >= 2:
+                # One extra identical run lets the repeated-failure rewrite (same_failure_count == 3) fire.
+                recovery_pending = (
+                    repeat_streak == 2
+                    and task_type == "repair"
+                    and not rewrite_requested
+                    and same_failure_count >= 2
+                )
+                if repeat_streak >= 2 and not recovery_pending:
                     console.print("[bold red]✗ Identical tool calls repeated 3 times; aborting.[/bold red]")
                     break
             else:
