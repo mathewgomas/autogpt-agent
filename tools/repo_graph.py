@@ -547,6 +547,50 @@ def _order_targets_callee_first(
     return ordered
 
 
+def _extract_implicated_definitions(
+    cwd: str,
+    module_rel: str,
+    failure: str,
+    max_chars: int = 380,
+) -> List[str]:
+    """Extract top-level module constants and implicated function snippets from a ranked module."""
+    if max_chars <= 40 or not cwd or not module_rel:
+        return []
+    mod_path = Path(cwd) / module_rel
+    try:
+        src = mod_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return []
+
+    src_lines = src.splitlines()
+    snippets: List[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            seg = "\n".join(src_lines[node.lineno - 1 : getattr(node, "end_lineno", node.lineno)])
+            if seg and len(seg) <= 220:
+                snippets.append(seg)
+        elif isinstance(node, ast.FunctionDef):
+            if re.search(rf"\b{re.escape(node.name)}\b", failure):
+                seg = "\n".join(src_lines[node.lineno - 1 : getattr(node, "end_lineno", node.lineno)])
+                if seg and len(seg) <= 260:
+                    snippets.append(seg)
+
+    if not snippets:
+        return []
+
+    out: List[str] = [f"Key definitions in {module_rel}:"]
+    used = len(out[0])
+    for snip in snippets:
+        for ln in snip.splitlines():
+            line = f"  {ln}"
+            if used + len(line) + 1 > max_chars:
+                return out if len(out) > 1 else []
+            out.append(line)
+            used += len(line) + 1
+    return out if len(out) > 1 else []
+
+
 def format_repo_context(
     cwd: str,
     failure: str,
@@ -592,6 +636,14 @@ def format_repo_context(
             lines.append(
                 f"- {e.caller_module}:{e.line} {e.caller_symbol} -> {e.callee_module}::{e.callee_symbol}"
             )
+
+    def_lines = _extract_implicated_definitions(
+        cwd,
+        primary.module,
+        failure,
+        max_chars=max(0, budget - sum(len(l) + 1 for l in lines) - 16),
+    )
+    lines.extend(def_lines)
 
     out_lines: List[str] = []
     used = 0
