@@ -1,5 +1,28 @@
 # Benchmarks
 
+## Table of Contents
+
+- [Overview](#overview)
+- [Test Suite Status](#test-suite-status)
+  - [Latest Verified Result](#latest-verified-result)
+- [Milestone Achievements](#milestone-achievements)
+  - [Resolver Stabilization](#resolver-stabilization)
+  - [AST Rewrite Fallback](#ast-rewrite-fallback)
+  - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [Seeded Benchmark Runs](#seeded-benchmark-runs)
+  - [Multifile Benchmark](#multifile-benchmark)
+- [Model Evaluation](#model-evaluation)
+  - [qwen2.5:0.5b](#qwen2505b)
+  - [qwen2.5-coder:1.5b](#qwen25-coder15b)
+  - [qwen2.5-coder:3b](#qwen25-coder3b)
+  - [qwen2.5-coder:7b](#qwen25-coder7b)
+- [Safety Validation](#safety-validation)
+- [Future Benchmark Goals](#future-benchmark-goals)
+
+---
+
+
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -10,7 +33,7 @@ This document tracks verified benchmark and validation results for the AutoGPT A
 
 ### Latest Verified Result
 
-36/36 tests passing
+147/147 tests passing
 
 Status: PASS
 
@@ -20,6 +43,7 @@ Notes:
 - Tool-call handling validated
 - AST rewrite fallback integrated
 - Regression coverage maintained
+- 2-hop repo graph context & oracle acceptance guards validated
 
 ---
 
