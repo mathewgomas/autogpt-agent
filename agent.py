@@ -1117,6 +1117,8 @@ def local_callee_context(src: str, fn: str, cwd: str, budget: int = 1200) -> str
 
 def _build_repo_context(cwd: str, failure: str) -> str:
     """Return bounded cross-module architectural context when multiple implementation modules exist."""
+    if not _repo_graph_enabled():
+        return ""
     if not cwd or not failure:
         return ""
     try:
@@ -1255,6 +1257,12 @@ def describe_edit_rejection(fn_name: str, error: str) -> str:
         "Return a corrected implementation function in a single ```python block. "
         "Do not return JSON, tool calls, placeholders, or test-file changes."
     )
+
+
+def _repo_graph_enabled() -> bool:
+    """Return True when repo graph context injection is enabled (default on; set ENABLE_REPO_GRAPH=0 to disable)."""
+    val = os.environ.get("ENABLE_REPO_GRAPH", "1").strip().lower()
+    return val not in {"0", "false", "no", "off"}
 
 
 def _trace_prompt_enabled() -> bool:
@@ -1827,6 +1835,9 @@ def run_coding_agent() -> None:
                     except SyntaxError as exc:
                         rewrite_error = f"Invalid Python syntax: {exc}"
 
+                if candidate is not None and rewrite_error is None:
+                    from tools.name_check import undefined_name_error
+                    rewrite_error = undefined_name_error(rewrite_src or "", candidate)
                 if candidate is None or rewrite_error is not None:
                     messages.append({
                         "role": "assistant",
