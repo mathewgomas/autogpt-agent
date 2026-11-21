@@ -591,6 +591,48 @@ def _extract_implicated_definitions(
     return out if len(out) > 1 else []
 
 
+def _scope_line(cwd: str, target: str, max_names: int = 12) -> str:
+    """Name the symbols callable in the edit target without a new import."""
+    import os
+    if not cwd or not target:
+        return ""
+    rel = os.path.relpath(target, cwd) if os.path.isabs(target) else target
+    rel = os.path.normpath(rel).replace(os.sep, "/")
+    try:
+        tree = ast.parse((Path(cwd) / rel).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return ""
+    names: List[str] = []
+
+    def add(n: str) -> None:
+        if n and n not in names:
+            names.append(n)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            add(node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    add(t.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            add(node.target.id)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                add((a.asname or a.name).split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if a.name != "*":
+                    add(a.asname or a.name)
+    if not names:
+        return ""
+    shown = ", ".join(names[:max_names]) + (", ..." if len(names) > max_names else "")
+    return (
+        f"Names defined or imported in {rel}: {shown}. "
+        "A function from another module is callable here only after you import it."
+    )
+
+
 def format_repo_context(
     cwd: str,
     failure: str,
@@ -599,6 +641,7 @@ def format_repo_context(
     max_modules: int = 4,
     max_edges: int = 12,
     budget: int = 1600,
+    target: str = "",
 ) -> str:
     """Format a deterministic, character-bounded impacted-module context summary."""
     if budget <= 0:
@@ -625,6 +668,10 @@ def format_repo_context(
         lines.append(
             f"- {r.module} (score={r.score}): depends_on=[{dep_str}] | referenced_by=[{rev_str}]"
         )
+
+    scope = _scope_line(cwd, target)
+    if scope:
+        lines.append(scope)
 
     relevant_edges = [
         e for e in edges

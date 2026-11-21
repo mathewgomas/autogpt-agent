@@ -1115,7 +1115,7 @@ def local_callee_context(src: str, fn: str, cwd: str, budget: int = 1200) -> str
     return "\n\n".join(sections)
 
 
-def _build_repo_context(cwd: str, failure: str) -> str:
+def _build_repo_context(cwd: str, failure: str, target: str = "") -> str:
     """Return bounded cross-module architectural context when multiple implementation modules exist."""
     if not _repo_graph_enabled():
         return ""
@@ -1128,7 +1128,7 @@ def _build_repo_context(cwd: str, failure: str) -> str:
         impl_mods = [m for m in graph.modules if not _is_test_module(m)]
         if len(impl_mods) < 2:
             return ""
-        return format_repo_context(cwd, failure, graph=graph, max_modules=4, max_edges=8, budget=900)
+        return format_repo_context(cwd, failure, graph=graph, max_modules=4, max_edges=8, budget=900, target=target)
     except Exception:
         return ""
 
@@ -1744,7 +1744,7 @@ def run_coding_agent() -> None:
                         fn_src = stub_function(src, fn) if fnode else src
                         console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
                         prompt_text = (
-                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), trace=(trace_failing_call(target_working_dir, target, fn, src, last_failure) if _trace_prompt_enabled() else ""), repo_context=_build_repo_context(target_working_dir, last_failure))
+                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), trace=(trace_failing_call(target_working_dir, target, fn, src, last_failure) if _trace_prompt_enabled() else ""), repo_context=_build_repo_context(target_working_dir, last_failure, target=target))
                             if fn
                             else build_rewrite_prompt(target, src, last_failure, goal=user_goal)
                         )
@@ -1960,7 +1960,7 @@ def run_coding_agent() -> None:
                             if _trace_prompt_enabled()
                             else ""
                         ),
-                        repo_context=_build_repo_context(target_working_dir, out),
+                        repo_context=_build_repo_context(target_working_dir, out, target=rewrite_target),
                     )
                     if rewrite_fn
                     else build_rewrite_prompt(
@@ -2360,7 +2360,7 @@ def run_coding_agent() -> None:
                                 if _trace_prompt_enabled()
                                 else ""
                             ),
-                            repo_context=_build_repo_context(target_working_dir, last_failure or init_out),
+                            repo_context=_build_repo_context(target_working_dir, last_failure or init_out, target=target),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
@@ -2413,7 +2413,7 @@ def run_coding_agent() -> None:
                                 if _trace_prompt_enabled()
                                 else ""
                             ),
-                            repo_context=_build_repo_context(target_working_dir, last_failure or init_out),
+                            repo_context=_build_repo_context(target_working_dir, last_failure or init_out, target=target),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
