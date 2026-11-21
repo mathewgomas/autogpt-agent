@@ -539,6 +539,11 @@ def failure_names(failure: str) -> List[str]:
     skip = {"assert", "round", "len", "int", "float", "str", "sum", "abs"}
     names = [n for n in re.findall(r"(\w+)\(", asserts) if n not in skip]
     names += [n for n in re.findall(r"=\s*(\w+)\(", fail_section) if n not in skip]
+    names += [
+        n
+        for n in re.findall(r":\d+:\s+in\s+([A-Za-z_][A-Za-z0-9_]*)", fail_section)
+        if n not in skip and not n.startswith("test_")
+    ]
     return list(dict.fromkeys(names))
 
 
@@ -1136,6 +1141,8 @@ def _build_repo_context(cwd: str, failure: str, target: str = "") -> str:
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
+    # Surface bounded repo_context (e.g. upstream constants like TIER_RATES) while
+    # relying on STRICT REPAIR RULES below to block unimported symbol calls.
     if repo_context:
         msg += (
             "Repository dependency & call context (read-only architectural overview):\n"
@@ -1233,12 +1240,17 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
         )
     m_eval = re.search(r"E\s+assert\s+([^\n]+)", failure)
     if m_eval:
-        msg += f"Latest assertion failure: {m_eval.group(1).strip()}. Verify your arithmetic matches the expected value. "
+        msg += f"Latest assertion failure: {m_eval.group(1).strip()}.\n\n"
 
     msg += (
-        f"Write the complete `{short}` with a correct body so the test passes. Keep the same name and signature. "
-        f"Reply with just that one function in a ```python block, starting at column zero with def or async def. "
-        f"Indent the function body normally with four spaces. No class wrapper, imports, tests, or explanation."
+        f"STRICT REPAIR RULES for `{short}` in `{target}`:\n"
+        f"1. Scope lock: You are rewriting ONLY `{short}` inside `{target}`. Do NOT call functions or reference constants "
+        f"from other modules unless they appear in `Available imports in {target}` above (you cannot add imports here).\n"
+        f"2. Generalize (no hardcoding): Compute results dynamically for all valid inputs. NEVER hardcode literal tier names "
+        f"(such as 'gold' or 'silver'), magic test inputs, or expected assertion outputs.\n"
+        f"3. Output format: Write the complete `{short}` with a correct body so the test passes. Keep the same name and signature. "
+        f"Reply with just that one function in a ```python block, starting at column zero "
+        f"with def or async def and four-space indentation. No class wrapper, imports, tests, or explanation."
     )
     return msg
 
@@ -1623,11 +1635,12 @@ def run_coding_agent() -> None:
                 f"READ-ONLY TEST EVIDENCE — NEVER USE AS PATCH TARGETS:\n"
                 f"{test_blob or '(No test source files loaded.)'}\n\n"
                 "Repair rules:\n"
-                "1. Modify only requested implementation files.\n"
-                "2. Copy patch_file target_block verbatim from an implementation file, never from test output or test source.\n"
-                "3. Do not modify tests or unrelated files unless explicitly requested.\n"
-                "4. Read and correct any failed patch using its returned tool result.\n"
-                "5. Run the full pytest suite after a successful implementation edit.\n"
+                "1. Modify only requested implementation files, and edit each function ONLY inside the exact file where it is defined.\n"
+                "2. Copy patch_file target_block verbatim from that target implementation file, never from another module or test file.\n"
+                "3. Generalize the fix across all inputs; never hardcode literal tier names or expected values from test assertions.\n"
+                "4. Do not modify tests or unrelated files unless explicitly requested.\n"
+                "5. Read and correct any failed patch using its returned tool result.\n"
+                "6. Run the full pytest suite after a successful implementation edit.\n"
                 "Call `patch_file` or `write_file` now to fix the bug."
             )
             console.print(
