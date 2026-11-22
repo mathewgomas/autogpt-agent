@@ -642,6 +642,7 @@ def format_repo_context(
     max_edges: int = 12,
     budget: int = 1600,
     target: str = "",
+    def_reserve: int = 420,
 ) -> str:
     """Format a deterministic, character-bounded impacted-module context summary."""
     if budget <= 0:
@@ -677,19 +678,28 @@ def format_repo_context(
         e for e in edges
         if e.caller_module in focus_set or e.callee_module in focus_set
     ][:max_edges]
-    if relevant_edges:
-        lines.append("Cross-module call relationships:")
-        for e in relevant_edges:
-            lines.append(
-                f"- {e.caller_module}:{e.line} {e.caller_symbol} -> {e.callee_module}::{e.callee_symbol}"
-            )
 
+    # Reserve room for key definitions first; trim call edges to whatever remains.
+    head_chars = sum(len(l) + 1 for l in lines)
     def_lines = _extract_implicated_definitions(
         cwd,
         primary.module,
         failure,
-        max_chars=max(0, budget - sum(len(l) + 1 for l in lines) - 16),
+        max_chars=max(0, min(def_reserve, budget - head_chars - 16)),
     )
+    room = budget - head_chars - sum(len(l) + 1 for l in def_lines)
+    edge_header = "Cross-module call relationships:"
+    edge_lines: List[str] = []
+    used_edges = len(edge_header) + 1
+    for e in relevant_edges:
+        edge_line = f"- {e.caller_module}:{e.line} {e.caller_symbol} -> {e.callee_module}::{e.callee_symbol}"
+        if used_edges + len(edge_line) + 1 > room:
+            break
+        edge_lines.append(edge_line)
+        used_edges += len(edge_line) + 1
+    if edge_lines:
+        lines.append(edge_header)
+        lines.extend(edge_lines)
     lines.extend(def_lines)
 
     out_lines: List[str] = []

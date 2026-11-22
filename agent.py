@@ -1225,7 +1225,7 @@ def _build_repo_context(cwd: str, failure: str, target: str = "") -> str:
         impl_mods = [m for m in graph.modules if not _is_test_module(m)]
         if len(impl_mods) < 2:
             return ""
-        return format_repo_context(cwd, failure, graph=graph, max_modules=4, max_edges=8, budget=900, target=target)
+        return format_repo_context(cwd, failure, graph=graph, max_modules=4, max_edges=8, budget=1200, target=target)
     except Exception:
         return ""
 
