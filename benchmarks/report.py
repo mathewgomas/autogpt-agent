@@ -56,6 +56,8 @@ def summarize_benchmark(
         status = "ceiling"
     elif valid_count >= 5 and pass_count == 0:
         status = "floor"
+    elif valid_count >= 3 and 10.0 < pass_rate < 90.0:
+        status = "discriminating"
     else:
         status = "active"
 

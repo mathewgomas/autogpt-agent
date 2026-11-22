@@ -42,3 +42,17 @@ def test_summarize_benchmark_detects_ceiling_and_distinct_trajectories(tmp_path)
     assert "Valid runs: 5 (invalid: 1)" in rendered
     assert "Distinct trajectories: 2" in rendered
     assert "Status: ceiling" in rendered
+
+
+def test_summarize_benchmark_detects_discriminating_and_floor():
+    disc_rows = [
+        {"benchmark": "stateful", "outcome": "PASS", "trajectory_hash": "1111aaaa"},
+        {"benchmark": "stateful", "outcome": "FAIL", "trajectory_hash": "2222bbbb"},
+        {"benchmark": "stateful", "outcome": "FAIL", "trajectory_hash": "3333cccc"},
+    ]
+    disc = summarize_benchmark("stateful", disc_rows)
+    assert disc["status"] == "discriminating"
+
+    floor_rows = [{"benchmark": "hard", "outcome": "FAIL"} for _ in range(5)]
+    floor = summarize_benchmark("hard", floor_rows)
+    assert floor["status"] == "floor"
