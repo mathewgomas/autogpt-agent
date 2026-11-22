@@ -1081,7 +1081,9 @@ def dropped_imported_helper_error(old_src: str, new_src: str, fn: str) -> Option
         n.func.id for n in ast.walk(new_fn)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in imported_names
     }
-    dropped = sorted(old_calls - new_calls)
+    # Reject only a rewrite that stops calling every imported helper (hardcoding or
+    # reimplementing); swapping to another imported helper is a legitimate fix.
+    dropped = sorted(old_calls) if old_calls and not new_calls else []
     if dropped:
         return (
             f"Your rewrite removed the call to imported helper(s): {', '.join(dropped)}. "

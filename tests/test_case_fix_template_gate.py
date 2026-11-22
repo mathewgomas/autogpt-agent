@@ -22,8 +22,19 @@ def test_template_can_be_ablated(monkeypatch):
     assert "CASE-NORMALIZATION FIX" not in p and "Replace `.lower()`" not in p
 
 
-@pytest.mark.xfail(strict=True, reason="guard rejects a correct swap to another imported helper")
 def test_swapping_to_another_imported_helper_is_accepted():
     old = "from mathlib import add, sub\n\ndef net(a, b):\n    return add(a, b)\n"
     new = "from mathlib import add, sub\n\ndef net(a, b):\n    return sub(a, b)\n"
+    assert agent.dropped_imported_helper_error(old, new, "net") is None
+
+
+def test_dropping_every_imported_helper_call_is_still_rejected():
+    old = "from mathlib import add, sub\n\ndef net(a, b):\n    return add(a, b)\n"
+    new = "from mathlib import add, sub\n\ndef net(a, b):\n    return a - b\n"
+    assert agent.dropped_imported_helper_error(old, new, "net")
+
+
+def test_keeping_one_of_two_imported_helpers_is_accepted():
+    old = "from mathlib import add, sub\n\ndef net(a, b):\n    return add(a, 1) + sub(b, 1)\n"
+    new = "from mathlib import add, sub\n\ndef net(a, b):\n    return add(a, b)\n"
     assert agent.dropped_imported_helper_error(old, new, "net") is None
