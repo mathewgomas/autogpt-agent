@@ -1,0 +1,9 @@
+{
+  "name": "single_file",
+  "test_command": "python -m pytest -q",
+  "baseline_exit_code": 1,
+  "oracle_fixes": [
+    "oracle/fix.patch"
+  ],
+  "status": "ceiling"
+}

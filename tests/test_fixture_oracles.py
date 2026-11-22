@@ -1,0 +1,45 @@
+"""Verify benchmark fixtures fail at baseline and pass after applying oracle patches."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from benchmarks.manifest import load_manifest
+
+FIXTURES_ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "fixtures"
+
+
+def test_single_file_fixture_baseline_and_oracle(tmp_path):
+    fixture_dir = FIXTURES_ROOT / "single_file"
+    manifest = load_manifest(fixture_dir)
+
+    work = tmp_path / "single_file"
+    shutil.copytree(fixture_dir / "files", work)
+
+    baseline = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+    )
+    assert baseline.returncode == manifest["baseline_exit_code"]
+
+    for rel_patch in manifest["oracle_fixes"]:
+        patch_path = fixture_dir / rel_patch
+        applied = subprocess.run(
+            ["git", "apply", str(patch_path)],
+            cwd=work,
+            capture_output=True,
+            text=True,
+        )
+        assert applied.returncode == 0, applied.stderr
+
+    verified = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+    )
+    assert verified.returncode == 0, verified.stdout + verified.stderr
