@@ -1,0 +1,20 @@
+import importlib.util
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("bench_runner", ROOT / "benchmarks" / "runner.py")
+runner = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(runner)
+
+
+def test_goal_hash_is_stable_and_prompt_sensitive():
+    a = runner.goal_hash("fix the bug in checkout.py")
+    assert a == runner.goal_hash("fix the bug in checkout.py")
+    assert len(a) == 8 and a != runner.goal_hash("fix the bug")
+
+
+def test_config_snapshot_reflects_environment(monkeypatch):
+    monkeypatch.delenv("ENABLE_CASE_FIX_TEMPLATE", raising=False)
+    assert runner.config_snapshot()["ENABLE_CASE_FIX_TEMPLATE"] == ""
+    monkeypatch.setenv("ENABLE_CASE_FIX_TEMPLATE", "0")
+    assert runner.config_snapshot()["ENABLE_CASE_FIX_TEMPLATE"] == "0"

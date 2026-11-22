@@ -73,6 +73,19 @@ import hashlib
 import re
 
 
+CONFIG_FLAGS = ("ENABLE_TRACE_PROMPT", "ENABLE_CASE_FIX_TEMPLATE", "LLM_TIMEOUT")
+
+
+def goal_hash(task_prompt: str) -> str:
+    """8-char digest of the task text the agent was given."""
+    return hashlib.sha256((task_prompt or "").encode("utf-8")).hexdigest()[:8]
+
+
+def config_snapshot() -> dict:
+    """Agent-behavior flags in effect for this run ('' when unset)."""
+    return {k: os.environ.get(k, "") for k in CONFIG_FLAGS}
+
+
 def compute_trajectory_hash(stdout: str, workdir: Optional[Path] = None) -> str:
     """Compute a deterministic 8-char SHA-256 digest of agent actions and final workspace diff."""
     events: list[str] = []
@@ -271,6 +284,8 @@ def run_benchmark(
         "outcome": outcome,
         "trajectory_hash": traj_hash,
         "duration_s": duration_s,
+        "goal_hash": goal_hash(task_prompt),
+        "config": config_snapshot(),
     }
     archive_path = archive_result(record, results_dir=results_dir)
     print(f"✓ result archived ({outcome} -> {archive_path})")
