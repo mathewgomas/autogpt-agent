@@ -62,11 +62,8 @@ benchmark:
 	@echo "  Task: Run pytest in $(BENCH_DIR), fix the bug in calculator.py using patch_file, and verify tests pass."
 	@echo "  Working Dir: $(BENCH_DIR)"
 
-benchmark-auto: check-local benchmark
-	@echo "[1/2] Executing autonomous agent against $(BENCH_DIR)..."
-	@printf 'Run pytest in $(BENCH_DIR), fix the bug in calculator.py using patch_file, and verify tests pass.\n$(BENCH_DIR)\nn\n' | $(PYTHON) agent.py
-	@echo "[2/2] Asserting green pytest suite post-execution..."
-	@$(PYTEST) -q $(BENCH_DIR) && echo "  ✓ BENCHMARK PASSED: Autonomous agent fixed calculator.py and verified tests!" || (echo "  ✗ BENCHMARK FAILED: pytest did not pass"; exit 1)
+benchmark-auto: check-local
+	@$(PYTHON) benchmarks/runner.py single_file --workdir $(BENCH_DIR)
 
 run: check-local
 	@$(PYTHON) agent.py
@@ -79,56 +76,17 @@ clean:
 MULTIFILE_DIR := /tmp/benchmark_multifile
 
 benchmark-multifile: check-local
-	@echo "[1/3] Initializing 2-module benchmark fixture at $(MULTIFILE_DIR)..."
-	@rm -rf $(MULTIFILE_DIR) && mkdir -p $(MULTIFILE_DIR)
-	@printf 'def apply_discount(price: float, discount_pct: float) -> float:\n    # Bug: subtracts raw percentage instead of proportional discount\n    return round(price - discount_pct, 2)\n' > $(MULTIFILE_DIR)/pricing.py
-	@printf 'from pricing import apply_discount\n\ndef calculate_invoice_total(price: float, discount_pct: float, tax_rate: float) -> float:\n    discounted = apply_discount(price, discount_pct)\n    # Bug: ignores tax_rate completely\n    return round(discounted, 2)\n' > $(MULTIFILE_DIR)/invoice.py
-	@printf 'from pricing import apply_discount\nfrom invoice import calculate_invoice_total\n\ndef test_apply_discount():\n    assert apply_discount(200.0, 10.0) == 180.0\n\ndef test_calculate_invoice_total():\n    assert calculate_invoice_total(200.0, 10.0, 0.05) == 189.0\n' > $(MULTIFILE_DIR)/test_billing.py
-	@printf '__pycache__/\n*.pyc\n' > $(MULTIFILE_DIR)/.gitignore && git -C $(MULTIFILE_DIR) init -q && git -C $(MULTIFILE_DIR) config user.email "agent@local" && git -C $(MULTIFILE_DIR) config user.name "AutoGPT"
-	@git -C $(MULTIFILE_DIR) add . && git -C $(MULTIFILE_DIR) commit -q -m "Initial buggy billing modules"
-	@echo "[2/3] Verifying baseline multi-file pytest failure capture..."
-	@$(PYTHON) -c 'import json; from tools.registry import dispatch_tool; res = dispatch_tool("run_command", {"command": "pytest", "cwd": "$(MULTIFILE_DIR)"}); assert res["exit_code"] == 1; print("  ✓ Baseline multi-file failures captured (2 failing tests)")'
-	@curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"$(MODEL)","keep_alive":"30m"}' >/dev/null || true
-	@echo "[3/3] Executing autonomous agent across pricing.py and invoice.py..."
-	@printf "Run pytest in $(MULTIFILE_DIR), fix the bugs in pricing.py and invoice.py, and verify tests pass.\n$(MULTIFILE_DIR)\nn\n" | $(PYTHON) agent.py
-	@echo "[4/4] Asserting green pytest suite across both modules..."
-	@$(PYTEST) $(MULTIFILE_DIR) && echo "  ✓ BENCHMARK-MULTIFILE PASSED: Autonomous agent fixed pricing.py and invoice.py!" || (echo "  ✗ BENCHMARK-MULTIFILE FAILED: pytest did not pass" && exit 1)
+	@$(PYTHON) benchmarks/runner.py multifile_2 --workdir $(MULTIFILE_DIR)
 
 MULTIFILE3_DIR := /tmp/benchmark_multifile3
 
 benchmark-multifile-3: check-local
-	@echo "[1/4] Initializing 3-module dependency benchmark fixture at $(MULTIFILE3_DIR)..."
-	@rm -rf $(MULTIFILE3_DIR) && mkdir -p $(MULTIFILE3_DIR)
-	@printf 'def calculate_tax(amount: float, tax_rate: float) -> float:\n    # Bug: multiplies by 100 instead of using decimal tax_rate directly\n    return round(amount * tax_rate * 100, 2)\n' > $(MULTIFILE3_DIR)/tax.py
-	@printf 'def apply_discount(price: float, discount_pct: float) -> float:\n    return round(price * (1 - discount_pct / 100), 2)\n' > $(MULTIFILE3_DIR)/pricing.py
-	@printf 'from pricing import apply_discount\nfrom tax import calculate_tax\n\ndef calculate_final_bill(price: float, discount_pct: float, tax_rate: float) -> float:\n    discounted = apply_discount(price, discount_pct)\n    # Bug: subtracts tax instead of adding tax\n    return round(discounted - calculate_tax(discounted, tax_rate), 2)\n' > $(MULTIFILE3_DIR)/billing.py
-	@printf 'from pricing import apply_discount\nfrom tax import calculate_tax\nfrom billing import calculate_final_bill\n\ndef test_apply_discount():\n    assert apply_discount(200.0, 10.0) == 180.0\n\ndef test_calculate_tax():\n    assert calculate_tax(180.0, 0.05) == 9.0\n\ndef test_calculate_final_bill():\n    assert calculate_final_bill(200.0, 10.0, 0.05) == 189.0\n' > $(MULTIFILE3_DIR)/test_billing_chain.py
-	@printf '__pycache__/\n*.pyc\n' > $(MULTIFILE3_DIR)/.gitignore && git -C $(MULTIFILE3_DIR) init -q && git -C $(MULTIFILE3_DIR) config user.email "agent@local" && git -C $(MULTIFILE3_DIR) config user.name "AutoGPT"
-	@git -C $(MULTIFILE3_DIR) add . && git -C $(MULTIFILE3_DIR) commit -q -m "Initial 3-module buggy billing chain"
-	@echo "[2/4] Verifying baseline 3-module pytest failure capture..."
-	@$(PYTHON) -c 'from tools.registry import dispatch_tool; res = dispatch_tool("run_command", {"command": "pytest", "cwd": "$(MULTIFILE3_DIR)"}); assert res["exit_code"] == 1; print("  ✓ Baseline 3-module failures captured")'
-	@curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"$(MODEL)","keep_alive":"30m"}' >/dev/null || true
-	@echo "[3/4] Executing autonomous agent across tax.py, pricing.py, and billing.py..."
-	@printf "Run pytest in $(MULTIFILE3_DIR), fix the bugs in tax.py and billing.py, and verify tests pass.\n$(MULTIFILE3_DIR)\nn\n" | $(PYTHON) agent.py
-	@echo "[4/4] Asserting green pytest suite across all 3 modules..."
-	@$(PYTEST) $(MULTIFILE3_DIR) && echo "  ✓ BENCHMARK-MULTIFILE-3 PASSED: Autonomous agent fixed the 3-module dependency chain!" || (echo "  ✗ BENCHMARK-MULTIFILE-3 FAILED: pytest did not pass" && exit 1)
+	@$(PYTHON) benchmarks/runner.py multifile_3 --workdir $(MULTIFILE3_DIR)
 
 STATEFUL_DIR := /tmp/benchmark_stateful
 
 benchmark-stateful: check-local
-	@echo "[1/4] Initializing stateful TokenBucket benchmark fixture at $(STATEFUL_DIR)..."
-	@rm -rf $(STATEFUL_DIR) && mkdir -p $(STATEFUL_DIR)
-	@printf 'class TokenBucket:\n    def __init__(self, capacity: int, refill_per_sec: float) -> None:\n        self.capacity = capacity\n        self.refill_per_sec = refill_per_sec\n        self.tokens = float(capacity)\n        self.last_ts = 0.0\n\n    def consume(self, amount: int, now: float) -> bool:\n        elapsed = max(0.0, now - self.last_ts)\n        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n        if self.tokens >= amount:\n            self.tokens -= amount\n            return True\n        return False\n' > $(STATEFUL_DIR)/rate_limiter.py
-	@printf 'from rate_limiter import TokenBucket\n\ndef test_token_bucket_multi_call_refill():\n    bucket = TokenBucket(10, 1.0)\n    assert bucket.consume(8, now=0.0) is True\n    assert bucket.consume(4, now=2.0) is True\n    assert bucket.consume(2, now=2.0) is False\n' > $(STATEFUL_DIR)/test_rate_limiter.py
-	@printf '__pycache__/\n*.pyc\n' > $(STATEFUL_DIR)/.gitignore && git -C $(STATEFUL_DIR) init -q && git -C $(STATEFUL_DIR) config user.email "agent@local" && git -C $(STATEFUL_DIR) config user.name "AutoGPT"
-	@git -C $(STATEFUL_DIR) add . && git -C $(STATEFUL_DIR) commit -q -m "Initial buggy stateful TokenBucket"
-	@echo "[2/4] Verifying baseline stateful pytest failure capture..."
-	@$(PYTHON) -c 'from tools.registry import dispatch_tool; res = dispatch_tool("run_command", {"command": "pytest", "cwd": "$(STATEFUL_DIR)"}); assert res["exit_code"] == 1; print("  ✓ Baseline stateful failure captured")'
-	@curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"$(MODEL)","keep_alive":"30m"}' >/dev/null || true
-	@echo "[3/4] Executing autonomous agent on rate_limiter.py..."
-	@printf "Run pytest in $(STATEFUL_DIR), fix the bugs in rate_limiter.py, and verify tests pass.\n$(STATEFUL_DIR)\nn\n" | $(PYTHON) agent.py
-	@echo "[4/4] Asserting green pytest suite on stateful TokenBucket..."
-	@$(PYTEST) $(STATEFUL_DIR) && echo "  ✓ BENCHMARK-STATEFUL PASSED: Autonomous agent fixed TokenBucket!" || (echo "  ✗ BENCHMARK-STATEFUL FAILED: pytest did not pass" && exit 1)
+	@$(PYTHON) benchmarks/runner.py stateful --workdir $(STATEFUL_DIR)
 
 TWO_HOP_DIR := /tmp/benchmark_2hop
 
