@@ -1,190 +1,288 @@
-"""Dependency-aware repair plan generator (M6.1 — logging-only, zero prompt side effects)."""
+"""Typed, pure repair plan generator (M6.1 — logging-only, zero prompt side effects)."""
 from __future__ import annotations
 
 import ast
 import re
+import sys
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
-TRACE_FRAME_RE = re.compile(r"([A-Za-z0-9_./-]+\.py):(\d+):\s+in\s+([A-Za-z0-9_]+)")
-ASSERT_LINE_RE = re.compile(r"^\s*E\s+(assert\s+.+)$", re.MULTILINE)
+Confidence = Literal["low", "medium", "high"]
 
-
-def _iter_source_files(workspace: Path, candidates: Optional[Sequence[str]] = None) -> List[Path]:
-    """Return non-test Python files inside `workspace`."""
-    ws = Path(workspace).resolve()
-    if candidates:
-        files = [ws / c for c in candidates if not Path(c).name.startswith("test_")]
-        return [f for f in files if f.is_file()]
-    return sorted(
-        p for p in ws.glob("*.py")
-        if p.is_file() and not p.name.startswith("test_")
-    )
+FAILED_TEST_RE = re.compile(r"FAILED\s+[^\s:]+::(test_[A-Za-z0-9_]+)")
 
 
-def _analyze_module(path: Path, module_names: Set[str]) -> Dict[str, Any]:
-    """Extract top-level functions and workspace-local `from mod import fn` / `import mod` edges."""
-    src = path.read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    funcs: List[str] = []
-    imported_modules: Set[str] = set()
-
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            funcs.append(node.name)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            top_mod = node.module.split(".")[0]
-            if top_mod in module_names:
-                imported_modules.add(top_mod)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                top_mod = alias.name.split(".")[0]
-                if top_mod in module_names:
-                    imported_modules.add(top_mod)
-
-    return {
-        "file": path.name,
-        "stem": path.stem,
-        "functions": funcs,
-        "imports_modules": sorted(imported_modules),
-    }
+@dataclass(frozen=True)
+class RepairStep:
+    kind: Literal["edit", "verify"]
+    target: str
+    reason: str
 
 
-def _extract_traceback_targets(pytest_output: str, valid_files: Set[str]) -> List[Tuple[str, str]]:
-    """Extract ordered (filename, function) pairs from non-test pytest traceback frames."""
-    seen: Set[Tuple[str, str]] = set()
-    ordered: List[Tuple[str, str]] = []
-    for raw_file, _line, fn in TRACE_FRAME_RE.findall(pytest_output or ""):
-        fname = Path(raw_file).name
-        if fname.startswith("test_") or fname not in valid_files:
+@dataclass(frozen=True)
+class RepairPlan:
+    primary_target: str
+    confidence: Confidence
+
+    root_causes: List[str] = field(default_factory=list)
+    dependent_callers: List[str] = field(default_factory=list)
+    failing_symbols: List[str] = field(default_factory=list)
+    repair_order: List[RepairStep] = field(default_factory=list)
+    evidence: List[str] = field(default_factory=list)
+    rationale: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize plan into a JSON-compatible dictionary for logs or JSONL telemetry."""
+        return asdict(self)
+
+
+def _workspace_import_edges(candidates: Sequence[str], cwd: str) -> List[Tuple[str, str]]:
+    """Return `(importer_file, imported_file)` pairs among non-test candidate files."""
+    root = Path(cwd).resolve()
+    non_test = [c for c in candidates if not Path(c).name.startswith("test_")]
+    stem_to_file = {Path(c).stem: c for c in non_test}
+    edges: List[Tuple[str, str]] = []
+
+    for rel_file in non_test:
+        fp = root / rel_file
+        try:
+            tree = ast.parse(fp.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError):
             continue
-        pair = (fname, fn)
-        if pair not in seen:
-            seen.add(pair)
-            ordered.append(pair)
+        imported_stems: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_stems.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported_stems.add(node.module.split(".")[0])
+        for stem in sorted(imported_stems):
+            target_file = stem_to_file.get(stem)
+            if target_file and target_file != rel_file:
+                edge = (rel_file, target_file)
+                if edge not in edges:
+                    edges.append(edge)
+    return edges
+
+
+def _fallback_failure_names(failure: str) -> List[str]:
+    """Extract failing symbol names if `agent.failure_names` is not loaded."""
+    fail_tail = (failure or "").split("= FAILURES =", 1)[-1]
+    names = re.findall(r":\d+:\s+in\s+([A-Za-z0-9_]+)", fail_tail)
+    return list(dict.fromkeys(n for n in names if not n.startswith("test_")))
+
+
+def _fallback_rank_targets(
+    failure: str,
+    candidates: List[str],
+    cwd: str,
+    edges: List[Tuple[str, str]],
+) -> List[Tuple[str, str]]:
+    """Order candidate `(file, symbol)` pairs upstream-first using workspace import edges."""
+    root = Path(cwd).resolve()
+    non_test = [c for c in candidates if not Path(c).name.startswith("test_")]
+    names = _fallback_failure_names(failure)
+    pairs: List[Tuple[str, str]] = []
+
+    for cand in non_test:
+        fp = root / cand
+        try:
+            tree = ast.parse(fp.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        defined = [
+            n.name for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        matched = [n for n in names if n in defined]
+        if matched:
+            for fn in matched:
+                pairs.append((cand, fn))
+        elif defined:
+            pairs.append((cand, defined[0]))
+
+    deps_map: Dict[str, Set[str]] = {c: set() for c in non_test}
+    for importer, imported in edges:
+        deps_map.setdefault(importer, set()).add(imported)
+
+    ordered: List[Tuple[str, str]] = []
+    visited: Set[Tuple[str, str]] = set()
+
+    def visit(pair: Tuple[str, str]) -> None:
+        if pair in visited:
+            return
+        visited.add(pair)
+        for dep_file in sorted(deps_map.get(pair[0], set())):
+            for other in pairs:
+                if other[0] == dep_file:
+                    visit(other)
+        ordered.append(pair)
+
+    for p in pairs:
+        visit(p)
     return ordered
 
 
 def build_repair_plan(
-    workspace: str | Path,
-    pytest_output: str,
-    candidate_files: Optional[Sequence[str]] = None,
-) -> Dict[str, Any]:
-    """Generate a dependency-ordered repair plan without mutating workspace state."""
-    ws = Path(workspace).resolve()
-    py_files = _iter_source_files(ws, candidate_files)
-    module_names = {p.stem for p in py_files}
-    valid_files = {p.name for p in py_files}
+    *,
+    failure: str,
+    candidates: list[str],
+    cwd: str,
+    failure_names_fn: Optional[Callable[[str], List[str]]] = None,
+    rank_targets_fn: Optional[Callable[[str, List[str], str], List[Tuple[str, str]]]] = None,
+    pick_target_fn: Optional[Callable[[str, List[str], str], Tuple[str, str]]] = None,
+) -> RepairPlan:
+    """
+    Analyze failure output and repository structure.
 
-    modules: Dict[str, Dict[str, Any]] = {}
-    for p in py_files:
-        try:
-            modules[p.name] = _analyze_module(p, module_names)
-        except SyntaxError:
-            modules[p.name] = {
-                "file": p.name,
-                "stem": p.stem,
-                "functions": [],
-                "imports_modules": [],
-            }
+    Returns a structured repair plan.
+    Raises no exceptions.
+    """
+    try:
+        text = (failure or "").strip()
+        if not text:
+            return RepairPlan(
+                primary_target="",
+                confidence="low",
+                rationale="No failure output provided.",
+            )
 
-    stem_to_file = {info["stem"]: fname for fname, info in modules.items()}
+        agent_mod = sys.modules.get("agent")
+        fn_failure_names = failure_names_fn or getattr(agent_mod, "failure_names", _fallback_failure_names)
+        fn_rank_targets = rank_targets_fn or getattr(agent_mod, "rank_repair_targets", None)
+        fn_pick_target = pick_target_fn or getattr(agent_mod, "pick_target", None)
 
-    # Build caller <-> callee edges (caller imports callee)
-    dependents_of: Dict[str, Set[str]] = {fname: set() for fname in modules}
-    dependencies_of: Dict[str, Set[str]] = {fname: set() for fname in modules}
-    for fname, info in modules.items():
-        for imp_stem in info["imports_modules"]:
-            callee_file = stem_to_file.get(imp_stem)
-            if callee_file and callee_file != fname:
-                dependencies_of[fname].add(callee_file)
-                dependents_of[callee_file].add(fname)
+        non_test_candidates = [c for c in (candidates or []) if not Path(c).name.startswith("test_")]
+        edges = _workspace_import_edges(non_test_candidates, cwd)
 
-    trace_targets = _extract_traceback_targets(pytest_output, valid_files)
-    failing_assertions = [m.strip() for m in ASSERT_LINE_RE.findall(pytest_output or "")]
-
-    fail_tail = (pytest_output or "").split("= FAILURES =", 1)[-1]
-    is_input_sink_error = bool(
-        re.search(r"\b(KeyError|ValueError|TypeError|AttributeError):", fail_tail)
-        and not re.search(r"\bAssertionError\b", fail_tail)
-    )
-
-    scores: Dict[str, int] = {}
-    for fname in modules:
-        score = 0
-        if any(tf == fname for tf, _ in trace_targets):
-            score += 10
-        if is_input_sink_error:
-            score += 5 * len(dependencies_of[fname])
-            score -= 2 * len(dependents_of[fname])
+        symbols = list(dict.fromkeys(fn_failure_names(text)))
+        if fn_rank_targets is not None:
+            ranked = fn_rank_targets(text, non_test_candidates, cwd)
         else:
-            score += 5 * len(dependents_of[fname])
-            score -= 2 * len(dependencies_of[fname])
-        scores[fname] = score
+            ranked = _fallback_rank_targets(text, non_test_candidates, cwd, edges)
 
-    ranked_files = sorted(modules.keys(), key=lambda f: (-scores[f], f))
+        if not ranked:
+            return RepairPlan(
+                primary_target="",
+                confidence="low",
+                failing_symbols=symbols,
+                rationale="No candidate implementation targets matched the failure output.",
+            )
 
-    root_file = ranked_files[0] if ranked_files else None
-    root_func = None
-    if root_file:
-        for tf, fn in trace_targets:
-            if tf == root_file:
-                root_func = fn
-                break
-        if root_func is None and modules[root_file]["functions"]:
-            root_func = modules[root_file]["functions"][0]
+        fail_tail = text.split("= FAILURES =", 1)[-1]
+        is_input_sink_error = bool(
+            re.search(r"\b(KeyError|ValueError|TypeError|AttributeError):", fail_tail)
+            and not re.search(r"\bAssertionError\b", fail_tail)
+        )
 
-    root_target = f"{root_file}::{root_func}" if root_file and root_func else (root_file or "unknown")
+        if fn_pick_target is not None:
+            chosen_file, chosen_sym = fn_pick_target(text, non_test_candidates, cwd)
+            primary_pair = (chosen_file, chosen_sym) if chosen_file else ranked[0]
+        else:
+            primary_pair = ranked[-1] if is_input_sink_error else ranked[0]
 
-    related_files = dependencies_of[root_file] if (root_file and is_input_sink_error) else (
-        dependents_of[root_file] if root_file else set()
+        def fmt_pair(pair: Tuple[str, str]) -> str:
+            return f"{pair[0]}::{pair[1]}" if pair[1] else pair[0]
+
+        primary_target = fmt_pair(primary_pair)
+        other_pairs = [p for p in ranked if p != primary_pair]
+        dependent_callers = [fmt_pair(p) for p in other_pairs]
+
+        failed_tests = list(dict.fromkeys(FAILED_TEST_RE.findall(text)))
+        evidence: List[str] = [f"{t} failed" for t in failed_tests]
+        for importer, imported in edges:
+            evidence.append(f"{Path(importer).stem} imports {Path(imported).stem}")
+
+        repair_order: List[RepairStep] = [
+            RepairStep(
+                kind="edit",
+                target=primary_target,
+                reason="upstream input-sink caller" if is_input_sink_error else "shared dependency",
+            ),
+            RepairStep(
+                kind="verify",
+                target="pytest",
+                reason="confirm root cause",
+            ),
+        ]
+        for caller in dependent_callers:
+            repair_order.append(
+                RepairStep(
+                    kind="edit",
+                    target=caller,
+                    reason="only if failures remain",
+                )
+            )
+
+        has_edge_link = any(
+            primary_pair[0] in (imp, dep) for imp, dep in edges
+        )
+        if has_edge_link and (len(failed_tests) >= 2 or len(other_pairs) >= 1):
+            confidence: Confidence = "high"
+        elif symbols or failed_tests:
+            confidence = "medium"
+        else:
+            confidence = "low"
+
+        if is_input_sink_error:
+            rationale = (
+                f"{primary_target} sits upstream of the exception sink "
+                "and controls inputs passed down the call chain."
+            )
+        elif has_edge_link:
+            rationale = (
+                f"{primary_target} is exercised by failing tests "
+                "and sits upstream of dependent callers."
+            )
+        else:
+            rationale = f"{primary_target} directly matches failing traceback symbols."
+
+        return RepairPlan(
+            primary_target=primary_target,
+            confidence=confidence,
+            root_causes=[primary_target],
+            dependent_callers=dependent_callers,
+            failing_symbols=symbols,
+            repair_order=repair_order,
+            evidence=evidence,
+            rationale=rationale,
+        )
+    except Exception as exc:  # pragma: no cover - defensive contract: never raise
+        return RepairPlan(
+            primary_target="",
+            confidence="low",
+            rationale=f"Plan generation fallback: {exc}",
+        )
+
+
+def format_repair_plan(plan: RepairPlan) -> str:
+    """Render a RepairPlan as a clean multi-line block for bootstrap logging."""
+    callers = "\n  ".join(plan.dependent_callers) if plan.dependent_callers else "none"
+    evidence_lines = (
+        "\n".join(f"  - {item}" for item in plan.evidence)
+        if plan.evidence
+        else "  - none"
     )
-    affected_callers: List[str] = []
-    for rel_file in sorted(related_files):
-        rel_fn = next((fn for tf, fn in trace_targets if tf == rel_file), None)
-        if rel_fn is None and modules[rel_file]["functions"]:
-            rel_fn = modules[rel_file]["functions"][0]
-        affected_callers.append(f"{rel_file}::{rel_fn}" if rel_fn else rel_file)
-
-    if root_file and related_files and any(tf == root_file for tf, _ in trace_targets):
-        confidence = "High"
-    elif root_file and any(tf == root_file for tf, _ in trace_targets):
-        confidence = "Medium"
+    if plan.repair_order:
+        step_lines: List[str] = []
+        for idx, step in enumerate(plan.repair_order, start=1):
+            if step.kind == "verify":
+                step_lines.append(f"  {idx}. Re-run {step.target}")
+            elif step.reason == "only if failures remain":
+                step_lines.append(f"  {idx}. Edit {step.target} if failures remain")
+            else:
+                step_lines.append(f"  {idx}. Edit {step.target}")
+        order_block = "\n".join(step_lines)
     else:
-        confidence = "Low"
+        order_block = "  (none)"
 
-    sequence: List[str] = []
-    if root_file:
-        sequence.append(f"Fix {root_target}")
-        sequence.append("Re-run pytest")
-        for caller in affected_callers:
-            sequence.append(f"Only modify {caller} if failures remain")
-
-    return {
-        "root_target": root_target,
-        "root_file": root_file,
-        "root_function": root_func,
-        "confidence": confidence,
-        "affected_callers": affected_callers,
-        "ranked_files": ranked_files,
-        "failing_assertions": failing_assertions,
-        "sequence": sequence,
-    }
-
-
-def format_repair_plan(plan: Dict[str, Any]) -> str:
-    """Render a structured repair plan dictionary as a readable log block."""
-    callers = ", ".join(plan.get("affected_callers") or []) or "none"
-    steps = "\n".join(
-        f"  {idx}. {step}" for idx, step in enumerate(plan.get("sequence") or [], start=1)
-    ) or "  1. Run pytest to inspect failures"
-    lines = [
-        "Repair Plan",
-        "===========",
-        f"Likely root target: {plan.get('root_target', 'unknown')}",
-        f"Confidence: {plan.get('confidence', 'Low')}",
-        f"Affected callers: {callers}",
-        "Suggested sequence:",
-        steps,
-    ]
-    return "\n".join(lines)
+    return (
+        "Repair Plan\n"
+        "===========\n\n"
+        f"Primary Target\n  {plan.primary_target or '(none)'}\n\n"
+        f"Confidence\n  {plan.confidence}\n\n"
+        f"Dependent Callers\n  {callers}\n\n"
+        f"Evidence\n{evidence_lines}\n\n"
+        f"Repair Order\n{order_block}"
+    )
