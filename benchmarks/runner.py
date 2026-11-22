@@ -73,7 +73,8 @@ import hashlib
 import re
 
 
-CONFIG_FLAGS = ("ENABLE_TRACE_PROMPT", "ENABLE_CASE_FIX_TEMPLATE", "LLM_TIMEOUT")
+CONFIG_DEFAULTS = {"ENABLE_TRACE_PROMPT": "0", "ENABLE_CASE_FIX_TEMPLATE": "1", "LLM_TIMEOUT": "180"}
+CONFIG_FLAGS = tuple(CONFIG_DEFAULTS)
 
 
 def goal_hash(task_prompt: str) -> str:
@@ -82,8 +83,8 @@ def goal_hash(task_prompt: str) -> str:
 
 
 def config_snapshot() -> dict:
-    """Agent-behavior flags in effect for this run ('' when unset)."""
-    return {k: os.environ.get(k, "") for k in CONFIG_FLAGS}
+    """Effective agent-behavior flags for this run (defaults filled in)."""
+    return {k: os.environ.get(k) or CONFIG_DEFAULTS[k] for k in CONFIG_FLAGS}
 
 
 def compute_trajectory_hash(stdout: str, workdir: Optional[Path] = None) -> str:

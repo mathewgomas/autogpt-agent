@@ -46,7 +46,11 @@ for graph_flag in 0 1; do
     elif grep -qE "timed out|Ollama failed" "$log_file"; then
       status="INVALID"; invalid_count=$((invalid_count + 1))
     else
-      status="FAIL"; valid_count=$((valid_count + 1))
+      if grep -q "preflight failed" "$log_file"; then
+        status="INVALID"; invalid_count=$((invalid_count + 1))
+      else
+        status="FAIL"; valid_count=$((valid_count + 1))
+      fi
     fi
 
     end_ts=$(date +%s)

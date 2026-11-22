@@ -15,6 +15,6 @@ def test_goal_hash_is_stable_and_prompt_sensitive():
 
 def test_config_snapshot_reflects_environment(monkeypatch):
     monkeypatch.delenv("ENABLE_CASE_FIX_TEMPLATE", raising=False)
-    assert runner.config_snapshot()["ENABLE_CASE_FIX_TEMPLATE"] == ""
+    assert runner.config_snapshot()["ENABLE_CASE_FIX_TEMPLATE"] == "1"
     monkeypatch.setenv("ENABLE_CASE_FIX_TEMPLATE", "0")
     assert runner.config_snapshot()["ENABLE_CASE_FIX_TEMPLATE"] == "0"
