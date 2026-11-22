@@ -51,10 +51,7 @@ def materialize_fixture(fixture_dir: Path, workdir: Optional[Path] = None) -> Pa
         else:
             shutil.copy2(item, dest)
 
-    (target / ".gitignore").write_text("__pycache__/
-*.pyc
-.pytest_cache/
-", encoding="utf-8")
+    (target / ".gitignore").write_text("__pycache__/\n*.pyc\n.pytest_cache/\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=target, check=True)
     subprocess.run(["git", "config", "user.email", "agent@local.dev"], cwd=target, check=True)
     subprocess.run(["git", "config", "user.name", "AutoGPT Benchmark"], cwd=target, check=True)
