@@ -69,6 +69,38 @@ def verify_baseline(workdir: Path, test_command: str, expected_exit_code: int) -
     return res.returncode == expected_exit_code
 
 
+import hashlib
+import re
+
+
+def compute_trajectory_hash(stdout: str, workdir: Optional[Path] = None) -> str:
+    """Compute a deterministic 8-char SHA-256 digest of agent actions and final workspace diff."""
+    events: list[str] = []
+    for line in (stdout or "").splitlines():
+        stripped = line.strip()
+        if (
+            stripped.startswith("Action:")
+            or "Validated rewrite applied" in stripped
+            or "Rewrite rejected" in stripped
+            or "Rejected edit:" in stripped
+        ):
+            events.append(stripped)
+
+    diff_text = ""
+    if workdir is not None and (Path(workdir) / ".git").exists():
+        diff_res = subprocess.run(
+            ["git", "diff", "HEAD"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+        )
+        if diff_res.returncode == 0:
+            diff_text = diff_res.stdout.strip()
+
+    canonical = "\n".join(events) + "\n---DIFF---\n" + diff_text
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+
+
 def classify_outcome(
     *,
     preflight_ok: bool,
@@ -229,6 +261,7 @@ def run_benchmark(
         post_test_passed=post_test_passed,
         oracle_passed=oracle_passed,
     )
+    traj_hash = compute_trajectory_hash(str(agent_res.get("stdout") or ""), workdir=ws)
     duration_s = round(time.monotonic() - t0, 2)
     record = {
         "benchmark": bench_name,
@@ -236,6 +269,7 @@ def run_benchmark(
         "seed": seed,
         "repo_graph": repo_graph,
         "outcome": outcome,
+        "trajectory_hash": traj_hash,
         "duration_s": duration_s,
     }
     archive_path = archive_result(record, results_dir=results_dir)
