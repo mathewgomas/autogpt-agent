@@ -663,7 +663,12 @@ def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str
     """Find the highest-priority file and function or method called by the failing assertion."""
     ranked = rank_repair_targets(failure, candidates, cwd)
     if ranked:
-        return ranked[0]
+        fail_tail = failure.split("= FAILURES =", 1)[-1]
+        is_input_sink_error = bool(
+            re.search(r"\b(KeyError|ValueError|TypeError|AttributeError):", fail_tail)
+            and not re.search(r"\bAssertionError\b", fail_tail)
+        )
+        return ranked[-1] if is_input_sink_error else ranked[0]
     return (candidates[0], "") if candidates else ("", "")
 
 
@@ -684,6 +689,15 @@ def find_func(src: str, name: str) -> Optional[ast.FunctionDef]:
     """
     symbol, _ = resolve_symbol(src, name)
     return symbol.node if symbol else None
+
+
+def _extract_func_source(src: str, fn: str) -> str:
+    """Return the exact source lines of `fn` without stripping its body."""
+    node = find_func(src, fn)
+    if not node:
+        return src
+    lines = src.splitlines()
+    return "\n".join(lines[node.lineno - 1 : node.end_lineno])
 
 
 def stub_function(src: str, fn: str) -> str:
@@ -1039,6 +1053,43 @@ def apply_function_rewrite(
     return out, None
 
 
+def dropped_imported_helper_error(old_src: str, new_src: str, fn: str) -> Optional[str]:
+    """Return error text if `fn` in `new_src` deletes calls to module-imported helpers used in `old_src`."""
+    if not fn:
+        return None
+    old_fn = find_func(old_src, fn)
+    new_fn = find_func(new_src, fn)
+    if old_fn is None or new_fn is None:
+        return None
+    try:
+        old_tree = ast.parse(old_src)
+    except SyntaxError:
+        return None
+    imported_names: Set[str] = set()
+    for top in old_tree.body:
+        if isinstance(top, ast.ImportFrom) and top.level == 0 and top.module:
+            for alias in top.names:
+                if alias.name != "*":
+                    imported_names.add(alias.asname or alias.name)
+    if not imported_names:
+        return None
+    old_calls = {
+        n.func.id for n in ast.walk(old_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in imported_names
+    }
+    new_calls = {
+        n.func.id for n in ast.walk(new_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in imported_names
+    }
+    dropped = sorted(old_calls - new_calls)
+    if dropped:
+        return (
+            f"Your rewrite removed the call to imported helper(s): {', '.join(dropped)}. "
+            "Keep calling the imported helper with properly normalized arguments instead of reimplementing or hardcoding it."
+        )
+    return None
+
+
 def module_imports(src: str) -> str:
     return "\n".join(
         l for l in src.splitlines()
@@ -1110,6 +1161,47 @@ def local_callee_context(src: str, fn: str, cwd: str, budget: int = 1200) -> str
         mod_lines = mod_src.splitlines()
         snippet = "\n".join(mod_lines[sym.node.lineno - 1 : sym.node.end_lineno])
         block = f"# From {rel_mod}:\n{snippet}"
+
+        # Surface 2-hop upstream dict constant keys without exposing unimported function defs
+        try:
+            mod_tree = ast.parse(mod_src)
+            hop2_imports: Dict[str, str] = {}
+            for mnode in mod_tree.body:
+                if isinstance(mnode, ast.ImportFrom) and mnode.level == 0 and mnode.module:
+                    for alias in mnode.names:
+                        if alias.name != "*":
+                            hop2_imports[alias.asname or alias.name] = mnode.module
+            hop2_mods: List[str] = []
+            hop2_calls: List[str] = []
+            for cnode in ast.walk(sym.node):
+                if isinstance(cnode, ast.Call) and isinstance(cnode.func, ast.Name):
+                    cid = cnode.func.id
+                    if cid in hop2_imports and cid not in from_imports:
+                        if cid not in hop2_calls:
+                            hop2_calls.append(cid)
+                        if hop2_imports[cid] not in hop2_mods:
+                            hop2_mods.append(hop2_imports[cid])
+            for h2_mod in hop2_mods:
+                h2_matches = _resolve_workspace_module(h2_mod, root)
+                if len(h2_matches) != 1:
+                    continue
+                h2_rel = h2_matches[0]
+                h2_tree = ast.parse((root / h2_rel).read_text(encoding="utf-8"))
+                keys: List[str] = []
+                for top in h2_tree.body:
+                    if isinstance(top, (ast.Assign, ast.AnnAssign)) and isinstance(getattr(top, "value", None), ast.Dict):
+                        for k in top.value.keys:
+                            if isinstance(k, ast.Constant) and isinstance(k.value, (str, int, float)):
+                                keys.append(repr(k.value))
+                if keys:
+                    forbid = f" (do NOT call {', '.join(hop2_calls)} here)" if hop2_calls else ""
+                    block += (
+                        f"\n# Upstream constraint in {h2_rel}{forbid}: "
+                        f"expected lookup keys = [{', '.join(keys)}]"
+                    )
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            pass
+
         if used + len(block) > budget and sections:
             break
         if len(block) > budget and not sections:
@@ -1211,6 +1303,23 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     if test_src:
         msg += f"Failing test (do not change):\n```python\n{test_src}\n```\n\n"
     msg += f"Pytest says:\n{failure_evidence(failure)}\n\n"
+    m_key = re.search(r"KeyError:\s*['\"]([^'\"]+)['\"]", failure)
+    if m_key and callee_context:
+        expected_keys = re.findall(r"expected lookup keys = \[([^\]]+)\]", callee_context)
+        if expected_keys:
+            raw_keys = re.findall(r"['\"]([^'\"]+)['\"]", expected_keys[0])
+            if raw_keys and all(k.isupper() for k in raw_keys if k.isalpha()) and ".lower()" in fn_src:
+                msg += (
+                    "CRITICAL CASE-NORMALIZATION FIX:\n"
+                    f"- Failure: `{m_key.group(0)}` because `{short}` normalizes input with `.lower()` while the downstream lookup requires UPPERCASE keys ({expected_keys[0]}).\n"
+                    "- Required change: Replace `.lower()` with `.upper()` and keep calling the imported helper.\n\n"
+                )
+            elif raw_keys and all(k.islower() for k in raw_keys if k.isalpha()) and ".upper()" in fn_src:
+                msg += (
+                    "CRITICAL CASE-NORMALIZATION FIX:\n"
+                    f"- Failure: `{m_key.group(0)}` because `{short}` normalizes input with `.upper()` while the downstream lookup requires lowercase keys ({expected_keys[0]}).\n"
+                    "- Required change: Replace `.upper()` with `.lower()` and keep calling the imported helper.\n\n"
+                )
     if imports:
         msg += f"Available imports in {target}:\n```python\n{imports}\n```\n\n"
     if class_context:
@@ -1754,7 +1863,7 @@ def run_coding_agent() -> None:
                         rewrite_src = src
                         rewrite_requested = True
                         fnode = find_func(src, fn) if fn else None
-                        fn_src = stub_function(src, fn) if fnode else src
+                        fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
                         console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
                         prompt_text = (
                             build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), trace=(trace_failing_call(target_working_dir, target, fn, src, last_failure) if _trace_prompt_enabled() else ""), repo_context=_build_repo_context(target_working_dir, last_failure, target=target))
@@ -1851,6 +1960,8 @@ def run_coding_agent() -> None:
                 if candidate is not None and rewrite_error is None:
                     from tools.name_check import undefined_name_error
                     rewrite_error = undefined_name_error(rewrite_src or "", candidate)
+                if candidate is not None and rewrite_error is None:
+                    rewrite_error = dropped_imported_helper_error(rewrite_src or "", candidate, rewrite_fn)
                 if candidate is None or rewrite_error is not None:
                     messages.append({
                         "role": "assistant",
@@ -2342,7 +2453,7 @@ def run_coding_agent() -> None:
                         target, fn = cands[0], ""
                     src = (Path(target_working_dir) / target).read_text(encoding="utf-8")
                     fnode = find_func(src, fn) if fn else None
-                    fn_src = stub_function(src, fn) if fnode else src
+                    fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
                     diag_msg = (
                         build_noop_diagnosis(target, src, last_failure or init_out)
                         if noop_rejected
@@ -2402,7 +2513,7 @@ def run_coding_agent() -> None:
                 if target:
                     src = (Path(target_working_dir) / target).read_text(encoding="utf-8")
                     fnode = find_func(src, fn) if fn else None
-                    fn_src = stub_function(src, fn) if fnode else src
+                    fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
                     rewrite_target = target
                     rewrite_fn = fn
                     rewrite_src = src

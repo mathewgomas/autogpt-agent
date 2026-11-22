@@ -28,7 +28,9 @@ for graph_flag in 0 1; do
     log_file="${LOG_DIR}/graph${graph_flag}_seed${seed}.log"
     start_ts=$(date +%s)
 
-    if ENABLE_REPO_GRAPH="$graph_flag" SEED="$seed" make "$TARGET" ${MODEL:+MODEL="$MODEL"} >"$log_file" 2>&1; then
+    rc=0
+    ENABLE_REPO_GRAPH="$graph_flag" SEED="$seed" timeout "${RUN_TIMEOUT:-900}" make "$TARGET" ${MODEL:+MODEL="$MODEL"} >"$log_file" 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
       status="PASS"
       if [[ "$TARGET" == "benchmark-2hop" && -f scripts/oracle_2hop.py ]]; then
         if ! python scripts/oracle_2hop.py /tmp/benchmark_2hop >"${log_file%.log}.oracle" 2>&1; then
@@ -37,6 +39,8 @@ for graph_flag in 0 1; do
       fi
       valid_count=$((valid_count + 1))
       if [[ "$status" == "PASS" ]]; then pass_count=$((pass_count + 1)); fi
+    elif [[ $rc -eq 124 ]]; then
+      status="INVALID"; invalid_count=$((invalid_count + 1))
     elif grep -qE "timed out|Error 127|Traceback|Baseline.*(fail|assert)" "$log_file" && ! grep -q "Turn 1/" "$log_file"; then
       status="INVALID"; invalid_count=$((invalid_count + 1))
     elif grep -qE "timed out|Ollama failed" "$log_file"; then

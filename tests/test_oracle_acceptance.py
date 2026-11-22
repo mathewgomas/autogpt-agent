@@ -1,3 +1,4 @@
+import agent
 import subprocess
 import sys
 
@@ -103,3 +104,40 @@ def test_the_observed_bad_rewrite_is_rejected(tmp_path):
     ws = _workspace(tmp_path)
     _, err = _validate(ws, "checkout.py", "finalize_order", OBSERVED_BAD)
     assert err and "lookup_tier_surcharge" in err
+
+
+def test_pick_target_routes_sink_exceptions_caller_first(tmp_path):
+    ws = _workspace(tmp_path)
+    cands = ["checkout.py", "subtotal.py", "rate_table.py"]
+    key_err = (
+        "================ FAILURES ================\n"
+        "FAILED test_checkout_2hop.py::test_finalize_order_gold\n"
+        "checkout.py:5: in finalize_order\n"
+        "subtotal.py:4: in compute_tier_total\n"
+        "rate_table.py:5: in lookup_tier_surcharge\n"
+        "KeyError: 'Unknown tier code: gold'\n"
+    )
+    assert agent.pick_target(key_err, cands, str(ws)) == ("checkout.py", "finalize_order")
+
+
+def test_local_callee_context_surfaces_two_hop_dict_keys(tmp_path):
+    ws = _workspace(tmp_path)
+    src = (ws / "checkout.py").read_text(encoding="utf-8")
+    ctx = agent.local_callee_context(src, "finalize_order", str(ws))
+    assert "compute_tier_total" in ctx
+    assert "'GOLD'" in ctx and "'SILVER'" in ctx and "'BASIC'" in ctx
+    assert "def lookup_tier_surcharge" not in ctx
+
+
+def test_dropped_imported_helper_error_blocks_hardcoded_bypass(tmp_path):
+    ws = _workspace(tmp_path)
+    old_src = (ws / "checkout.py").read_text(encoding="utf-8")
+    hardcoded = (
+        "from subtotal import compute_tier_total\n\n"
+        "def finalize_order(tier: str, base_price: float) -> float:\n"
+        "    return base_price + 15.0\n"
+    )
+    err = agent.dropped_imported_helper_error(old_src, hardcoded, "finalize_order")
+    assert err and "compute_tier_total" in err
+    valid = old_src.replace(".lower()", ".upper()")
+    assert agent.dropped_imported_helper_error(old_src, valid, "finalize_order") is None

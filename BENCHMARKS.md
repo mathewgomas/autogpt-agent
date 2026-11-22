@@ -10,7 +10,7 @@
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
 - [Seeded Benchmark Runs](#seeded-benchmark-runs)
-  - [Multifile Benchmark](#multifile-benchmark)
+  - [2-Hop Hidden-Dependency Benchmark (`benchmark-2hop`)](#2-hop-hidden-dependency-benchmark-benchmark-2hop)
 - [Model Evaluation](#model-evaluation)
   - [qwen2.5:0.5b](#qwen2505b)
   - [qwen2.5-coder:1.5b](#qwen25-coder15b)
@@ -20,6 +20,7 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
 
 ---
+
 
 
 
@@ -33,7 +34,7 @@ This document tracks verified benchmark and validation results for the AutoGPT A
 
 ### Latest Verified Result
 
-147/147 tests passing
+160/160 tests passing
 
 Status: PASS
 
@@ -94,26 +95,20 @@ Capabilities Validated:
 
 ## Seeded Benchmark Runs
 
-### Multifile Benchmark
+### 2-Hop Hidden-Dependency Benchmark (`benchmark-2hop`)
 
-Models Evaluated:
+Measured A/B Sweep (`SEEDS="1 2 3"`, verified with `scripts/oracle_2hop.py`):
 
-- qwen2.5-coder:3b
+| Model | `REPO_GRAPH=0` | `REPO_GRAPH=1` | Oracle Verdict |
+| :--- | :--- | :--- | :--- |
+| `qwen2.5-coder:1.5b` | 3/3 PASS (avg 41.3s) | 3/3 PASS (avg 21.3s) | 6/6 `ORACLE PASS` |
+| `qwen2.5-coder:3b` | 3/3 PASS (avg 37.0s) | 3/3 PASS (avg 30.3s) | 6/6 `ORACLE PASS` |
 
-Method:
+Key Mechanisms Validated:
 
-- Multiple seeded runs
-- Repeated execution for consistency validation
-
-Goals:
-
-- Measure repair success rate
-- Detect nondeterministic failures
-- Validate fallback behavior
-
-Status:
-
-Benchmark framework operational
+- Sink-exception caller-first target routing in `pick_target()` (`KeyError`/`ValueError`/`TypeError` vs. callee-first `AssertionError`)
+- 2-hop upstream lookup constraint extraction in `local_callee_context()` without exposing unimported function names
+- Caller body preservation during multi-hop AST rewrite fallback and `dropped_imported_helper_error()` anti-hardcoding guard
 
 ---
 
