@@ -1,0 +1,12 @@
+diff --git a/rate_limiter.py b/rate_limiter.py
+index 26d5e14..a65c913 100644
+--- a/rate_limiter.py
++++ b/rate_limiter.py
+@@ -7,6 +7,7 @@ class TokenBucket:
+ 
+     def consume(self, amount: int, now: float) -> bool:
+         elapsed = max(0.0, now - self.last_ts)
++        self.last_ts = max(self.last_ts, now)
+         self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)
+         if self.tokens >= amount:
+             self.tokens -= amount
