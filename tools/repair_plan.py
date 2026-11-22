@@ -289,9 +289,10 @@ def format_repair_plan(plan: RepairPlan) -> str:
 
 
 def format_repair_plan_prompt(plan: RepairPlan) -> str:
-    """Render minimal Primary Target + Repair Order block for ENABLE_REPAIR_PLAN=1."""
+    """Render minimal Primary Target + Dependent Callers + Repair Order block for ENABLE_REPAIR_PLAN=1."""
     if not plan.primary_target or not plan.repair_order:
         return ""
+    callers = ", ".join(plan.dependent_callers) if plan.dependent_callers else "none"
     step_lines: List[str] = []
     for idx, step in enumerate(plan.repair_order, start=1):
         if step.kind == "verify":
@@ -303,6 +304,7 @@ def format_repair_plan_prompt(plan: RepairPlan) -> str:
     return (
         "Repair Plan:\n"
         f"Primary Target: {plan.primary_target}\n"
+        f"Dependent Callers: {callers}\n\n"
         "Repair Order:\n"
         + "\n".join(step_lines)
     )
