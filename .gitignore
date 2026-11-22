@@ -5,3 +5,4 @@ logs/
 /memory/*
 !/memory/memory.py
 *.log
+results/

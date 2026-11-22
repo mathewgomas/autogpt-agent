@@ -1,0 +1,274 @@
+"""Unified manifest-driven benchmark runner."""
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.archive import archive_result
+from benchmarks.manifest import ManifestError, load_manifest
+from benchmarks.preflight import run_preflight
+
+OUTCOME_PASS = "PASS"
+OUTCOME_FAIL = "FAIL"
+OUTCOME_INVALID_HARNESS = "INVALID_HARNESS"
+OUTCOME_INVALID_ENV = "INVALID_ENV"
+OUTCOME_INVALID_FIXTURE = "INVALID_FIXTURE"
+OUTCOME_TIMEOUT = "TIMEOUT"
+
+
+def materialize_fixture(fixture_dir: Path, workdir: Optional[Path] = None) -> Path:
+    """Copy fixture `files/` into a fresh git-initialized workspace."""
+    files_src = Path(fixture_dir) / "files"
+    if not files_src.is_dir():
+        raise ManifestError(f"Fixture files directory missing: {files_src}")
+
+    if workdir is None:
+        target = Path(tempfile.mkdtemp(prefix=f"benchmark_{Path(fixture_dir).name}_"))
+    else:
+        target = Path(workdir)
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True, exist_ok=True)
+
+    for item in files_src.iterdir():
+        if item.name == ".gitkeep":
+            continue
+        dest = target / item.name
+        if item.is_dir():
+            shutil.copytree(item, dest)
+        else:
+            shutil.copy2(item, dest)
+
+    (target / ".gitignore").write_text("__pycache__/
+*.pyc
+.pytest_cache/
+", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+    subprocess.run(["git", "config", "user.email", "agent@local.dev"], cwd=target, check=True)
+    subprocess.run(["git", "config", "user.name", "AutoGPT Benchmark"], cwd=target, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=target, check=True)
+    subprocess.run(["git", "commit", "-qm", "chore: initial benchmark fixture"], cwd=target, check=True)
+    return target
+
+
+def verify_baseline(workdir: Path, test_command: str, expected_exit_code: int) -> bool:
+    """Run `test_command` in `workdir` and confirm exit code matches `expected_exit_code`."""
+    cmd = shlex.split(test_command)
+    if cmd and cmd[0] == "python":
+        cmd[0] = sys.executable
+    res = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True)
+    return res.returncode == expected_exit_code
+
+
+def classify_outcome(
+    *,
+    preflight_ok: bool,
+    baseline_ok: bool,
+    timed_out: bool,
+    agent_returncode: Optional[int],
+    post_test_passed: bool,
+    oracle_passed: bool,
+) -> str:
+    """Classify a benchmark execution into a canonical outcome label."""
+    if not preflight_ok:
+        return OUTCOME_INVALID_ENV
+    if not baseline_ok:
+        return OUTCOME_INVALID_FIXTURE
+    if timed_out:
+        return OUTCOME_TIMEOUT
+    if agent_returncode is None or agent_returncode != 0:
+        return OUTCOME_INVALID_HARNESS
+    if post_test_passed and oracle_passed:
+        return OUTCOME_PASS
+    return OUTCOME_FAIL
+
+
+def _run_agent_default(
+    workdir: Path,
+    task_prompt: str,
+    model: str,
+    seed: int,
+    repo_graph: int,
+    timeout_s: int,
+) -> Dict[str, Any]:
+    """Execute `agent.py` against `workdir` with bounded wall-clock timeout."""
+    env = os.environ.copy()
+    env["MODEL"] = model
+    env["SEED"] = str(seed)
+    env["ENABLE_REPO_GRAPH"] = str(repo_graph)
+    payload = f"{task_prompt}
+{workdir}
+n
+"
+    try:
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "agent.py")],
+            input=payload,
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        return {"timed_out": False, "returncode": res.returncode, "stdout": res.stdout, "stderr": res.stderr}
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "timed_out": True,
+            "returncode": 124,
+            "stdout": exc.stdout or "",
+            "stderr": exc.stderr or "",
+        }
+
+
+def run_benchmark(
+    target: str,
+    *,
+    model: Optional[str] = None,
+    seed: int = 1,
+    repo_graph: int = 1,
+    timeout_s: int = 600,
+    workdir: Optional[Path] = None,
+    results_dir: Optional[Path] = None,
+    preflight_fn: Callable[..., Dict[str, Any]] = run_preflight,
+    agent_fn: Callable[..., Dict[str, Any]] = _run_agent_default,
+) -> Dict[str, Any]:
+    """Run the end-to-end manifest-driven benchmark pipeline and archive the outcome."""
+    t0 = time.monotonic()
+    resolved_model = (model or os.environ.get("MODEL") or "qwen2.5-coder:3b").strip()
+    manifest = load_manifest(target)
+    fixture_dir = Path(manifest["_fixture_dir"])
+    bench_name = manifest["name"]
+    print(f"Loaded manifest: {bench_name}")
+
+    pf = preflight_fn(model=resolved_model)
+    if not pf.get("ok"):
+        outcome = OUTCOME_INVALID_ENV
+        duration_s = round(time.monotonic() - t0, 2)
+        record = {
+            "benchmark": bench_name,
+            "model": resolved_model,
+            "seed": seed,
+            "repo_graph": repo_graph,
+            "outcome": outcome,
+            "cause": pf.get("cause", "preflight_failed"),
+            "duration_s": duration_s,
+        }
+        archive_result(record, results_dir=results_dir)
+        print(f"✗ preflight failed ({record['cause']}): {pf.get('fix', '')}")
+        return record
+    print("✓ preflight")
+
+    ws = materialize_fixture(fixture_dir, workdir=workdir)
+    print(f"✓ fixture created ({ws})")
+
+    baseline_ok = verify_baseline(ws, manifest["test_command"], manifest["baseline_exit_code"])
+    if not baseline_ok:
+        outcome = OUTCOME_INVALID_FIXTURE
+        duration_s = round(time.monotonic() - t0, 2)
+        record = {
+            "benchmark": bench_name,
+            "model": resolved_model,
+            "seed": seed,
+            "repo_graph": repo_graph,
+            "outcome": outcome,
+            "duration_s": duration_s,
+        }
+        archive_result(record, results_dir=results_dir)
+        print("✗ baseline verification failed (INVALID_FIXTURE)")
+        return record
+    print("✓ baseline verified")
+
+    task_prompt = manifest.get("task_prompt") or (
+        f"Run pytest in {ws}, fix the bug, and verify tests pass."
+    )
+    agent_res = agent_fn(
+        workdir=ws,
+        task_prompt=task_prompt,
+        model=resolved_model,
+        seed=seed,
+        repo_graph=repo_graph,
+        timeout_s=timeout_s,
+    )
+    print("✓ agent executed")
+
+    timed_out = bool(agent_res.get("timed_out"))
+    agent_rc = agent_res.get("returncode")
+
+    post_test_passed = False
+    oracle_passed = True
+    if not timed_out and agent_rc == 0:
+        cmd = shlex.split(manifest["test_command"])
+        if cmd and cmd[0] == "python":
+            cmd[0] = sys.executable
+        post = subprocess.run(cmd, cwd=ws, capture_output=True, text=True)
+        post_test_passed = post.returncode == 0
+
+        oracle_script = manifest.get("oracle_script")
+        if post_test_passed and oracle_script:
+            oscript_path = (REPO_ROOT / oracle_script).resolve()
+            ores = subprocess.run(
+                [sys.executable, str(oscript_path), str(ws)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            oracle_passed = ores.returncode == 0
+    print("✓ post-check completed")
+
+    outcome = classify_outcome(
+        preflight_ok=True,
+        baseline_ok=True,
+        timed_out=timed_out,
+        agent_returncode=agent_rc,
+        post_test_passed=post_test_passed,
+        oracle_passed=oracle_passed,
+    )
+    duration_s = round(time.monotonic() - t0, 2)
+    record = {
+        "benchmark": bench_name,
+        "model": resolved_model,
+        "seed": seed,
+        "repo_graph": repo_graph,
+        "outcome": outcome,
+        "duration_s": duration_s,
+    }
+    archive_path = archive_result(record, results_dir=results_dir)
+    print(f"✓ result archived ({outcome} -> {archive_path})")
+    return record
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Run a manifest-driven benchmark fixture.")
+    parser.add_argument("benchmark", help="Fixture name (e.g. twohop, single_file) or path")
+    parser.add_argument("--model", default=os.environ.get("MODEL", "qwen2.5-coder:3b"))
+    parser.add_argument("--seed", type=int, default=int(os.environ.get("SEED", "1")))
+    parser.add_argument("--repo-graph", type=int, default=int(os.environ.get("ENABLE_REPO_GRAPH", "1")))
+    parser.add_argument("--timeout", type=int, default=int(os.environ.get("RUN_TIMEOUT", "600")))
+    parser.add_argument("--workdir", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    record = run_benchmark(
+        args.benchmark,
+        model=args.model,
+        seed=args.seed,
+        repo_graph=args.repo_graph,
+        timeout_s=args.timeout,
+        workdir=args.workdir,
+    )
+    return 0 if record["outcome"] == OUTCOME_PASS else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Union
 
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
 REQUIRED_KEYS = {
     "name": str,
     "test_command": str,
@@ -50,18 +52,41 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
             f"Manifest 'status' must be one of {sorted(ALLOWED_STATUSES)}, got '{data['status']}'."
         )
 
-    return dict(data)
+    out = dict(data)
+    if "task_prompt" in out and not isinstance(out["task_prompt"], str):
+        raise ManifestError("Manifest 'task_prompt' must be a string.")
+    if "oracle_script" in out and out["oracle_script"] is not None and not isinstance(out["oracle_script"], str):
+        raise ManifestError("Manifest 'oracle_script' must be a string or null.")
+    return out
+
+
+def resolve_fixture_dir(target: Union[str, Path]) -> Path:
+    """Resolve a fixture name (e.g. 'twohop') or path to its fixture directory."""
+    p = Path(target)
+    if p.is_file() and p.name == "manifest.json":
+        return p.parent.resolve()
+    if p.is_dir():
+        return p.resolve()
+    candidate = FIXTURES_DIR / str(target)
+    if candidate.is_dir():
+        return candidate.resolve()
+    raise ManifestError(f"Fixture or manifest not found: {target}")
 
 
 def load_manifest(path: Union[str, Path]) -> Dict[str, Any]:
-    """Load and validate a manifest.json file (or directory containing manifest.json)."""
+    """Load and validate a manifest by fixture name, fixture directory, or manifest.json path."""
     p = Path(path)
-    if p.is_dir():
-        p = p / "manifest.json"
-    if not p.is_file():
-        raise ManifestError(f"Manifest file not found: {p}")
+    if p.is_file():
+        manifest_path = p
+    else:
+        fixture_dir = resolve_fixture_dir(path)
+        manifest_path = fixture_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ManifestError(f"Manifest file not found: {manifest_path}")
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise ManifestError(f"Malformed JSON in {p}: {exc}") from exc
-    return validate_manifest(raw)
+        raise ManifestError(f"Malformed JSON in {manifest_path}: {exc}") from exc
+    validated = validate_manifest(raw)
+    validated["_fixture_dir"] = str(manifest_path.parent.resolve())
+    return validated

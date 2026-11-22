@@ -133,21 +133,7 @@ benchmark-stateful: check-local
 TWO_HOP_DIR := /tmp/benchmark_2hop
 
 benchmark-2hop: check-local
-	@echo "[1/4] Initializing 2-hop hidden-dependency benchmark fixture (v4) at $(TWO_HOP_DIR)..."
-	@rm -rf $(TWO_HOP_DIR) && mkdir -p $(TWO_HOP_DIR)
-	@printf 'TIER_RATES = {"GOLD": 0.075, "SILVER": 0.125, "BASIC": 0.18}\n\ndef lookup_tier_surcharge(tier_code: str, net_amount: float) -> float:\n    if tier_code not in TIER_RATES:\n        raise KeyError(f"Unknown tier code: {tier_code}")\n    return round(net_amount * TIER_RATES[tier_code], 2)\n' > $(TWO_HOP_DIR)/rate_table.py
-	@printf 'from rate_table import lookup_tier_surcharge\n\ndef compute_tier_total(tier_code: str, base_price: float) -> float:\n    return round(base_price + lookup_tier_surcharge(tier_code, base_price), 2)\n' > $(TWO_HOP_DIR)/subtotal.py
-	@printf 'from subtotal import compute_tier_total\n\ndef finalize_order(tier: str, base_price: float) -> float:\n    normalized = tier.strip().lower()\n    return compute_tier_total(normalized, base_price)\n' > $(TWO_HOP_DIR)/checkout.py
-	@printf 'from checkout import finalize_order\n\ndef test_finalize_order_gold():\n    assert finalize_order("gold", 200.0) == 215.0\n\ndef test_finalize_order_silver():\n    assert finalize_order("silver", 100.0) == 112.5\n' > $(TWO_HOP_DIR)/test_checkout_2hop.py
-	@printf '__pycache__/\n*.pyc\n' > $(TWO_HOP_DIR)/.gitignore && git -C $(TWO_HOP_DIR) init -q && git -C $(TWO_HOP_DIR) config user.email "agent@local" && git -C $(TWO_HOP_DIR) config user.name "AutoGPT"
-	@git -C $(TWO_HOP_DIR) add . && git -C $(TWO_HOP_DIR) commit -q -m "Initial 2-hop checkout chain (v4)"
-	@echo "[2/4] Verifying baseline 2-hop pytest failure capture..."
-	@$(PYTHON) -c 'from tools.registry import dispatch_tool; res = dispatch_tool("run_command", {"command": "pytest", "cwd": "$(TWO_HOP_DIR)"}); assert res["exit_code"] == 1; print("  ✓ Baseline 2-hop failure captured")'
-	@curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"$(MODEL)","keep_alive":"30m"}' >/dev/null || true
-	@echo "[3/4] Executing autonomous agent on checkout.py..."
-	@printf "Run pytest in $(TWO_HOP_DIR), fix the bug in checkout.py, and verify tests pass.\n$(TWO_HOP_DIR)\nn\n" | $(PYTHON) agent.py
-	@echo "[4/4] Asserting green pytest suite across 2-hop chain..."
-	@$(PYTEST) $(TWO_HOP_DIR) && echo "  ✓ BENCHMARK-2HOP PASSED: Autonomous agent fixed checkout.py!" || (echo "  ✗ BENCHMARK-2HOP FAILED: pytest did not pass" && exit 1)
+	@$(PYTHON) benchmarks/runner.py twohop --workdir $(TWO_HOP_DIR)
 
 ci-local: test benchmark-auto
 	@echo "  ✓ CI-LOCAL PASSED: Unit tests and single-file TDD benchmark green!"

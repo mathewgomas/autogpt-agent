@@ -25,17 +25,20 @@ def check_venv_pytest(
     if venv_dir not in py.parents:
         return {
             "ok": False,
+            "cause": "missing_venv",
             "fix": f"Activate the repo virtualenv first: source {venv_dir}/bin/activate",
         }
     if not pytest_bin:
         return {
             "ok": False,
+            "cause": "missing_venv",
             "fix": f"Install pytest inside .venv: {venv_dir}/bin/pip install pytest",
         }
     pytest_path = Path(pytest_bin).resolve()
     if venv_dir not in pytest_path.parents:
         return {
             "ok": False,
+            "cause": "missing_venv",
             "fix": f"`which pytest` resolved to {pytest_path}; activate {venv_dir}/bin/activate",
         }
     return {"ok": True, "message": f"Python and pytest verified inside {venv_dir}"}
@@ -54,6 +57,7 @@ def check_ollama(
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return {
             "ok": False,
+            "cause": "ollama_unreachable",
             "fix": f"Start local Ollama daemon (`ollama serve`) and ensure {tags_url} is reachable ({exc})",
         }
     models = [m.get("name", "") for m in payload.get("models", []) if isinstance(m, dict)]
@@ -74,6 +78,7 @@ def check_model(
     if target_model not in available:
         return {
             "ok": False,
+            "cause": "missing_model",
             "fix": f"Model '{target_model}' is not registered locally. Run: ollama pull {target_model}",
         }
     return {"ok": True, "message": f"Model '{target_model}' is ready"}

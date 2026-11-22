@@ -1,0 +1,11 @@
+diff --git a/a/checkout.py b/b/checkout.py
+index f645697..aaacd9d 100644
+--- a/a/checkout.py
++++ b/b/checkout.py
+@@ -1,5 +1,5 @@
+ from subtotal import compute_tier_total
+ 
+ def finalize_order(tier: str, base_price: float) -> float:
+-    normalized = tier.strip().lower()
++    normalized = tier.strip().upper()
+     return compute_tier_total(normalized, base_price)

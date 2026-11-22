@@ -1,0 +1,11 @@
+{
+  "name": "twohop",
+  "test_command": "python -m pytest -q",
+  "baseline_exit_code": 1,
+  "oracle_fixes": [
+    "oracle/fix.patch"
+  ],
+  "oracle_script": "scripts/oracle_2hop.py",
+  "task_prompt": "Run pytest in the workspace, fix the bug in checkout.py, and verify tests pass.",
+  "status": "active"
+}
