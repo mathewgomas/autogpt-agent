@@ -6,5 +6,5 @@
     "oracle/fix.patch"
   ],
   "task_prompt": "Run pytest in the workspace, fix the bugs in pricing.py and invoice.py, and verify tests pass.",
-  "status": "active"
+  "status": "discriminating"
 }

@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M5.1 Calibration Baseline (M6 Before-State)](#m51-calibration-baseline-m6-before-state)
 - [Seeded Benchmark Runs](#seeded-benchmark-runs)
   - [2-Hop Hidden-Dependency Benchmark (`benchmark-2hop`)](#2-hop-hidden-dependency-benchmark-benchmark-2hop)
 - [Model Evaluation](#model-evaluation)
@@ -20,6 +21,7 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
 
 ---
+
 
 
 
@@ -91,6 +93,24 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M5.1 Calibration Baseline (M6 Before-State)
+
+Archived in `benchlogs/m6_baseline_report.txt` (`qwen2.5-coder:3b`):
+
+| Benchmark | Valid Runs | Passes | Pass Rate | Distinct Trajectories | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `single_file` | 7 | 7 | 100.0% | 1 | `ceiling` |
+| `multifile_2` | 6 | 2 | 33.3% | 5 | `discriminating` (Primary M6 Evaluation) |
+| `multifile_3` | 6 | 0 | 0.0% | 2 | `floor` |
+| `stateful` | 3 | 0 | 0.0% | 2 | `active` (3 runs) |
+| `twohop` | 1 | 1 | 100.0% | 0 | `active` (12/12 in pre-M5.1 sweep) |
+
+Primary M6 Bottleneck Identified (`multifile_2`):
+
+- Failing runs infer `discount_pct` as a decimal (`1 - discount_pct`) instead of percentage (`1 - discount_pct / 100`) and edit caller/callee out of dependency order without reading the unit test assertion contract (`test_apply_discount(200.0, 10.0) == 180.0`) first.
 
 ---
 

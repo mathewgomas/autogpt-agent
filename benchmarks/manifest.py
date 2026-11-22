@@ -14,7 +14,7 @@ REQUIRED_KEYS = {
     "oracle_fixes": list,
     "status": str,
 }
-ALLOWED_STATUSES = {"active", "ceiling", "draft", "deprecated"}
+ALLOWED_STATUSES = {"active", "ceiling", "discriminating", "draft", "deprecated"}
 
 
 class ManifestError(ValueError):
