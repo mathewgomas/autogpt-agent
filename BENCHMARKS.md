@@ -24,6 +24,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -176,6 +177,7 @@ Observed Notes:
 
 - Highest reasoning capability tested
 - Increased runtime and resource requirements
+- `qwen2.5-coder:7b` evaluation suspended pending first-response latency investigation (timed out at 900s before emitting first tool call on CPU/WSL2).
 
 ---
 
