@@ -105,10 +105,7 @@ def _run_agent_default(
     env["MODEL"] = model
     env["SEED"] = str(seed)
     env["ENABLE_REPO_GRAPH"] = str(repo_graph)
-    payload = f"{task_prompt}
-{workdir}
-n
-"
+    payload = f"{task_prompt}\n{workdir}\nn\n"
     try:
         res = subprocess.run(
             [sys.executable, str(REPO_ROOT / "agent.py")],

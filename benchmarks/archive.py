@@ -49,6 +49,5 @@ def archive_result(
         **record,
     }
     with out_file.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, sort_keys=True) + "
-")
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
     return out_file
