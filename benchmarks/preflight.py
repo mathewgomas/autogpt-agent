@@ -19,10 +19,11 @@ def check_venv_pytest(
     """Verify active Python and `pytest` resolve inside the project's `.venv`."""
     root = (repo_root or Path(__file__).resolve().parents[1]).resolve()
     venv_dir = root / ".venv"
-    py = Path(python_exe or sys.executable).resolve()
+    raw_py = python_exe or sys.executable
+    py = Path(raw_py) if Path(raw_py).is_absolute() else (Path.cwd() / raw_py)
     pytest_bin = which_fn("pytest")
 
-    if venv_dir not in py.parents:
+    if venv_dir not in py.parents and Path(sys.prefix).resolve() != venv_dir:
         return {
             "ok": False,
             "cause": "missing_venv",
