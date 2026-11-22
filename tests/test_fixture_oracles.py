@@ -1,22 +1,24 @@
 """Verify benchmark fixtures fail at baseline and pass after applying oracle patches."""
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from benchmarks.manifest import load_manifest
+from benchmarks.runner import materialize_fixture
 
 FIXTURES_ROOT = Path(__file__).resolve().parents[1] / "benchmarks" / "fixtures"
+ACTIVE_FIXTURES = sorted(p.parent.name for p in FIXTURES_ROOT.glob("*/manifest.json"))
 
 
-def test_single_file_fixture_baseline_and_oracle(tmp_path):
-    fixture_dir = FIXTURES_ROOT / "single_file"
-    manifest = load_manifest(fixture_dir)
-
-    work = tmp_path / "single_file"
-    shutil.copytree(fixture_dir / "files", work)
+@pytest.mark.parametrize("fixture_name", ACTIVE_FIXTURES)
+def test_fixture_baseline_and_oracle(tmp_path, fixture_name):
+    manifest = load_manifest(fixture_name)
+    fixture_dir = Path(manifest["_fixture_dir"])
+    work = materialize_fixture(fixture_dir, workdir=tmp_path / fixture_name)
 
     baseline = subprocess.run(
         [sys.executable, "-m", "pytest", "-q"],
