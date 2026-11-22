@@ -1,7 +1,7 @@
-diff --git a/a/calculator.py b/b/calculator.py
+diff --git a/calculator.py b/calculator.py
 index 53579b0..056ceac 100644
---- a/a/calculator.py
-+++ b/b/calculator.py
+--- a/calculator.py
++++ b/calculator.py
 @@ -2,5 +2,4 @@ def add(a: int, b: int) -> int:
      return a + b
  

@@ -1,7 +1,7 @@
-diff --git a/a/checkout.py b/b/checkout.py
+diff --git a/checkout.py b/checkout.py
 index f645697..aaacd9d 100644
---- a/a/checkout.py
-+++ b/b/checkout.py
+--- a/checkout.py
++++ b/checkout.py
 @@ -1,5 +1,5 @@
  from subtotal import compute_tier_total
  
