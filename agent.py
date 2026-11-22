@@ -1141,7 +1141,7 @@ def _build_repo_context(cwd: str, failure: str, target: str = "") -> str:
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
-    # Surface bounded repo_context (e.g. upstream constants like TIER_RATES) while
+    # Surface bounded repo_context (e.g. upstream constants) while
     # relying on STRICT REPAIR RULES below to block unimported symbol calls.
     if repo_context:
         msg += (
@@ -1246,8 +1246,8 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
         f"STRICT REPAIR RULES for `{short}` in `{target}`:\n"
         f"1. Scope lock: You are rewriting ONLY `{short}` inside `{target}`. Do NOT call functions or reference constants "
         f"from other modules unless they appear in `Available imports in {target}` above (you cannot add imports here).\n"
-        f"2. Generalize (no hardcoding): Compute results dynamically for all valid inputs. NEVER hardcode literal tier names "
-        f"(such as 'gold' or 'silver'), magic test inputs, or expected assertion outputs.\n"
+        f"2. Generalize (no hardcoding): Compute results dynamically for all valid inputs. NEVER special-case literal input "
+        f"values, magic test inputs, or expected assertion outputs.\n"
         f"3. Output format: Write the complete `{short}` with a correct body so the test passes. Keep the same name and signature. "
         f"Reply with just that one function in a ```python block, starting at column zero "
         f"with def or async def and four-space indentation. No class wrapper, imports, tests, or explanation."
