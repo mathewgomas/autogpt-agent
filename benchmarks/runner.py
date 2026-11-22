@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import shutil
@@ -9,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+from uuid import uuid4
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -113,6 +116,61 @@ def compute_trajectory_hash(stdout: str, workdir: Optional[Path] = None) -> str:
 
     canonical = "\n".join(events) + "\n---DIFF---\n" + diff_text
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+
+
+def _persist_diagnostics(
+    *,
+    results_dir: Optional[Path],
+    bench_name: str,
+    seed: int,
+    traj_hash: str,
+    workdir: Path,
+    agent_res: Dict[str, Any],
+    post_stdout: str,
+    post_stderr: str,
+    post_test_passed: bool,
+    oracle_passed: bool,
+    record: Dict[str, Any],
+) -> Path:
+    """Persist per-run stdout, stderr, final workspace diff, and run metadata."""
+    base_results = Path(results_dir) if results_dir is not None else (REPO_ROOT / "results")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    diag_dir = base_results / "diagnostics" / f"{bench_name}-{stamp}-s{seed}-{traj_hash}-{uuid4().hex[:8]}"
+    diag_dir.mkdir(parents=True, exist_ok=False)
+
+    (diag_dir / "agent.stdout.txt").write_text(
+        str(agent_res.get("stdout") or ""), encoding="utf-8"
+    )
+    (diag_dir / "agent.stderr.txt").write_text(
+        str(agent_res.get("stderr") or ""), encoding="utf-8"
+    )
+    (diag_dir / "post_test.stdout.txt").write_text(post_stdout, encoding="utf-8")
+    (diag_dir / "post_test.stderr.txt").write_text(post_stderr, encoding="utf-8")
+
+    diff_text = ""
+    if (Path(workdir) / ".git").exists():
+        diff_res = subprocess.run(
+            ["git", "diff", "HEAD"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+        )
+        if diff_res.returncode == 0:
+            diff_text = diff_res.stdout
+    (diag_dir / "final_diff.patch").write_text(diff_text, encoding="utf-8")
+
+    meta = {
+        **record,
+        "timed_out": bool(agent_res.get("timed_out")),
+        "agent_returncode": agent_res.get("returncode"),
+        "post_test_passed": post_test_passed,
+        "oracle_passed": oracle_passed,
+        "workdir": str(workdir),
+    }
+    (diag_dir / "run.json").write_text(
+        json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return diag_dir
 
 
 def classify_outcome(
@@ -248,11 +306,15 @@ def run_benchmark(
 
     post_test_passed = False
     oracle_passed = True
+    post_stdout = ""
+    post_stderr = ""
     if not timed_out and agent_rc == 0:
         cmd = shlex.split(manifest["test_command"])
         if cmd and cmd[0] == "python":
             cmd[0] = sys.executable
         post = subprocess.run(cmd, cwd=ws, capture_output=True, text=True)
+        post_stdout = post.stdout or ""
+        post_stderr = post.stderr or ""
         post_test_passed = post.returncode == 0
 
         oracle_script = manifest.get("oracle_script")
@@ -288,6 +350,25 @@ def run_benchmark(
         "goal_hash": goal_hash(task_prompt),
         "config": config_snapshot(),
     }
+    try:
+        _persist_diagnostics(
+            results_dir=results_dir,
+            bench_name=bench_name,
+            seed=seed,
+            traj_hash=traj_hash,
+            workdir=ws,
+            agent_res=agent_res,
+            post_stdout=post_stdout,
+            post_stderr=post_stderr,
+            post_test_passed=post_test_passed,
+            oracle_passed=oracle_passed,
+            record=record,
+        )
+    except Exception as exc:
+        print(
+            f"⚠ diagnostics persistence failed: {exc}",
+            file=sys.stderr,
+        )
     archive_path = archive_result(record, results_dir=results_dir)
     print(f"✓ result archived ({outcome} -> {archive_path})")
     return record
