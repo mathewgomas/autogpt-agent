@@ -286,3 +286,23 @@ def format_repair_plan(plan: RepairPlan) -> str:
         f"Evidence\n{evidence_lines}\n\n"
         f"Repair Order\n{order_block}"
     )
+
+
+def format_repair_plan_prompt(plan: RepairPlan) -> str:
+    """Render minimal Primary Target + Repair Order block for ENABLE_REPAIR_PLAN=1."""
+    if not plan.primary_target or not plan.repair_order:
+        return ""
+    step_lines: List[str] = []
+    for idx, step in enumerate(plan.repair_order, start=1):
+        if step.kind == "verify":
+            step_lines.append(f"{idx}. Re-run {step.target}")
+        elif step.reason == "only if failures remain":
+            step_lines.append(f"{idx}. Edit {step.target} if failures remain")
+        else:
+            step_lines.append(f"{idx}. Edit {step.target}")
+    return (
+        "Repair Plan:\n"
+        f"Primary Target: {plan.primary_target}\n"
+        "Repair Order:\n"
+        + "\n".join(step_lines)
+    )
