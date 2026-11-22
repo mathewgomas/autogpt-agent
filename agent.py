@@ -1230,6 +1230,11 @@ def _build_repo_context(cwd: str, failure: str, target: str = "") -> str:
         return ""
 
 
+def _case_fix_template_enabled() -> bool:
+    """Case-normalization fix template (default on; ENABLE_CASE_FIX_TEMPLATE=0 ablates it)."""
+    return os.environ.get("ENABLE_CASE_FIX_TEMPLATE", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
@@ -1304,7 +1309,7 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
         msg += f"Failing test (do not change):\n```python\n{test_src}\n```\n\n"
     msg += f"Pytest says:\n{failure_evidence(failure)}\n\n"
     m_key = re.search(r"KeyError:\s*['\"]([^'\"]+)['\"]", failure)
-    if m_key and callee_context:
+    if m_key and callee_context and _case_fix_template_enabled():
         expected_keys = re.findall(r"expected lookup keys = \[([^\]]+)\]", callee_context)
         if expected_keys:
             raw_keys = re.findall(r"['\"]([^'\"]+)['\"]", expected_keys[0])
