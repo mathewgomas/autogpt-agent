@@ -118,3 +118,34 @@ def test_format_repair_plan_prompt_contains_only_primary_target_and_order(tmp_pa
     assert "3. Edit invoice.py::calculate_invoice_total if failures remain" in prompt_block
     assert "Confidence" not in prompt_block
     assert "Evidence" not in prompt_block
+
+
+def test_format_repair_plan_prompt_contains_only_allowed_sections(tmp_path):
+    from tools.repair_plan import format_repair_plan_prompt
+
+    ws = tmp_path / "multifile_2"
+    shutil.copytree(FIXTURES_DIR / "multifile_2" / "files", ws)
+    failure = (
+        "================ FAILURES ================\n"
+        "FAILED test_billing.py::test_calculate_invoice_total\n"
+        "invoice.py:4: in calculate_invoice_total\n"
+        "pricing.py:3: in apply_discount\n"
+        "E   assert 190.0 == 189.0\n"
+    )
+    plan = build_repair_plan(
+        failure=failure,
+        candidates=["invoice.py", "pricing.py", "test_billing.py"],
+        cwd=str(ws),
+        failure_names_fn=agent.failure_names,
+        rank_targets_fn=agent.rank_repair_targets,
+        pick_target_fn=agent.pick_target,
+    )
+    prompt_block = format_repair_plan_prompt(plan)
+    assert "Primary Target: pricing.py::apply_discount" in prompt_block
+    assert "Dependent Callers: invoice.py::calculate_invoice_total" in prompt_block
+    assert "1. Edit pricing.py::apply_discount" in prompt_block
+    assert "2. Re-run pytest" in prompt_block
+    assert "3. Edit invoice.py::calculate_invoice_total if failures remain" in prompt_block
+    assert "Confidence" not in prompt_block
+    assert "Evidence" not in prompt_block
+    assert "assert 190.0" not in prompt_block

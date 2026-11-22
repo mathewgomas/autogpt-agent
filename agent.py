@@ -1743,6 +1743,11 @@ def run_coding_agent() -> None:
                 "failing_test": failing_tests[0] if failing_tests else "unknown",
                 "goal": "fix bug and rerun tests",
             }
+            plan_section = ""
+            if os.getenv("ENABLE_REPAIR_PLAN", "0") == "1":
+                rendered_plan = format_repair_plan_prompt(repair_plan)
+                if rendered_plan:
+                    plan_section = f"{rendered_plan}\n\n"
             messages[-1]["content"] = (
                 f"{user_goal}\n\n"
                 f"Initial `{test_cmd}` failed (exit_code={init_exit}):\n{init_out}\n\n"
@@ -1750,6 +1755,7 @@ def run_coding_agent() -> None:
                 f"{implementation_blob or '(No implementation files loaded; inspect the target with read_file.)'}\n\n"
                 f"READ-ONLY TEST EVIDENCE — NEVER USE AS PATCH TARGETS:\n"
                 f"{test_blob or '(No test source files loaded.)'}\n\n"
+                f"{plan_section}"
                 "Repair rules:\n"
                 "1. Modify only requested implementation files, and edit each function ONLY inside the exact file where it is defined.\n"
                 "2. Copy patch_file target_block verbatim from that target implementation file, never from another module or test file.\n"
