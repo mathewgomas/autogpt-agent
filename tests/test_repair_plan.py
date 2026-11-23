@@ -5,7 +5,12 @@ import shutil
 from pathlib import Path
 
 import agent
-from tools.repair_plan import RepairPlan, build_repair_plan, format_repair_plan
+from tools.repair_plan import (
+    RepairPlan,
+    build_repair_plan,
+    format_repair_plan,
+    format_repair_plan_prompt,
+)
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "benchmarks" / "fixtures"
 
@@ -149,3 +154,8 @@ def test_format_repair_plan_prompt_contains_only_allowed_sections(tmp_path):
     assert "Confidence" not in prompt_block
     assert "Evidence" not in prompt_block
     assert "assert 190.0" not in prompt_block
+
+
+def test_agent_exposes_repair_plan_prompt_helper():
+    assert agent.build_repair_plan is build_repair_plan
+    assert agent.format_repair_plan_prompt is format_repair_plan_prompt

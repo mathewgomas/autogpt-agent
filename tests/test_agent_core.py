@@ -558,6 +558,56 @@ def test_build_function_prompt_flags_undivided_percentage_parameter() -> None:
     )
     assert "CRITICAL ARITHMETIC FIX:" not in qty_prompt
 
+
+def test_initial_percentage_diagnosis_uses_original_function_source() -> None:
+    from agent import build_percentage_diagnosis
+
+    original = (
+        "def apply_discount(price: float, discount_pct: float) -> float:\n"
+        "    return round(price * (1 - discount_pct), 2)\n"
+    )
+    failure = (
+        ">       assert apply_discount(200.0, 10.0) == 180.0\n"
+        "E       assert -1800.0 == 180.0\n"
+    )
+
+    diagnosis = build_percentage_diagnosis(
+        original, "apply_discount", failure
+    )
+
+    assert "CRITICAL ARITHMETIC FIX:" in diagnosis
+    assert "`discount_pct=10.0`" in diagnosis
+    assert "Divide `discount_pct` by 100" in diagnosis
+
+
+def test_stubbed_rewrite_prompt_uses_original_source_for_percentage_diagnosis() -> None:
+    from agent import build_function_prompt, stub_function
+
+    original = (
+        "def apply_discount(price: float, discount_pct: float) -> float:\n"
+        "    return round(price * (1 - discount_pct), 2)\n"
+    )
+    stubbed = stub_function(original, "apply_discount")
+    failure = (
+        ">       assert apply_discount(200.0, 10.0) == 180.0\n"
+        "E       assert -1800.0 == 180.0\n"
+    )
+
+    prompt = build_function_prompt(
+        "pricing.py",
+        "apply_discount",
+        stubbed,
+        "def test_apply_discount():\n    assert apply_discount(200.0, 10.0) == 180.0\n",
+        failure,
+        diagnostic_fn_src=original,
+    )
+
+    assert "CRITICAL ARITHMETIC FIX:" in prompt
+    assert "Divide `discount_pct` by 100 (`discount_pct / 100`)" in prompt
+    assert "# TODO: write the correct body" in prompt
+    assert "return round(price * (1 - discount_pct), 2)" not in prompt
+
+
 def test_module_imports_and_function_prompt() -> None:
     from agent import build_function_prompt, module_imports
 

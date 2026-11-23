@@ -26,6 +26,7 @@ from tools.code_index import format_repo_digest
 from tools.test_discovery import detect_test_command
 from tools.symbols import Symbol, format_candidates, list_symbols, resolve_symbol
 from tools.excerpts import build_excerpt
+from tools.repair_plan import build_repair_plan, format_repair_plan_prompt
 from tools.registry import TOOL_DEFINITIONS, dispatch_tool
 
 console = Console()
@@ -1237,7 +1238,80 @@ def _case_fix_template_enabled() -> bool:
     return os.environ.get("ENABLE_CASE_FIX_TEMPLATE", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
-def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "") -> str:
+
+def build_percentage_diagnosis(
+    fn_src: str,
+    fn_name: str,
+    failure: str,
+    callee_context: str = "",
+) -> str:
+    """Build percentage guidance from the original function and failing call."""
+    short = fn_name.rsplit(".", 1)[-1]
+    if "..." in fn_src or not re.search(r"E\s+assert\s+[^\n]+", failure):
+        return ""
+
+    bound_args = bind_assertion_call_args(fn_src, short, failure)
+    div_vars = _div_by_100_vars(fn_src)
+    decimal_div_vars = [
+        v for v in div_vars
+        if isinstance(bound_args.get(v), (int, float))
+        and 0 < abs(bound_args[v]) < 1
+    ]
+    undivided_pct_vars = undivided_percentage_vars(fn_src, bound_args)
+    percentage_named = [
+        v for v in undivided_pct_vars
+        if "pct" in v.lower() or "percent" in v.lower()
+    ]
+
+    if decimal_div_vars:
+        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+        bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
+        pct_args = [
+            f"`{k}={v!r}`"
+            for k, v in bound_args.items()
+            if k not in decimal_div_vars
+            and ("pct" in k or "percent" in k or k in div_vars)
+            and isinstance(v, (int, float))
+            and abs(v) >= 1
+        ]
+        pct_note = (
+            f"Keep dividing percentage parameter(s) {', '.join(pct_args)} (>= 1) by 100 (or call imported helper functions). "
+            if pct_args else ""
+        )
+        return (
+            "CRITICAL ARITHMETIC FIX:\n"
+            f"- Bound call inputs: ({bindings_str})\n"
+            f"- Bug: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage.\n"
+            f"- Required change: Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. {pct_note}\n\n"
+        )
+
+    if percentage_named:
+        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+        bad_pct = ", ".join(f"`{k}={bound_args[k]!r}`" for k in percentage_named)
+        callee_hint = ""
+        if callee_context:
+            m_callee = re.search(r"def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", callee_context)
+            if m_callee:
+                callee_hint = f" or call `{m_callee.group(1)}(...)`"
+        return (
+            "CRITICAL ARITHMETIC FIX:\n"
+            f"- Bound call inputs: ({bindings_str})\n"
+            f"- Bug: {bad_pct} is a 0-100 percentage, not a decimal fraction, so multiplying by `{percentage_named[0]}` directly scales by {bound_args[percentage_named[0]]!r}x.\n"
+            f"- Required change: Divide `{percentage_named[0]}` by 100 (`{percentage_named[0]} / 100`){callee_hint}, while keeping decimal rates (< 1) undivided.\n\n"
+        )
+
+    if div_vars:
+        vlist = ", ".join(f"`{v}`" for v in div_vars)
+        return (
+            f"Note: Your code divides {vlist} by 100. "
+            "If a rate argument is already a decimal fraction (such as 0.05 for 5%), "
+            "use it directly without dividing by 100.\n\n"
+        )
+
+    return ""
+
+
+def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "", diagnostic_fn_src: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
     # Surface bounded repo_context (e.g. upstream constants) while
@@ -1247,61 +1321,10 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
             "Repository dependency & call context (read-only architectural overview):\n"
             f"```\n{repo_context}\n```\n\n"
         )
-    if "..." not in fn_src and re.search(r"E\s+assert\s+[^\n]+", failure):
-        bound_args = bind_assertion_call_args(fn_src, short, failure)
-        div_vars = _div_by_100_vars(fn_src)
-        decimal_div_vars = [
-            v for v in div_vars
-            if isinstance(bound_args.get(v), (int, float)) and 0 < abs(bound_args[v]) < 1
-        ]
-        undivided_pct_vars = undivided_percentage_vars(fn_src, bound_args)
-        percentage_named = [
-            v for v in undivided_pct_vars
-            if "pct" in v.lower() or "percent" in v.lower()
-        ]
-        if decimal_div_vars:
-            bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
-            bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
-            pct_args = [
-                f"`{k}={v!r}`"
-                for k, v in bound_args.items()
-                if k not in decimal_div_vars
-                and ("pct" in k or "percent" in k or k in div_vars)
-                and isinstance(v, (int, float))
-                and abs(v) >= 1
-            ]
-            pct_note = (
-                f"Keep dividing percentage parameter(s) {', '.join(pct_args)} (>= 1) by 100 (or call imported helper functions). "
-                if pct_args
-                else ""
-            )
-            msg += (
-                f"CRITICAL ARITHMETIC FIX:\n"
-                f"- Bound call inputs: ({bindings_str})\n"
-                f"- Bug: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage.\n"
-                f"- Required change: Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. {pct_note}\n\n"
-            )
-        elif percentage_named:
-            bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
-            bad_pct = ", ".join(f"`{k}={bound_args[k]!r}`" for k in percentage_named)
-            callee_hint = ""
-            if callee_context:
-                m_callee = re.search(r"def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", callee_context)
-                if m_callee:
-                    callee_hint = f" or call `{m_callee.group(1)}(...)`"
-            msg += (
-                f"CRITICAL ARITHMETIC FIX:\n"
-                f"- Bound call inputs: ({bindings_str})\n"
-                f"- Bug: {bad_pct} is a 0-100 percentage, not a decimal fraction, so multiplying by `{percentage_named[0]}` directly scales by {bound_args[percentage_named[0]]!r}x.\n"
-                f"- Required change: Divide `{percentage_named[0]}` by 100 (`{percentage_named[0]} / 100`){callee_hint}, while keeping decimal rates (< 1) undivided.\n\n"
-            )
-        elif div_vars:
-            vlist = ", ".join(f"`{v}`" for v in div_vars)
-            msg += (
-                f"Note: Your code divides {vlist} by 100. "
-                "If a rate argument is already a decimal fraction (such as 0.05 for 5%), "
-                "use it directly without dividing by 100.\n\n"
-            )
+    arithmetic_src = diagnostic_fn_src or fn_src
+    msg += build_percentage_diagnosis(
+        arithmetic_src, short, failure, callee_context
+    )
     if goal:
         msg += (
             "Original repair requirement (must be followed):\n"
@@ -1745,9 +1768,34 @@ def run_coding_agent() -> None:
             }
             plan_section = ""
             if os.getenv("ENABLE_REPAIR_PLAN", "0") == "1":
+                repair_plan = build_repair_plan(
+                    failure=init_out,
+                    candidates=non_test_files,
+                    cwd=target_working_dir,
+                )
                 rendered_plan = format_repair_plan_prompt(repair_plan)
                 if rendered_plan:
                     plan_section = f"{rendered_plan}\n\n"
+            initial_diagnostic_section = ""
+            diagnostic_target, diagnostic_fn = pick_target(
+                init_out, non_test_files, target_working_dir
+            )
+            if diagnostic_target and diagnostic_fn:
+                diagnostic_path = Path(target_working_dir) / diagnostic_target
+                if diagnostic_path.is_file():
+                    diagnostic_source = diagnostic_path.read_text(encoding="utf-8")
+                    diagnostic_function = _extract_func_source(
+                        diagnostic_source, diagnostic_fn
+                    )
+                    diagnosis = build_percentage_diagnosis(
+                        diagnostic_function, diagnostic_fn, init_out
+                    )
+                    if diagnosis:
+                        initial_diagnostic_section = (
+                            "READ-ONLY ARITHMETIC DIAGNOSIS:\\n"
+                            f"{diagnosis}"
+                        )
+
             messages[-1]["content"] = (
                 f"{user_goal}\n\n"
                 f"Initial `{test_cmd}` failed (exit_code={init_exit}):\n{init_out}\n\n"
@@ -1755,6 +1803,7 @@ def run_coding_agent() -> None:
                 f"{implementation_blob or '(No implementation files loaded; inspect the target with read_file.)'}\n\n"
                 f"READ-ONLY TEST EVIDENCE — NEVER USE AS PATCH TARGETS:\n"
                 f"{test_blob or '(No test source files loaded.)'}\n\n"
+                f"{initial_diagnostic_section}"
                 f"{plan_section}"
                 "Repair rules:\n"
                 "1. Modify only requested implementation files, and edit each function ONLY inside the exact file where it is defined.\n"
@@ -1879,7 +1928,7 @@ def run_coding_agent() -> None:
                         fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
                         console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
                         prompt_text = (
-                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), trace=(trace_failing_call(target_working_dir, target, fn, src, last_failure) if _trace_prompt_enabled() else ""), repo_context=_build_repo_context(target_working_dir, last_failure, target=target))
+                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), trace=(trace_failing_call(target_working_dir, target, fn, src, last_failure) if _trace_prompt_enabled() else ""), repo_context=_build_repo_context(target_working_dir, last_failure, target=target), diagnostic_fn_src=(_extract_func_source(src, fn) if fnode else ""))
                             if fn
                             else build_rewrite_prompt(target, src, last_failure, goal=user_goal)
                         )
