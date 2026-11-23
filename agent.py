@@ -740,6 +740,8 @@ def bind_assertion_call_args(fn_src: str, fn_name: str, failure: str) -> Dict[st
 
     m = re.search(rf">\s+assert\s+({re.escape(short)}\([^\n]+?\))\s*(?:==|!=|<=|>=|<|>)", failure)
     if not m:
+        m = re.search(rf"(?:^|\s)assert\s+({re.escape(short)}\([^\n]+?\))\s*(?:==|!=|<=|>=|<|>)", failure)
+    if not m:
         return {}
     try:
         call_expr = ast.parse(m.group(1), mode="eval").body
