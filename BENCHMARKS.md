@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.2 Prompt Attribution Study](#m62-prompt-attribution-study)
 - [M5.1 Calibration Baseline (M6 Before-State)](#m51-calibration-baseline-m6-before-state)
 - [Seeded Benchmark Runs](#seeded-benchmark-runs)
   - [2-Hop Hidden-Dependency Benchmark (`benchmark-2hop`)](#2-hop-hidden-dependency-benchmark-benchmark-2hop)
@@ -21,6 +22,7 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
 
 ---
+
 
 
 
@@ -93,6 +95,23 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.2 Prompt Attribution Study
+
+Archived in `benchlogs/m6.2_attribution_report.txt` (`qwen2.5-coder:3b`, commit `f8a18c9`):
+
+**Variables Tested:**
+- **Arithmetic / Semantic Diagnosis (`build_percentage_diagnosis` + `diagnostic_fn_src`)**
+- **Repair Plan Prompt Injection (`ENABLE_REPAIR_PLAN=0` vs. `ENABLE_REPAIR_PLAN=1`)**
+
+| Benchmark | Pre-M6.2 Baseline | Arm A: Diagnosis Only (`ENABLE_REPAIR_PLAN=0`) | Arm B: Diagnosis + Plan (`ENABLE_REPAIR_PLAN=1`) |
+| :--- | :--- | :--- | :--- |
+| `multifile_2` | 13.3% (2/15, 9 trajectories) | **100.0% (4/4)** (`c66817fe` ×3, `f206812f` ×1) | 75.0% (3/4, 3 trajectories) |
+| `multifile_3` | 53.8% (7/13, 4 trajectories) | **100.0% (4/4)** (`815b0859` ×3, `4bfb2c9b` ×1) | 75.0% (3/4, 4 trajectories) |
+
+**Conclusion:** Explicit arithmetic/semantic diagnosis drove the jump to 100% pass rate across both multi-file benchmarks, whereas injecting additional `Repair Plan` prompt text into `qwen2.5-coder:3b` increased trajectory variance and reduced pass rates to 75%. `ENABLE_REPAIR_PLAN` remains `0` by default while `tools/repair_plan.py` remains active for bootstrap logging and per-run diagnostics (`results/diagnostics/`).
 
 ---
 

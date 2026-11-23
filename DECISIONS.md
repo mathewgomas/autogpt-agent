@@ -34,3 +34,19 @@
 - Benchmark definitions exist in one manifest-driven registry with automated oracle patch verification in CI (`tests/test_fixture_oracles.py`).
 - Every benchmark run produces structured JSONL telemetry (`outcome`, `duration_s`, `trajectory_hash`), preventing timeout or environment noise from polluting pass-rate comparisons.
 - Future M6 repair-planning changes can be evaluated directly against `multifile_2` (`20%` baseline) with clear statistical signal.
+
+## 2026-11-23 — Repair Planning, Safe Diagnostics & Prompt Attribution (M6.1–M6.2)
+
+**Status:** Accepted (commit `f8a18c9`, default `ENABLE_REPAIR_PLAN=0`)
+
+**Context:** On `multifile_2` (13.3% baseline) and `multifile_3` (53.8% baseline), `qwen2.5-coder:3b` localized the right modules but applied decimal arithmetic (`1 - discount_pct`) instead of percentage math (`1 - discount_pct / 100`) and lacked per-run diagnostic artifacts to inspect failed diffs.
+
+**Decisions:**
+- **Typed repair planning & isolated diagnostics (`tools/repair_plan.py`, `benchmarks/runner.py`):** Added pure, exception-safe `RepairPlan` generation for bootstrap logging and persisted per-run diagnostic bundles (`agent.stdout.txt`, `agent.stderr.txt`, `post_test.*.txt`, `final_diff.patch`, `run.json`) under `results/diagnostics/` isolated from JSONL benchmark accounting.
+- **Controlled A/B prompt attribution (`ENABLE_REPAIR_PLAN=0` vs. `1`):** Evaluated `build_percentage_diagnosis()` alone against `build_percentage_diagnosis()` + narrow `Repair Plan` prompt injection across 4 seeds each on `multifile_2` and `multifile_3`.
+- **Keep `ENABLE_REPAIR_PLAN=0` by default:** Diagnosis-only achieved **4/4 (100%)** on both `multifile_2` and `multifile_3` with tightly converged trajectories, whereas `ENABLE_REPAIR_PLAN=1` dropped both benchmarks to **3/4 (75%)** due to prompt-induced trajectory dispersion on 3B models.
+
+**Consequences:**
+- Targeted semantic/arithmetic diagnosis is preserved across edit-guard fallbacks without bloating the 3B repair prompt.
+- `tools/repair_plan.py` and `ENABLE_REPAIR_PLAN=1` remain available for telemetry, bootstrap logging, and future evaluation on larger models.
+- Both `multifile_2` and `multifile_3` now pass at 100% (4/4), shifting the next frontier toward `stateful` calibration and harder multi-hop reasoning benchmarks.
