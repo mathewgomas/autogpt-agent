@@ -989,3 +989,40 @@ def test_extract_inline_tool_calls_rejects_unknown_tool() -> None:
 ```'''
 
     assert extract_inline_tool_calls(response) == []
+
+
+def test_build_numeric_diagnosis_detects_decimal_rate_multiplied_by_100():
+    from agent import build_numeric_diagnosis
+
+    fn_src = (
+        "def calculate_tax(amount: float, tax_rate: float) -> float:\n"
+        "    return round(amount * tax_rate * 100, 2)\n"
+    )
+    failure = (
+        "FAILED test_billing_chain.py::test_calculate_tax\n"
+        "    assert calculate_tax(180.0, 0.05) == 9.0\n"
+        "E   assert 900.0 == 9.0\n"
+    )
+    diag = build_numeric_diagnosis(fn_src, "calculate_tax", failure)
+    assert "CRITICAL ARITHMETIC FIX:" in diag
+    assert "`tax_rate=0.05` by 100" in diag
+    assert "Remove `* 100`" in diag
+
+
+def test_build_numeric_diagnosis_detects_subtracted_tax_sign_inversion():
+    from agent import build_numeric_diagnosis
+
+    fn_src = (
+        "def calculate_final_bill(price: float, discount_pct: float, tax_rate: float) -> float:\n"
+        "    discounted = apply_discount(price, discount_pct)\n"
+        "    return round(discounted - calculate_tax(discounted, tax_rate), 2)\n"
+    )
+    failure = (
+        "FAILED test_billing_chain.py::test_calculate_final_bill\n"
+        "    assert calculate_final_bill(200.0, 10.0, 0.05) == 189.0\n"
+        "E   assert 171.0 == 189.0\n"
+    )
+    diag = build_numeric_diagnosis(fn_src, "calculate_final_bill", failure)
+    assert "CRITICAL ARITHMETIC FIX:" in diag
+    assert "subtracts `calculate_tax(discounted, tax_rate)`" in diag
+    assert "Replace `- calculate_tax(discounted, tax_rate)` with `+ calculate_tax(discounted, tax_rate)`" in diag

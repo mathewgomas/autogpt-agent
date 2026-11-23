@@ -1239,13 +1239,67 @@ def _case_fix_template_enabled() -> bool:
 
 
 
-def build_percentage_diagnosis(
+def _mul_by_100_vars(fn_src: str) -> List[str]:
+    """Return variable names multiplied by 100 inside arithmetic expressions."""
+    try:
+        tree = ast.parse(fn_src)
+    except SyntaxError:
+        return []
+    found: List[str] = []
+
+    def _collect_names(node: ast.AST) -> List[str]:
+        return [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
+
+    def _has_100(node: ast.AST) -> bool:
+        return any(
+            isinstance(n, ast.Constant) and n.value in (100, 100.0)
+            for n in ast.walk(node)
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult) and _has_100(node):
+            for name in _collect_names(node):
+                if name not in found:
+                    found.append(name)
+    return found
+
+
+def _subtracted_additive_terms(fn_src: str, failure: str) -> List[str]:
+    """Detect subtracted additive rate/tax/fee/surcharge/tip terms when actual < expected."""
+    m_cmp = re.search(r"E\s+assert\s+(-?\d+(?:\.\d+)?)\s*==\s*(-?\d+(?:\.\d+)?)", failure)
+    if not m_cmp:
+        return []
+    try:
+        actual_val = float(m_cmp.group(1))
+        expected_val = float(m_cmp.group(2))
+    except ValueError:
+        return []
+    if actual_val >= expected_val:
+        return []
+
+    try:
+        tree = ast.parse(fn_src)
+    except SyntaxError:
+        return []
+
+    additive_tokens = ("tax", "fee", "surcharge", "tip", "markup", "interest")
+    terms: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+            rhs_src = ast.get_source_segment(fn_src, node.right) or ""
+            rhs_lower = rhs_src.lower()
+            if any(tok in rhs_lower for tok in additive_tokens) and rhs_src not in terms:
+                terms.append(rhs_src)
+    return terms
+
+
+def build_numeric_diagnosis(
     fn_src: str,
     fn_name: str,
     failure: str,
     callee_context: str = "",
 ) -> str:
-    """Build percentage guidance from the original function and failing call."""
+    """Build numeric/arithmetic guidance (percentage scaling, decimal rates, sign inversion) from function AST and failing call."""
     short = fn_name.rsplit(".", 1)[-1]
     if "..." in fn_src or not re.search(r"E\s+assert\s+[^\n]+", failure):
         return ""
@@ -1262,6 +1316,20 @@ def build_percentage_diagnosis(
         v for v in undivided_pct_vars
         if "pct" in v.lower() or "percent" in v.lower()
     ]
+    mul_vars = _mul_by_100_vars(fn_src)
+    decimal_mul_vars = [
+        v for v in mul_vars
+        if isinstance(bound_args.get(v), (int, float))
+        and 0 < abs(bound_args[v]) < 1
+        and ("rate" in v.lower() or "tax" in v.lower() or "fee" in v.lower() or "ratio" in v.lower())
+    ]
+    if not decimal_mul_vars:
+        decimal_mul_vars = [
+            v for v in mul_vars
+            if isinstance(bound_args.get(v), (int, float))
+            and 0 < abs(bound_args[v]) < 1
+        ]
+    subtracted_terms = _subtracted_additive_terms(fn_src, failure)
 
     if decimal_div_vars:
         bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
@@ -1285,6 +1353,16 @@ def build_percentage_diagnosis(
             f"- Required change: Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. {pct_note}\n\n"
         )
 
+    if decimal_mul_vars:
+        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+        bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_mul_vars)
+        return (
+            "CRITICAL ARITHMETIC FIX:\n"
+            f"- Bound call inputs: ({bindings_str})\n"
+            f"- Bug: Your code multiplies {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), scaling the result by 100x.\n"
+            f"- Required change: Remove `* 100` and use `{decimal_mul_vars[0]}` directly with standard float arithmetic (do not use `Decimal`).\n\n"
+        )
+
     if percentage_named:
         bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
         bad_pct = ", ".join(f"`{k}={bound_args[k]!r}`" for k in percentage_named)
@@ -1300,6 +1378,16 @@ def build_percentage_diagnosis(
             f"- Required change: Divide `{percentage_named[0]}` by 100 (`{percentage_named[0]} / 100`){callee_hint}, while keeping decimal rates (< 1) undivided.\n\n"
         )
 
+    if subtracted_terms:
+        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+        term = subtracted_terms[0]
+        return (
+            "CRITICAL ARITHMETIC FIX:\n"
+            f"- Bound call inputs: ({bindings_str})\n"
+            f"- Bug: Your code subtracts `{term}` instead of adding it, producing a total lower than expected.\n"
+            f"- Required change: Replace `- {term}` with `+ {term}` using standard float arithmetic.\n\n"
+        )
+
     if div_vars:
         vlist = ", ".join(f"`{v}`" for v in div_vars)
         return (
@@ -1309,6 +1397,16 @@ def build_percentage_diagnosis(
         )
 
     return ""
+
+
+def build_percentage_diagnosis(
+    fn_src: str,
+    fn_name: str,
+    failure: str,
+    callee_context: str = "",
+) -> str:
+    """Backwards-compatible alias for `build_numeric_diagnosis`."""
+    return build_numeric_diagnosis(fn_src, fn_name, failure, callee_context=callee_context)
 
 
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "", diagnostic_fn_src: str = "") -> str:
@@ -1322,7 +1420,7 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
             f"```\n{repo_context}\n```\n\n"
         )
     arithmetic_src = diagnostic_fn_src or fn_src
-    msg += build_percentage_diagnosis(
+    msg += build_numeric_diagnosis(
         arithmetic_src, short, failure, callee_context
     )
     if goal:
@@ -1787,7 +1885,7 @@ def run_coding_agent() -> None:
                     diagnostic_function = _extract_func_source(
                         diagnostic_source, diagnostic_fn
                     )
-                    diagnosis = build_percentage_diagnosis(
+                    diagnosis = build_numeric_diagnosis(
                         diagnostic_function, diagnostic_fn, init_out
                     )
                     if diagnosis:
