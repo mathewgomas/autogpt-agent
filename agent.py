@@ -1295,29 +1295,71 @@ def _subtracted_additive_terms(fn_src: str, failure: str) -> List[str]:
     return terms
 
 
-def build_numeric_diagnosis(
-    fn_src: str,
-    fn_name: str,
-    failure: str,
-    callee_context: str = "",
-) -> str:
-    """Build numeric/arithmetic guidance (percentage scaling, decimal rates, sign inversion) from function AST and failing call."""
-    short = fn_name.rsplit(".", 1)[-1]
-    if "..." in fn_src or not re.search(r"E\s+assert\s+[^\n]+", failure):
-        return ""
+def _subtracted_additive_terms_and_surplus(fn_src: str, failure: str) -> tuple[List[str], List[str]]:
+    """Detect sign-inverted additive/subtractive terms from AST and `E assert actual == expected`."""
+    m_cmp = re.search(r"E\s+assert\s+(-?\d+(?:\.\d+)?)\s*==\s*(-?\d+(?:\.\d+)?)", failure)
+    if not m_cmp:
+        return [], []
+    try:
+        actual_val = float(m_cmp.group(1))
+        expected_val = float(m_cmp.group(2))
+    except ValueError:
+        return [], []
+    if actual_val == expected_val:
+        return [], []
 
-    bound_args = bind_assertion_call_args(fn_src, short, failure)
-    div_vars = _div_by_100_vars(fn_src)
+    try:
+        tree = ast.parse(fn_src)
+    except SyntaxError:
+        return [], []
+
+    additive_tokens = ("tax", "fee", "surcharge", "tip", "markup", "interest")
+    subtractive_tokens = ("discount", "deduction", "credit", "rebate", "refund")
+    sub_terms: List[str] = []
+    add_terms: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub) and actual_val < expected_val:
+            rhs_src = ast.get_source_segment(fn_src, node.right) or ""
+            if any(tok in rhs_src.lower() for tok in additive_tokens) and rhs_src not in sub_terms:
+                sub_terms.append(rhs_src)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and actual_val > expected_val:
+            rhs_src = ast.get_source_segment(fn_src, node.right) or ""
+            if any(tok in rhs_src.lower() for tok in subtractive_tokens) and rhs_src not in add_terms:
+                add_terms.append(rhs_src)
+    return sub_terms, add_terms
+
+
+def _detect_decimal_div_100(fn_src: str, bound_args: Dict[str, Any], div_vars: List[str]) -> str:
     decimal_div_vars = [
         v for v in div_vars
         if isinstance(bound_args.get(v), (int, float))
         and 0 < abs(bound_args[v]) < 1
     ]
-    undivided_pct_vars = undivided_percentage_vars(fn_src, bound_args)
-    percentage_named = [
-        v for v in undivided_pct_vars
-        if "pct" in v.lower() or "percent" in v.lower()
+    if not decimal_div_vars:
+        return ""
+    bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+    bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
+    pct_args = [
+        f"`{k}={v!r}`"
+        for k, v in bound_args.items()
+        if k not in decimal_div_vars
+        and ("pct" in k or "percent" in k or k in div_vars)
+        and isinstance(v, (int, float))
+        and abs(v) >= 1
     ]
+    pct_note = (
+        f"Keep dividing percentage parameter(s) {', '.join(pct_args)} (>= 1) by 100 (or call imported helper functions). "
+        if pct_args else ""
+    )
+    return (
+        "CRITICAL ARITHMETIC FIX:\n"
+        f"- Bound call inputs: ({bindings_str})\n"
+        f"- Bug: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage.\n"
+        f"- Required change: Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. {pct_note}\n\n"
+    )
+
+
+def _detect_decimal_mul_100(fn_src: str, bound_args: Dict[str, Any]) -> str:
     mul_vars = _mul_by_100_vars(fn_src)
     decimal_mul_vars = [
         v for v in mul_vars
@@ -1331,73 +1373,99 @@ def build_numeric_diagnosis(
             if isinstance(bound_args.get(v), (int, float))
             and 0 < abs(bound_args[v]) < 1
         ]
-    subtracted_terms = _subtracted_additive_terms(fn_src, failure)
+    if not decimal_mul_vars:
+        return ""
+    bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+    bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_mul_vars)
+    return (
+        "CRITICAL ARITHMETIC FIX:\n"
+        f"- Bound call inputs: ({bindings_str})\n"
+        f"- Bug: Your code multiplies {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), scaling the result by 100x.\n"
+        f"- Required change: Remove `* 100` and use `{decimal_mul_vars[0]}` directly with standard float arithmetic (do not use `Decimal`).\n\n"
+    )
 
-    if decimal_div_vars:
-        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
-        bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_div_vars)
-        pct_args = [
-            f"`{k}={v!r}`"
-            for k, v in bound_args.items()
-            if k not in decimal_div_vars
-            and ("pct" in k or "percent" in k or k in div_vars)
-            and isinstance(v, (int, float))
-            and abs(v) >= 1
-        ]
-        pct_note = (
-            f"Keep dividing percentage parameter(s) {', '.join(pct_args)} (>= 1) by 100 (or call imported helper functions). "
-            if pct_args else ""
-        )
-        return (
-            "CRITICAL ARITHMETIC FIX:\n"
-            f"- Bound call inputs: ({bindings_str})\n"
-            f"- Bug: Your code divides {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), not a 0-100 percentage.\n"
-            f"- Required change: Replace `{decimal_div_vars[0]} / 100` with `{decimal_div_vars[0]}` directly. {pct_note}\n\n"
-        )
 
-    if decimal_mul_vars:
-        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
-        bad_str = ", ".join(f"`{v}={bound_args[v]!r}`" for v in decimal_mul_vars)
-        return (
-            "CRITICAL ARITHMETIC FIX:\n"
-            f"- Bound call inputs: ({bindings_str})\n"
-            f"- Bug: Your code multiplies {bad_str} by 100, but {bad_str} is already a decimal fraction (< 1), scaling the result by 100x.\n"
-            f"- Required change: Remove `* 100` and use `{decimal_mul_vars[0]}` directly with standard float arithmetic (do not use `Decimal`).\n\n"
-        )
+def _detect_undivided_pct(fn_src: str, bound_args: Dict[str, Any], callee_context: str = "") -> str:
+    undivided_pct_vars = undivided_percentage_vars(fn_src, bound_args)
+    percentage_named = [
+        v for v in undivided_pct_vars
+        if "pct" in v.lower() or "percent" in v.lower()
+    ]
+    if not percentage_named:
+        return ""
+    bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+    bad_pct = ", ".join(f"`{k}={bound_args[k]!r}`" for k in percentage_named)
+    callee_hint = ""
+    if callee_context:
+        m_callee = re.search(r"def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", callee_context)
+        if m_callee:
+            callee_hint = f" or call `{m_callee.group(1)}(...)`"
+    return (
+        "CRITICAL ARITHMETIC FIX:\n"
+        f"- Bound call inputs: ({bindings_str})\n"
+        f"- Bug: {bad_pct} is a 0-100 percentage, not a decimal fraction, so multiplying by `{percentage_named[0]}` directly scales by {bound_args[percentage_named[0]]!r}x.\n"
+        f"- Required change: Divide `{percentage_named[0]}` by 100 (`{percentage_named[0]} / 100`){callee_hint}, while keeping decimal rates (< 1) undivided.\n\n"
+    )
 
-    if percentage_named:
-        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
-        bad_pct = ", ".join(f"`{k}={bound_args[k]!r}`" for k in percentage_named)
-        callee_hint = ""
-        if callee_context:
-            m_callee = re.search(r"def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", callee_context)
-            if m_callee:
-                callee_hint = f" or call `{m_callee.group(1)}(...)`"
-        return (
-            "CRITICAL ARITHMETIC FIX:\n"
-            f"- Bound call inputs: ({bindings_str})\n"
-            f"- Bug: {bad_pct} is a 0-100 percentage, not a decimal fraction, so multiplying by `{percentage_named[0]}` directly scales by {bound_args[percentage_named[0]]!r}x.\n"
-            f"- Required change: Divide `{percentage_named[0]}` by 100 (`{percentage_named[0]} / 100`){callee_hint}, while keeping decimal rates (< 1) undivided.\n\n"
-        )
 
-    if subtracted_terms:
-        bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
-        term = subtracted_terms[0]
+def _detect_sign_inversion(fn_src: str, bound_args: Dict[str, Any], failure: str) -> str:
+    sub_terms, add_terms = _subtracted_additive_terms_and_surplus(fn_src, failure)
+    bindings_str = ", ".join(f"{k}={v!r}" for k, v in bound_args.items())
+    if sub_terms:
+        term = sub_terms[0]
         return (
             "CRITICAL ARITHMETIC FIX:\n"
             f"- Bound call inputs: ({bindings_str})\n"
             f"- Bug: Your code subtracts `{term}` instead of adding it, producing a total lower than expected.\n"
             f"- Required change: Replace `- {term}` with `+ {term}` using standard float arithmetic.\n\n"
         )
-
-    if div_vars:
-        vlist = ", ".join(f"`{v}`" for v in div_vars)
+    if add_terms:
+        term = add_terms[0]
         return (
-            f"Note: Your code divides {vlist} by 100. "
-            "If a rate argument is already a decimal fraction (such as 0.05 for 5%), "
-            "use it directly without dividing by 100.\n\n"
+            "CRITICAL ARITHMETIC FIX:\n"
+            f"- Bound call inputs: ({bindings_str})\n"
+            f"- Bug: Your code adds `{term}` instead of subtracting it, producing a total higher than expected.\n"
+            f"- Required change: Replace `+ {term}` with `- {term}` using standard float arithmetic.\n\n"
         )
+    return ""
 
+
+def _detect_div_100_note(div_vars: List[str]) -> str:
+    if not div_vars:
+        return ""
+    vlist = ", ".join(f"`{v}`" for v in div_vars)
+    return (
+        f"Note: Your code divides {vlist} by 100. "
+        "If a rate argument is already a decimal fraction (such as 0.05 for 5%), "
+        "use it directly without dividing by 100.\n\n"
+    )
+
+
+def build_numeric_diagnosis(
+    fn_src: str,
+    fn_name: str,
+    failure: str,
+    callee_context: str = "",
+) -> str:
+    """Build numeric/arithmetic guidance using modular AST + assertion detectors."""
+    short = fn_name.rsplit(".", 1)[-1]
+    if "..." in fn_src or not re.search(r"E\s+assert\s+[^\n]+", failure):
+        return ""
+
+    bound_args = bind_assertion_call_args(fn_src, short, failure)
+    div_vars = _div_by_100_vars(fn_src)
+
+    checks = (
+        lambda: _detect_decimal_div_100(fn_src, bound_args, div_vars),
+        lambda: _detect_decimal_mul_100(fn_src, bound_args),
+        lambda: _detect_undivided_pct(fn_src, bound_args, callee_context),
+        lambda: _detect_sign_inversion(fn_src, bound_args, failure),
+        lambda: _detect_div_100_note(div_vars),
+    )
+    for check in checks:
+        result = check()
+        if result:
+            return result
     return ""
 
 
@@ -1877,24 +1945,33 @@ def run_coding_agent() -> None:
                 if rendered_plan:
                     plan_section = f"{rendered_plan}\n\n"
             initial_diagnostic_section = ""
-            diagnostic_target, diagnostic_fn = pick_target(
+            ranked_targets = rank_repair_targets(
                 init_out, non_test_files, target_working_dir
             )
-            if diagnostic_target and diagnostic_fn:
-                diagnostic_path = Path(target_working_dir) / diagnostic_target
-                if diagnostic_path.is_file():
-                    diagnostic_source = diagnostic_path.read_text(encoding="utf-8")
-                    diagnostic_function = _extract_func_source(
-                        diagnostic_source, diagnostic_fn
-                    )
-                    diagnosis = build_numeric_diagnosis(
-                        diagnostic_function, diagnostic_fn, init_out
-                    )
-                    if diagnosis:
-                        initial_diagnostic_section = (
-                            "READ-ONLY ARITHMETIC DIAGNOSIS:\\n"
-                            f"{diagnosis}"
-                        )
+            if not ranked_targets:
+                pt_file, pt_fn = pick_target(init_out, non_test_files, target_working_dir)
+                if pt_file and pt_fn:
+                    ranked_targets = [(pt_file, pt_fn)]
+            diag_blocks: List[str] = []
+            seen_diag_pairs: Set[tuple[str, str]] = set()
+            for cand_file, cand_fn in ranked_targets:
+                if not cand_file or not cand_fn or (cand_file, cand_fn) in seen_diag_pairs:
+                    continue
+                seen_diag_pairs.add((cand_file, cand_fn))
+                cand_path = Path(target_working_dir) / cand_file
+                if not cand_path.is_file():
+                    continue
+                cand_source = cand_path.read_text(encoding="utf-8")
+                cand_func_src = _extract_func_source(cand_source, cand_fn)
+                cand_diag = build_numeric_diagnosis(cand_func_src, cand_fn, init_out)
+                if cand_diag:
+                    diag_blocks.append(f"[{cand_file}::{cand_fn}]\n{cand_diag.strip()}")
+            if diag_blocks:
+                initial_diagnostic_section = (
+                    "READ-ONLY ARITHMETIC DIAGNOSIS:\n"
+                    + "\n\n".join(diag_blocks)
+                    + "\n\n"
+                )
 
             messages[-1]["content"] = (
                 f"{user_goal}\n\n"

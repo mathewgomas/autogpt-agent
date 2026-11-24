@@ -1026,3 +1026,21 @@ def test_build_numeric_diagnosis_detects_subtracted_tax_sign_inversion():
     assert "CRITICAL ARITHMETIC FIX:" in diag
     assert "subtracts `calculate_tax(discounted, tax_rate)`" in diag
     assert "Replace `- calculate_tax(discounted, tax_rate)` with `+ calculate_tax(discounted, tax_rate)`" in diag
+
+
+def test_build_numeric_diagnosis_detects_added_discount_sign_inversion():
+    from agent import build_numeric_diagnosis
+
+    fn_src = (
+        "def apply_credit(price: float, discount: float) -> float:\n"
+        "    return round(price + discount, 2)\n"
+    )
+    failure = (
+        "FAILED test_credit.py::test_apply_credit\n"
+        "    assert apply_credit(100.0, 15.0) == 85.0\n"
+        "E   assert 115.0 == 85.0\n"
+    )
+    diag = build_numeric_diagnosis(fn_src, "apply_credit", failure)
+    assert "CRITICAL ARITHMETIC FIX:" in diag
+    assert "adds `discount` instead of subtracting it" in diag
+    assert "Replace `+ discount` with `- discount`" in diag
