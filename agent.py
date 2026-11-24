@@ -1596,13 +1596,11 @@ def build_stateful_diagnosis(
     if len(seq) < 2 and not ts_cursor_pairs:
         return ""
 
-    # Extract existing replenishment / clamping statements in `fnode` so the model preserves them
+    # Extract existing replenishment + conditional deduction statements in `fnode` so the model preserves both
     preserved_lines: List[str] = []
     src_lines = dedented.splitlines()
     for stmt in fnode.body:
-        if isinstance(stmt, ast.If):
-            break
-        seg = "\n".join(src_lines[stmt.lineno - 1 : getattr(stmt, "end_lineno", stmt.lineno)]).strip()
+        seg = "\n".join(src_lines[stmt.lineno - 1 : getattr(stmt, "end_lineno", stmt.lineno)]).rstrip()
         if seg and ("self." in seg or "elapsed" in seg):
             preserved_lines.append(seg)
 
@@ -1610,7 +1608,7 @@ def build_stateful_diagnosis(
     if preserved_lines:
         formatted_preserved = "\n".join(f"    {line}" for line in preserved_lines)
         preserve_block = (
-            "- Existing state-replenishment lines (MUST remain intact at the top of the method; do NOT delete them):\n"
+            "- Existing replenishment AND conditional deduction logic (MUST ALL remain intact; do NOT delete replenishment or collapse the `if` deduction into `return self.<attr> >= <amount>`):\n"
             f"{formatted_preserved}\n"
         )
 
@@ -1632,10 +1630,10 @@ def build_stateful_diagnosis(
         if guarded_resources:
             res_attr, amt_arg = guarded_resources[0]
             steps_block = (
-                "- Required ordered state transitions (keep ALL four steps):\n"
+                "- Required ordered state transitions (keep ALL four steps — NEVER replace steps 3-4 with `return self.{res_attr} >= {amt_arg}`):\n"
                 f"  1. Compute elapsed time and replenish `self.{res_attr}` capped at capacity (preserve the existing lines verbatim).\n"
                 f"  2. Advance `self.{ts_attr} = max(self.{ts_attr}, {ts_arg})`.\n"
-                f"  3. If `self.{res_attr} >= {amt_arg}`: deduct `self.{res_attr} -= {amt_arg}` and return `True`.\n"
+                f"  3. Keep `if self.{res_attr} >= {amt_arg}:` with `self.{res_attr} -= {amt_arg}` before `return True` (otherwise `self.{res_attr}` never decreases!).\n"
                 "  4. Otherwise return `False` (do NOT add a cooldown guard that rejects the initial call).\n\n"
             )
         else:
