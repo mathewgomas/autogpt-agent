@@ -50,3 +50,18 @@
 - Targeted semantic/arithmetic diagnosis is preserved across edit-guard fallbacks without bloating the 3B repair prompt.
 - `tools/repair_plan.py` and `ENABLE_REPAIR_PLAN=1` remain available for telemetry, bootstrap logging, and future evaluation on larger models.
 - Both `multifile_2` and `multifile_3` now pass at 100% (4/4), shifting the next frontier toward `stateful` calibration and harder multi-hop reasoning benchmarks.
+
+## 2026-11-24 — Modular Numeric Diagnosis & Multi-Target Bootstrap Promotion (M6.3)
+
+**Status:** Accepted (default repair workflow, `ENABLE_REPAIR_PLAN=0`)
+
+**Context:** Diagnostic inspection of failed `multifile_3` runs (`results/diagnostics/multifile_3-*`) showed that `billing.py` was repaired cleanly while `tax.py::calculate_tax` (`amount * tax_rate * 100`) failed because only the single primary `pick_target` function received bootstrap arithmetic diagnosis and decimal-rate `× 100` / additive sign-inversion checks were not modularized.
+
+**Decisions:**
+- **Pluggable numeric detectors (`build_numeric_diagnosis` in `agent.py`):** Decomposed arithmetic diagnosis into independent AST + bound-assertion checks (`_detect_decimal_div_100`, `_detect_decimal_mul_100`, `_detect_undivided_pct`, `_detect_sign_inversion`, `_detect_div_100_note`) while preserving `build_percentage_diagnosis` as a backwards-compatible alias.
+- **Multi-target bootstrap diagnosis:** Evaluated all ranked failing implementation targets (`rank_repair_targets`) during repair bootstrap so every broken module in a multi-file dependency chain receives targeted numeric guidance.
+- **Promoted on empirical benchmark evidence:** Post-M6.3 evaluation improved `multifile_2` to **47.1%** (`+2.2 pp`, `2/2` marginal) and `multifile_3` to **71.4%** (`+1.1 pp`, `4/5` marginal), held `single_file` at **100.0%** (`18/18`), and kept `twohop` within the `±5 pp` stability threshold (`60.0%`, `-2.5 pp`).
+
+**Consequences:**
+- Modular numeric diagnosis and multi-target bootstrap diagnosis remain enabled by default alongside `ENABLE_REPAIR_PLAN=0`.
+- Remaining `multifile_3` variance (`1/5` marginal failure) and the uncalibrated `stateful` fixture (`0/3` valid runs) provide clear, isolated targets for M6.4 / M7.

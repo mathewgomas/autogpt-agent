@@ -1,0 +1,49 @@
+Benchmark: multifile_2
+
+Valid runs: 51 (invalid: 6)
+Passes: 24
+Pass rate: 47.1%
+
+Distinct trajectories: 21
+
+Status: discriminating
+---
+Benchmark: multifile_3
+
+Valid runs: 42 (invalid: 0)
+Passes: 30
+Pass rate: 71.4%
+
+Distinct trajectories: 17
+
+Status: discriminating
+---
+Benchmark: single_file
+
+Valid runs: 18 (invalid: 0)
+Passes: 18
+Pass rate: 100%
+
+Distinct trajectories: 1
+
+Status: ceiling
+---
+Benchmark: stateful
+
+Valid runs: 3 (invalid: 1)
+Passes: 0
+Pass rate: 0%
+
+Distinct trajectories: 2
+
+Status: active
+---
+Benchmark: twohop
+
+Valid runs: 25 (invalid: 2)
+Passes: 15
+Pass rate: 60%
+
+Distinct trajectories: 5
+
+Status: discriminating

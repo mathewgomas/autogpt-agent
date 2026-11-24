@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.3 Numeric Diagnosis Evaluation](#m63-numeric-diagnosis-evaluation)
 - [M6.2 Prompt Attribution Study](#m62-prompt-attribution-study)
 - [M5.1 Calibration Baseline (M6 Before-State)](#m51-calibration-baseline-m6-before-state)
 - [Seeded Benchmark Runs](#seeded-benchmark-runs)
@@ -22,6 +23,7 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
 
 ---
+
 
 
 
@@ -95,6 +97,26 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.3 Numeric Diagnosis Evaluation
+
+Archived in `benchlogs/m6.3_post_numeric_diagnosis.txt` (`qwen2.5-coder:3b`, `ENABLE_REPAIR_PLAN=0`):
+
+**Changes Evaluated:**
+- Refactored `build_percentage_diagnosis` into modular, pluggable AST + assertion detectors in `build_numeric_diagnosis` (`_detect_decimal_div_100`, `_detect_decimal_mul_100`, `_detect_undivided_pct`, `_detect_sign_inversion`, `_detect_div_100_note`).
+- Extended repair bootstrap diagnosis to emit per-module `READ-ONLY ARITHMETIC DIAGNOSIS` blocks across all ranked failing implementation targets rather than only the single primary `pick_target` function.
+
+| Benchmark | M6.2 Baseline | Post-M6.3 Cumulative | Delta | Marginal M6.3 Batch | Distinct Trajectories | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `multifile_2` | 44.9% (22/49) | **47.1%** (24/51) | **+2.2 pp** | 2/2 (100.0%) | 21 (+1) | Discriminating |
+| `multifile_3` | 70.3% (26/37) | **71.4%** (30/42) | **+1.1 pp** | 4/5 (80.0%) | 17 (+1) | Discriminating |
+| `twohop` | 62.5% (15/24) | **60.0%** (15/25) | **-2.5 pp** | 0/1 (0.0%) | 5 (+0) | Discriminating |
+| `single_file` | 100.0% (17/17) | **100.0%** (18/18) | **0.0 pp** | 1/1 (100.0%) | 1 (+0) | Ceiling |
+| `stateful` | 0.0% (0/3) | **0.0%** (0/3) | — | — | 2 | Active (needs calibration) |
+
+**Decision:** Promoted modular `build_numeric_diagnosis` + multi-target bootstrap diagnosis into the default repair workflow (`ENABLE_REPAIR_PLAN=0`). Both multi-file benchmarks improved (`+2.2 pp` on `multifile_2`, `+1.1 pp` on `multifile_3`, with `80%–100%` marginal pass rates and minimal trajectory drift), while `twohop` remained within the `±5 pp` stability band and `single_file` held at 100%.
 
 ---
 
