@@ -120,3 +120,31 @@ def test_trace_prompt_injection_is_opt_in(monkeypatch):
 
     monkeypatch.setenv("ENABLE_TRACE_PROMPT", "1")
     assert _trace_prompt_enabled() is True
+
+
+def test_trace_pytest_node_captures_sequential_object_state(tmp_path):
+    from tools.trace_eval import summarize_trace, trace_pytest_node
+
+    (tmp_path / "counter.py").write_text(
+        "class Counter:\n"
+        "    def __init__(self):\n"
+        "        self.count = 0\n"
+        "        self.last_ts = 0.0\n"
+        "    def step(self, now: float) -> int:\n"
+        "        self.count += 1\n"
+        "        return self.count\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_counter.py").write_text(
+        "from counter import Counter\n"
+        "def test_seq():\n"
+        "    c = Counter()\n"
+        "    assert c.step(1.0) == 1\n"
+        "    assert c.step(2.0) == 99\n",
+        encoding="utf-8",
+    )
+    failure = "FAILED test_counter.py::test_seq - assert 2 == 99\nE       assert 2 == 99\n"
+    raw = trace_pytest_node(str(tmp_path), failure, target_module="counter.py")
+    summary = summarize_trace(raw, failure=failure)
+    assert "Counter.step" in summary
+    assert "unchanged across calls: last_ts=0.0" in summary

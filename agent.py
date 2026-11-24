@@ -1494,6 +1494,8 @@ def build_stateful_diagnosis(
     fn_src: str,
     fn_name: str,
     failure: str,
+    cwd: str = "",
+    target_file: str = "",
 ) -> str:
     """Build state-transition guidance when a stateful method omits a required state update across sequential calls."""
     short = fn_name.rsplit(".", 1)[-1]
@@ -1594,6 +1596,30 @@ def build_stateful_diagnosis(
     if len(seq) < 2 and not ts_cursor_pairs:
         return ""
 
+    # Extract existing replenishment / clamping statements in `fnode` so the model preserves them
+    preserved_lines: List[str] = []
+    src_lines = dedented.splitlines()
+    for stmt in fnode.body:
+        if isinstance(stmt, ast.If):
+            break
+        seg = "\n".join(src_lines[stmt.lineno - 1 : getattr(stmt, "end_lineno", stmt.lineno)]).strip()
+        if seg and ("self." in seg or "elapsed" in seg):
+            preserved_lines.append(seg)
+
+    preserve_block = ""
+    if preserved_lines:
+        formatted_preserved = "\n".join(f"    {line}" for line in preserved_lines)
+        preserve_block = (
+            "- Existing state-replenishment lines (MUST remain intact at the top of the method; do NOT delete them):\n"
+            f"{formatted_preserved}\n"
+        )
+
+    live_trace_block = ""
+    if cwd and target_file:
+        raw_seq_trace = trace_failing_call(cwd, target_file, fn_name, dedented, failure)
+        if raw_seq_trace:
+            live_trace_block = f"- Live execution trace across sequential calls:\n{raw_seq_trace}\n"
+
     seq_block = ""
     if seq:
         numbered = "\n".join(f"  {idx}. {line}" for idx, line in enumerate(seq, start=1))
@@ -1603,19 +1629,28 @@ def build_stateful_diagnosis(
     stale_cursors = [(ts_arg, attr) for ts_arg, attr in ts_cursor_pairs if attr not in written_attrs]
     if stale_cursors:
         ts_arg, ts_attr = stale_cursors[0]
-        branch_hint = f"inside the success branch right before `return True`"
-        res_note = ""
         if guarded_resources:
             res_attr, amt_arg = guarded_resources[0]
-            branch_hint = f"inside the `if self.{res_attr} >= {amt_arg}:` block right alongside `self.{res_attr} -= {amt_arg}` and before `return True` (NOT after the `if` block)"
-            res_note = f" Keep `self.{res_attr} -= {amt_arg}` intact."
+            steps_block = (
+                "- Required ordered state transitions (keep ALL four steps):\n"
+                f"  1. Compute elapsed time and replenish `self.{res_attr}` capped at capacity (preserve the existing lines verbatim).\n"
+                f"  2. Advance `self.{ts_attr} = max(self.{ts_attr}, {ts_arg})`.\n"
+                f"  3. If `self.{res_attr} >= {amt_arg}`: deduct `self.{res_attr} -= {amt_arg}` and return `True`.\n"
+                "  4. Otherwise return `False` (do NOT add a cooldown guard that rejects the initial call).\n\n"
+            )
+        else:
+            steps_block = (
+                f"- Required change: Preserve the existing state-update lines verbatim and add `self.{ts_attr} = max(self.{ts_attr}, {ts_arg})` "
+                "(do NOT remove existing replenishment logic or add a cooldown guard).\n\n"
+            )
         return (
-            "CRITICAL STATEFUL INVARIANT:\n"
+            "CRITICAL STATEFUL INVARIANT (PRESERVE EXISTING REPLENISHMENT + ADD MISSING UPDATE):\n"
             f"{seq_block}"
+            f"{live_trace_block}"
+            f"{preserve_block}"
             f"- Bug: `self.{ts_attr}` is read in `{ts_arg} - self.{ts_attr}` to compute elapsed time, "
-            f"but `self.{ts_attr}` is never updated when `{short}` succeeds. Subsequent calls reuse the stale timestamp and over-refill state.\n"
-            f"- Required change: Add `self.{ts_attr} = {ts_arg}` {branch_hint} "
-            f"(do NOT add a cooldown guard that rejects the initial call).{res_note}\n\n"
+            f"but `self.{ts_attr}` is never updated. Subsequent calls reuse the stale timestamp and over-refill state.\n"
+            f"{steps_block}"
         )
 
     # Case 2: Resource checked (`self.tokens >= amount`) but never deducted (`self.tokens -= amount`)
@@ -1627,16 +1662,19 @@ def build_stateful_diagnosis(
     if missing_deductions:
         res_attr, amt_arg = missing_deductions[0]
         return (
-            "CRITICAL STATEFUL INVARIANT:\n"
+            "CRITICAL STATEFUL INVARIANT (PRESERVE EXISTING REPLENISHMENT + ADD MISSING DEDUCTION):\n"
             f"{seq_block}"
+            f"{live_trace_block}"
+            f"{preserve_block}"
             f"- Bug: `self.{res_attr}` is checked against `{amt_arg}`, but `self.{res_attr}` is never decremented when `{short}` succeeds.\n"
-            f"- Required change: Deduct `self.{res_attr} -= {amt_arg}` on the success path before returning `True`.\n\n"
+            f"- Required ordered state transitions: Preserve the existing replenishment lines verbatim, "
+            f"and inside `if self.{res_attr} >= {amt_arg}:` deduct `self.{res_attr} -= {amt_arg}` before returning `True`.\n\n"
         )
 
     return ""
 
 
-def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "", diagnostic_fn_src: str = "") -> str:
+def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "", diagnostic_fn_src: str = "", cwd: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
     # Surface bounded repo_context (e.g. upstream constants) while
@@ -1651,7 +1689,7 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
         arithmetic_src, short, failure, callee_context
     )
     msg += build_stateful_diagnosis(
-        arithmetic_src, short, failure
+        arithmetic_src, short, failure, cwd=cwd, target_file=target
     )
     if goal:
         msg += (
@@ -2136,10 +2174,20 @@ def run_coding_agent() -> None:
                     continue
                 cand_source = cand_path.read_text(encoding="utf-8")
                 cand_func_src = _extract_func_source(cand_source, cand_fn)
-                cand_diag = (
-                    build_numeric_diagnosis(cand_func_src, cand_fn, init_out)
-                    or build_stateful_diagnosis(cand_func_src, cand_fn, init_out)
+                parts = []
+                num_d = build_numeric_diagnosis(cand_func_src, cand_fn, init_out)
+                if num_d:
+                    parts.append(num_d.strip())
+                state_d = build_stateful_diagnosis(
+                    cand_func_src,
+                    cand_fn,
+                    init_out,
+                    cwd=target_working_dir,
+                    target_file=cand_file,
                 )
+                if state_d:
+                    parts.append(state_d.strip())
+                cand_diag = "\n\n".join(parts)
                 if cand_diag:
                     diag_blocks.append(f"[{cand_file}::{cand_fn}]\n{cand_diag.strip()}")
             if diag_blocks:
@@ -2901,6 +2949,7 @@ def run_coding_agent() -> None:
                             ),
                             repo_context=_build_repo_context(target_working_dir, last_failure or init_out, target=target),
                             diagnostic_fn_src=(_extract_func_source(src, fn) if fnode else ""),
+                            cwd=target_working_dir,
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
@@ -2955,6 +3004,7 @@ def run_coding_agent() -> None:
                             ),
                             repo_context=_build_repo_context(target_working_dir, last_failure or init_out, target=target),
                             diagnostic_fn_src=(_extract_func_source(src, fn) if fnode else ""),
+                            cwd=target_working_dir,
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)

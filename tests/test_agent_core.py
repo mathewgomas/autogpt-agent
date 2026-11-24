@@ -1066,9 +1066,9 @@ def test_build_stateful_diagnosis_detects_missing_timestamp_cursor_update():
         ">       assert bucket.consume(2, now=2.0) is False\n"
     )
     diag = build_stateful_diagnosis(fn_src, "TokenBucket.consume", failure)
-    assert "CRITICAL STATEFUL INVARIANT:" in diag
+    assert "CRITICAL STATEFUL INVARIANT" in diag and "Existing state-replenishment lines" in diag
     assert "self.last_ts" in diag
-    assert "self.last_ts = now" in diag
+    assert "self.last_ts = max(self.last_ts, now)" in diag
     assert "self.tokens -= amount" in diag
 
 
@@ -1091,7 +1091,7 @@ def test_build_stateful_diagnosis_detects_missing_resource_deduction():
         ">       assert bucket.consume(2, now=2.0) is False\n"
     )
     diag = build_stateful_diagnosis(fn_src, "consume", failure)
-    assert "CRITICAL STATEFUL INVARIANT:" in diag
+    assert "CRITICAL STATEFUL INVARIANT" in diag and "Existing state-replenishment lines" in diag
     assert "self.tokens -= amount" in diag
 
 
@@ -1122,5 +1122,5 @@ def test_build_function_prompt_preserves_stateful_diagnosis_with_stubbed_fn_src(
         failure,
         diagnostic_fn_src=orig_src,
     )
-    assert "CRITICAL STATEFUL INVARIANT:" in prompt
-    assert "inside the `if self.tokens >= amount:` block" in prompt
+    assert "CRITICAL STATEFUL INVARIANT" in prompt and "Required ordered state transitions" in prompt
+    assert "self.last_ts = max(self.last_ts, now)" in prompt
