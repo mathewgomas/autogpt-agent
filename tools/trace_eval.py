@@ -193,8 +193,11 @@ def tracer(frame, event, arg):
         raised[key] = f"{arg[0].__name__}: {arg[1]}"
     elif event == "return":
         depth = max(0, depth - 1)
+        self_obj = frame_self.pop(key, None)
         if key in raised:
             emit(f"raised {raised.pop(key)}")
+        elif self_obj is not None:
+            emit(f"-> {fmt(arg)} [{fmt(self_obj, is_self=True)}]")
         else:
             emit(f"-> {fmt(arg)}")
     return tracer
