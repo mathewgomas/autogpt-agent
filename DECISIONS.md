@@ -108,3 +108,13 @@
 **Decisions:**
 - **Promote live object-state tracing + replenishment-line preservation into `build_stateful_diagnosis`:** Achieved the first passing run on `stateful` (`1/5` PASS, `20.0%` marginal; `1/38` cumulative, moving `stateful` from `floor` to `active`) and collapsed remaining failures onto a single trajectory (`86ed5aa8` ×4) without regressing `single_file` (100.0%), `multifile_2` (50.0%), `multifile_3` (71.1%), or `twohop` (60.7%).
 - **Next step (M6.5.1):** Compare passing trajectory `b002e99a` against failing trajectory `86ed5aa8` to eliminate the remaining difference between the 20% passing path and the 80% failing path.
+
+## 2026-11-24 — Attribution Caveat on `ENABLE_REPAIR_PLAN=0` & Roadmap Prioritization
+
+**Status:** Accepted
+
+**Context:** Commit history audit between `f8a18c9` and `8457812` confirmed that M6.3 numeric-diagnosis enhancements (`491221c`) and assertion-binding fixes (`d5cbff9`) landed concurrently with the `ENABLE_REPAIR_PLAN=0` evaluation.
+
+**Decisions:**
+- **Record `ENABLE_REPAIR_PLAN` attribution as confounded:** Claim only that numeric diagnosis improvements materially raised `multifile_2` (50.0%) and `multifile_3` (71.1%) and that `ENABLE_REPAIR_PLAN=0` remained competitive on that codebase; defer the controlled 2×2 factorial matrix (`Repair Plan × Numeric Diagnosis` on a fixed commit) to a dedicated attribution pass.
+- **Prioritize state-transition reasoning (M6.5.1):** Keep active engineering focus on lifting `stateful` (`2.6%` cumulative, `20.0%` marginal) into a discriminating pass rate.

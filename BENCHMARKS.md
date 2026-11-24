@@ -24,8 +24,10 @@
   - [qwen2.5-coder:7b](#qwen25-coder7b)
 - [Safety Validation](#safety-validation)
 - [Future Benchmark Goals](#future-benchmark-goals)
+  - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
 
 ---
+
 
 
 
@@ -333,3 +335,13 @@ Restricted Operations
 - Time-to-fix measurement
 - Model cost and latency comparison
 
+### Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)
+
+The arithmetic-only (`ENABLE_REPAIR_PLAN=0`) evaluation (`5/5` PASS on `multifile_2` and `multifile_3`) was conducted on a later commit (`8457812`) that already incorporated M6.3 numeric-diagnosis enhancements (`491221c`: decimal-rate scaling, sign-inversion detection, tax/fee arithmetic guidance) and assertion-binding fixes (`d5cbff9`). Therefore, those runs do not isolate the causal impact of `ENABLE_REPAIR_PLAN` and should be interpreted as confounded by concurrent diagnosis improvements.
+
+**Planned Future Attribution Study (2×2 Factorial Design on a Single Fixed Commit):**
+- **Config A:** `ENABLE_REPAIR_PLAN=0`, Numeric Diagnosis `ON`
+- **Config B:** `ENABLE_REPAIR_PLAN=1`, Numeric Diagnosis `ON`
+- **Config C:** `ENABLE_REPAIR_PLAN=0`, Numeric Diagnosis `OFF`
+- **Config D:** `ENABLE_REPAIR_PLAN=1`, Numeric Diagnosis `OFF`
+- Held constant: commit SHA, model (`qwen2.5-coder:3b`), seeds, timeout, and fixtures.
