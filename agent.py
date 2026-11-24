@@ -1525,9 +1525,10 @@ def build_stateful_diagnosis(
     if not params:
         return ""
 
-    # Track self.<attr> reads vs writes
+    # Track self.<attr> reads, writes, and explicit resource deductions
     read_attrs: Set[str] = set()
     written_attrs: Set[str] = set()
+    resource_deductions: Set[tuple[str, str]] = set()
     ts_cursor_pairs: List[tuple[str, str]] = []
     guarded_resources: List[tuple[str, str]] = []
 
@@ -1537,6 +1538,32 @@ def build_stateful_diagnosis(
                 read_attrs.add(node.attr)
             elif isinstance(node.ctx, (ast.Store, ast.Del)):
                 written_attrs.add(node.attr)
+        # Detect `self.<res_attr> -= <amt_param>`
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.op, ast.Sub)
+            and isinstance(node.target, ast.Attribute)
+            and isinstance(node.target.value, ast.Name)
+            and node.target.value.id == "self"
+            and isinstance(node.value, ast.Name)
+        ):
+            resource_deductions.add((node.target.attr, node.value.id))
+        # Detect `self.<res_attr> = self.<res_attr> - <amt_param>`
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Attribute)
+            and isinstance(node.targets[0].value, ast.Name)
+            and node.targets[0].value.id == "self"
+            and isinstance(node.value, ast.BinOp)
+            and isinstance(node.value.op, ast.Sub)
+            and isinstance(node.value.left, ast.Attribute)
+            and isinstance(node.value.left.value, ast.Name)
+            and node.value.left.value.id == "self"
+            and node.value.left.attr == node.targets[0].attr
+            and isinstance(node.value.right, ast.Name)
+        ):
+            resource_deductions.add((node.targets[0].attr, node.value.right.id))
         # Detect `<ts_param> - self.<ts_attr>`
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
             if (
@@ -1589,10 +1616,14 @@ def build_stateful_diagnosis(
             f"(do NOT add a cooldown guard that rejects the initial call).{res_note}\n\n"
         )
 
-    # Case 2: Resource checked (`self.tokens >= amount`) but never deducted (`self.tokens` not written)
-    unupdated_resources = [(res_attr, amt_arg) for res_attr, amt_arg in guarded_resources if res_attr not in written_attrs]
-    if unupdated_resources:
-        res_attr, amt_arg = unupdated_resources[0]
+    # Case 2: Resource checked (`self.tokens >= amount`) but never deducted (`self.tokens -= amount`)
+    missing_deductions = [
+        (res_attr, amt_arg)
+        for res_attr, amt_arg in guarded_resources
+        if (res_attr, amt_arg) not in resource_deductions
+    ]
+    if missing_deductions:
+        res_attr, amt_arg = missing_deductions[0]
         return (
             "CRITICAL STATEFUL INVARIANT:\n"
             f"{seq_block}"
