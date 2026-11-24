@@ -4,5 +4,8 @@
   "test_command": "python -m pytest -q",
   "baseline_exit_code": 1,
   "task_prompt": "Run pytest in the workspace, diagnose the failing behavior across the codebase, and fix the root cause without modifying test files.",
-  "status": "active"
+  "status": "active",
+  "oracle_fixes": [
+    "oracle/fix.patch"
+  ]
 }
