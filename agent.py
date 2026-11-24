@@ -1490,15 +1490,18 @@ def _extract_assertion_sequence(failure: str, method_short: str) -> List[str]:
     return calls
 
 
-def find_stale_cursor(fn_src: str):
+def find_stale_cursor(fn_src: str, fn_name: str = ""):
     """Return (ts_attr, ts_arg) if `<arg> - self.<attr>` is read but self.<attr> is never assigned."""
     import textwrap
     try:
         tree = ast.parse(textwrap.dedent(fn_src))
     except SyntaxError:
         return None
-    fnode = next((n for n in ast.walk(tree)
-                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    short = fn_name.rsplit(".", 1)[-1] if fn_name else ""
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    fnode = next((n for n in funcs if short and n.name == short), None) or next(
+        (n for n in funcs if n.name != "__init__"), None
+    )
     if fnode is None:
         return None
     params = {a.arg for a in fnode.args.args}
@@ -1541,7 +1544,7 @@ def apply_stale_cursor_fix(source: str, fn_name: str, ts_attr: str, ts_arg: str)
 
 def try_deterministic_stale_cursor(cwd: str, target: str, fn: str, src: str):
     """Apply the stale-cursor fix, run pytest, restore the file on failure. Returns (ok, out) or None."""
-    found = find_stale_cursor(_extract_func_source(src, fn))
+    found = find_stale_cursor(_extract_func_source(src, fn), fn)
     if not found:
         return None
     ts_attr, ts_arg = found
