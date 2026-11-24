@@ -56,3 +56,24 @@ def test_summarize_benchmark_detects_discriminating_and_floor():
     floor_rows = [{"benchmark": "hard", "outcome": "FAIL"} for _ in range(5)]
     floor = summarize_benchmark("hard", floor_rows)
     assert floor["status"] == "floor"
+
+
+def test_summarize_benchmark_separates_deterministic_fix_attribution():
+    from benchmarks.report import format_report, summarize_benchmark
+
+    records = [
+        {"model": "qwen2.5-coder:3b", "outcome": "PASS", "trajectory_hash": "aaa", "deterministic_fix": False},
+        {"model": "qwen2.5-coder:3b", "outcome": "PASS", "trajectory_hash": "bbb", "deterministic_fix": True},
+        {"model": "qwen2.5-coder:3b", "outcome": "FAIL", "trajectory_hash": "ccc", "deterministic_fix": False},
+        {"model": "qwen2.5-coder:3b", "outcome": "FAIL", "trajectory_hash": "ddd", "deterministic_fix": False},
+        {"model": "qwen2.5-coder:3b", "outcome": "FAIL", "trajectory_hash": "eee", "deterministic_fix": False},
+    ]
+    summary = summarize_benchmark("stateful", records, model="qwen2.5-coder:3b")
+    assert summary["passes"] == 2
+    assert summary["pure_model_passes"] == 1
+    assert summary["deterministic_passes"] == 1
+    assert summary["pass_rate"] == 40.0
+    assert summary["pure_model_pass_rate"] == 20.0
+    rendered = format_report(summary)
+    assert "pure-model: 1, deterministic_fix: 1" in rendered
+    assert "pure-model: 20%" in rendered

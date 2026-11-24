@@ -41,10 +41,15 @@ def summarize_benchmark(
     valid = [r for r in filtered if r.get("outcome") in VALID_OUTCOMES]
     invalid = [r for r in filtered if r.get("outcome") not in VALID_OUTCOMES]
     passes = [r for r in valid if r.get("outcome") == OUTCOME_PASS]
+    det_passes = [r for r in passes if bool(r.get("deterministic_fix"))]
+    pure_passes = [r for r in passes if not bool(r.get("deterministic_fix"))]
 
     valid_count = len(valid)
     pass_count = len(passes)
+    det_pass_count = len(det_passes)
+    pure_pass_count = len(pure_passes)
     pass_rate = round((pass_count / valid_count) * 100, 1) if valid_count else 0.0
+    pure_pass_rate = round((pure_pass_count / valid_count) * 100, 1) if valid_count else 0.0
 
     trajectories = {
         str(r["trajectory_hash"])
@@ -67,7 +72,10 @@ def summarize_benchmark(
         "valid_runs": valid_count,
         "invalid_runs": len(invalid),
         "passes": pass_count,
+        "pure_model_passes": pure_pass_count,
+        "deterministic_passes": det_pass_count,
         "pass_rate": pass_rate,
+        "pure_model_pass_rate": pure_pass_rate,
         "distinct_trajectories": len(trajectories),
         "status": status,
     }
@@ -79,8 +87,18 @@ def format_report(summary: Dict[str, Any]) -> str:
         f"Benchmark: {summary['benchmark']}",
         "",
         f"Valid runs: {summary['valid_runs']} (invalid: {summary['invalid_runs']})",
-        f"Passes: {summary['passes']}",
-        f"Pass rate: {summary['pass_rate']:g}%",
+        f"Passes: {summary['passes']}"
+        + (
+            f" (pure-model: {summary['pure_model_passes']}, deterministic_fix: {summary['deterministic_passes']})"
+            if summary.get("deterministic_passes", 0) > 0
+            else ""
+        ),
+        f"Pass rate: {summary['pass_rate']:g}%"
+        + (
+            f" (pure-model: {summary['pure_model_pass_rate']:g}%)"
+            if summary.get("deterministic_passes", 0) > 0
+            else ""
+        ),
         "",
         f"Distinct trajectories: {summary['distinct_trajectories']}",
         "",
