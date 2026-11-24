@@ -138,3 +138,12 @@
 **Decisions:**
 - **Re-indent mid-method `patch_file` continuation lines (`tools/file_tools.py`):** Eliminated `86ed5aa8` indentation rejections and raised pure-model `stateful` passes to `6/60` (`10.0%`).
 - **Keep deterministic AST recovery (`ENABLE_STATEFUL_AUTOFIX`) gated and attributed:** Tag `"deterministic_fix": true` in `run.json` and report `pure-model` vs. `deterministic_fix` pass rates separately in `benchmarks/report.py` (`11.7%` total, `10.0%` pure-model, promoting `stateful` to `discriminating`).
+
+## 2026-11-24 — Post-Edit `pytest` Recovery Against Baseline Source (`ENABLE_STATEFUL_AUTOFIX=1`, M6.6.1)
+
+**Status:** Accepted (`ENABLE_STATEFUL_AUTOFIX=0` default; `ENABLE_STATEFUL_AUTOFIX=1` opt-in recovery)
+
+**Context:** In M6.6, `reindent_replacement` allowed Turn 1 `patch_file` edits to succeed syntactically even when the model dropped `self.tokens -= amount` (`f01f38b2`), bypassing `edit_rejected` so `try_deterministic_stale_cursor` did not fire.
+
+**Decisions:**
+- **Snapshot `baseline_sources` during repair bootstrap and check `try_deterministic_stale_cursor` on post-edit `pytest` failure when `ENABLE_STATEFUL_AUTOFIX=1`:** Achieved `5/5` (`100.0%`) marginal passes across seeds `1..5` (lifting cumulative `stateful` to `18.5%`, `12/65`), while keeping `ENABLE_STATEFUL_AUTOFIX=0` as default and tagging every recovery run with `"deterministic_fix": true` in `run.json` and `benchmarks/report.py`.

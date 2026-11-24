@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.6.1 Post-Edit `pytest` Recovery Against Baseline Source](#m661-post-edit-pytest-recovery-against-baseline-source)
 - [M6.6 Indentation-Aware `patch_file` & Gated Stale-Cursor Recovery](#m66-indentation-aware-patchfile--gated-stale-cursor-recovery)
 - [M6.5.1 Stateful Token-Cap & Prompt-Preservation Evaluation](#m651-stateful-token-cap--prompt-preservation-evaluation)
 - [M6.5 Live State-Transition Execution Trace Evaluation](#m65-live-state-transition-execution-trace-evaluation)
@@ -29,6 +30,7 @@
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
 
 ---
+
 
 
 
@@ -110,6 +112,22 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.6.1 Post-Edit `pytest` Recovery Against Baseline Source
+
+Archived in `benchlogs/m6.6.1_post_edit_autofix.txt` (`qwen2.5-coder:3b`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, `215/215` unit tests passing):
+
+**Change Evaluated:**
+- Snapshotted pre-edit implementation files (`baseline_sources`) during repair bootstrap and triggered `try_deterministic_stale_cursor` against `baseline_sources[target]` when `ENABLE_STATEFUL_AUTOFIX=1` and post-edit `pytest` still fails (recovering cases like `f01f38b2` where a model patch passed syntax checks without triggering `edit_rejected`).
+
+| Configuration | Marginal Sweep (Seeds 1–5) | Cumulative `stateful` Pass Rate | Attribution Breakdown | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `ENABLE_STATEFUL_AUTOFIX=0` (default) | 1/5 (20.0% pure-model) | 9.2% (6/65) | `pure-model: 6` | Pure Model |
+| `ENABLE_STATEFUL_AUTOFIX=1` (opt-in recovery) | **5/5 (100.0%)** | **18.5% (12/65)** | `pure-model: 6 (9.2%)`, `deterministic_fix: 6` | **Discriminating** |
+
+**Outcome:** Eliminated the remaining post-edit `pytest` failure loophole (`5/5` marginal pass rate under `ENABLE_STATEFUL_AUTOFIX=1`), raising cumulative `stateful` pass rate to **18.5%** (`12/65`) while preserving clean attribution between pure-model passes (`6`) and deterministic stale-cursor recoveries (`6`).
 
 ---
 
