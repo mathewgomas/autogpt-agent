@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.4 Stateful Trace & Rewrite-Preservation Checkpoint](#m64-stateful-trace--rewrite-preservation-checkpoint)
 - [M6.3 Stateful Diagnosis Evaluation](#m63-stateful-diagnosis-evaluation)
 - [M6.3 Numeric Diagnosis Evaluation](#m63-numeric-diagnosis-evaluation)
 - [M6.2 Prompt Attribution Study](#m62-prompt-attribution-study)
@@ -24,6 +25,7 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
 
 ---
+
 
 
 
@@ -100,6 +102,24 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.4 Stateful Trace & Rewrite-Preservation Checkpoint
+
+Archived in `benchlogs/m6_4_final_snapshot.txt` (`qwen2.5-coder:3b`, `ENABLE_REPAIR_PLAN=0`, `209/209` unit tests passing):
+
+| Benchmark | Pass Rate | Valid Runs | Distinct Trajectories | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `single_file` | **100.0%** | 25 | 1 | Ceiling |
+| `multifile_2` | **50.0%** | 54 | 21 | Discriminating |
+| `multifile_3` | **71.1%** | 45 | 19 | Discriminating |
+| `twohop` | **60.7%** | 28 | 5 | Discriminating |
+| `stateful` | **0.0%** | 28 | 6 (`929e2b8a` ×13) | Floor |
+
+**Key Diagnostic Finding:**
+- Stateful diagnosis successfully shifted the dominant trajectory (`929e2b8a`, 13 runs) away from cooldown hallucinations toward preserving `self.tokens -= amount` and adding `self.last_ts = now`, but `qwen2.5-coder:3b` overfits to the newly injected invariants and drops the pre-existing replenishment and capacity clamping (`elapsed = max(0.0, now - self.last_ts)` and `self.tokens = min(float(self.capacity), ...)`).
+- **M6.5 Direction:** Instead of adding another heuristic detector, execute the failing stateful call sequence against the live class (`TokenBucket` / stateful object) to render a concrete step-by-step state-transition trace (pre-state → replenishment → post-state per call) analogous to how arithmetic bound-input tracing unlocked `multifile_2` and `multifile_3`.
 
 ---
 

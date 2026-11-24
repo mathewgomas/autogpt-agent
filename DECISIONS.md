@@ -88,3 +88,13 @@
 - Stateful diagnosis (`build_stateful_diagnosis` + `diagnostic_fn_src` fallback propagation) was prototyped and evaluated across 23 valid runs (`6` distinct trajectories, `0/5` on post-`25fd0c3` with `929e2b8a` ×4 and `04ce543a` ×1).
 - The `stateful` benchmark remained at `0%` pass rate with zero regression on previously calibrated benchmarks.
 - **M6.4 Direction:** Halt additional generic heuristics and inspect the `929e2b8a` and `04ce543a` diagnostic archives against the oracle patch to characterize why every trajectory drops or inverts the consume/timestamp invariants.
+
+## 2026-11-24 — M6.4 Checkpoint & M6.5 State-Transition Execution Trace Direction
+
+**Status:** Accepted (`ENABLE_REPAIR_PLAN=0`, `209/209` unit tests passing)
+
+**Context:** Across 28 valid runs on `stateful`, trajectory `929e2b8a` (13 runs) demonstrated that `qwen2.5-coder:3b` follows `build_stateful_diagnosis` for token deduction and timestamp updates (`self.tokens -= amount`, `self.last_ts = now`) while dropping the pre-existing replenishment and capacity-clamping lines (`elapsed` and `self.tokens = min(...)`). Meanwhile, `single_file` (100.0%), `multifile_2` (50.0%), `multifile_3` (71.1%), and `twohop` (60.7%) remain healthy.
+
+**Decisions:**
+- **Freeze heuristic rules at M6.4:** Do not add further regex/AST heuristic patches for `stateful`.
+- **Target concrete state-transition execution tracing in M6.5:** Instrument the failing stateful test sequence by executing the sequential calls on the live object and printing exact per-step attribute state (`before` → `after` vs. expected outcome) so the model sees why replenishment, capping, deduction, and clock advancement must all execute together.
