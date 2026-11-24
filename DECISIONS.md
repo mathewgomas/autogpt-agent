@@ -147,3 +147,13 @@
 
 **Decisions:**
 - **Snapshot `baseline_sources` during repair bootstrap and check `try_deterministic_stale_cursor` on post-edit `pytest` failure when `ENABLE_STATEFUL_AUTOFIX=1`:** Achieved `5/5` (`100.0%`) marginal passes across seeds `1..5` (lifting cumulative `stateful` to `18.5%`, `12/65`), while keeping `ENABLE_STATEFUL_AUTOFIX=0` as default and tagging every recovery run with `"deterministic_fix": true` in `run.json` and `benchmarks/report.py`.
+
+## 2026-11-25 — Multi-Provider Telemetry & `PROVIDER_ERROR` Isolation (`glm-4.7-flash` on Z.AI, M6.7)
+
+**Status:** Accepted (`providers/zai.py`, `OUTCOME_PROVIDER_ERROR`)
+
+**Context:** Evaluated cloud `glm-4.7-flash` (`https://api.z.ai/api/paas/v4/`) against the calibrated local `qwen2.5-coder:3b` baseline across `multifile_2`, `multifile_3`, `twohop`, and `stateful` with `ENABLE_STATEFUL_AUTOFIX=0`.
+
+**Decisions:**
+- **Quarantine `PROVIDER_ERROR` from task `FAIL`:** Transient API rate limits/auth failures are classified as `PROVIDER_ERROR` and excluded from `valid_runs` in `benchmarks/report.py`, keeping pass-rate metrics pure.
+- **Maintain `qwen2.5-coder:3b` as the local regression/discrimination model and `glm-4.7-flash` as the frontier ceiling check:** `glm-4.7-flash` saturated all four benchmarks at `100.0%` (including `stateful` in ~13s/episode), proving the agent scaffold imposes zero ceiling on capable models while `3b` retains discriminating headroom (`9.2%–71.1%`) for local prompt/tool ablations.

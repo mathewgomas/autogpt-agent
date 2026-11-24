@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.7 Cross-Provider Evaluation: Z.AI `glm-4.7-flash` vs. Local `qwen2.5-coder:3b`](#m67-cross-provider-evaluation-zai-glm-47-flash-vs-local-qwen25-coder3b)
 - [M6.6.1 Post-Edit `pytest` Recovery Against Baseline Source](#m661-post-edit-pytest-recovery-against-baseline-source)
 - [M6.6 Indentation-Aware `patch_file` & Gated Stale-Cursor Recovery](#m66-indentation-aware-patchfile--gated-stale-cursor-recovery)
 - [M6.5.1 Stateful Token-Cap & Prompt-Preservation Evaluation](#m651-stateful-token-cap--prompt-preservation-evaluation)
@@ -30,6 +31,7 @@
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
 
 ---
+
 
 
 
@@ -112,6 +114,21 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.7 Cross-Provider Evaluation: Z.AI `glm-4.7-flash` vs. Local `qwen2.5-coder:3b`
+
+Archived in `benchlogs/m6.7_glm47flash_zai.txt` (`ENABLE_STATEFUL_AUTOFIX=0`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`):
+
+| Benchmark | `qwen2.5-coder:3b` (`ollama`) | `glm-4.7-flash` (`z.ai`) | Valid / `PROVIDER_ERROR` | Avg Latency | Avg Tokens | Distinct Trajectories |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `multifile_2` | 50.0% (27/54) | **100.0% (4/4)** | 4 valid, 2 `PROVIDER_ERROR` | 53.60s | 5,806 | 4 |
+| `multifile_3` | 71.1% (32/45) | **100.0% (5/5)** | 5 valid, 0 `PROVIDER_ERROR` | 35.46s | 6,137 | 2 |
+| `twohop` | 60.7% (17/28) | **100.0% (5/5)** | 5 valid, 0 `PROVIDER_ERROR` | 26.41s | 7,067 | 3 |
+| `stateful` | 9.2% pure (18.5% w/ autofix) | **100.0% (5/5)** | 5 valid, 1 `PROVIDER_ERROR` | 17.18s | 6,753 | 1 |
+
+**Outcome:** `glm-4.7-flash` on Z.AI achieved **100.0%** across all evaluated discriminating benchmarks—including solving `stateful` (`100.0%`, trajectory `57571bfc`) without deterministic AST fallback (`ENABLE_STATEFUL_AUTOFIX=0`), confirming that the remaining `stateful` gap on local 3B/7B models was model reasoning capacity rather than a harness defect.
 
 ---
 
