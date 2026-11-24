@@ -52,12 +52,62 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
             "Include the enclosing `def ...:` function header in `target_block` and `replacement_block` to make it unique."
         )
     header = target_block.strip()
-    if re.match(r"(async\s+)?def\s", header) and header.endswith(":"):
-        return (
-            f"Rejected patch: target_block in '{path}' is only a function header, "
-            "so the old body would remain. Include the entire function (header and "
-            "body) in target_block and replacement_block."
-        )
+    if re.match(r"(async\s+)?def\s", header) and header.endswith(":") and "\n" not in header:
+        import ast as _ast
+        import textwrap as _textwrap
+
+        m_fn = re.match(r"(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", header)
+        expanded = False
+        if m_fn:
+            fn_name = m_fn.group(1)
+            dedented_rep = _textwrap.dedent(replacement_block).strip()
+            try:
+                rep_tree = _ast.parse(dedented_rep)
+            except SyntaxError:
+                rep_tree = None
+            if (
+                rep_tree is not None
+                and len(rep_tree.body) == 1
+                and isinstance(rep_tree.body[0], (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                and rep_tree.body[0].name == fn_name
+                and not (
+                    len(rep_tree.body[0].body) == 1
+                    and isinstance(rep_tree.body[0].body[0], _ast.Expr)
+                    and isinstance(rep_tree.body[0].body[0].value, _ast.Constant)
+                    and rep_tree.body[0].body[0].value.value is Ellipsis
+                )
+            ):
+                try:
+                    file_tree = _ast.parse(content)
+                except SyntaxError:
+                    file_tree = None
+                if file_tree is not None:
+                    lines = content.splitlines(keepends=True)
+                    start_offset = content.index(target_block)
+                    target_lineno = content[:start_offset].count("\n") + 1
+                    for node in _ast.walk(file_tree):
+                        if (
+                            isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                            and node.name == fn_name
+                            and node.lineno == target_lineno
+                            and getattr(node, "end_lineno", None)
+                        ):
+                            orig_slice = "".join(lines[node.lineno - 1 : node.end_lineno])
+                            orig_first = lines[node.lineno - 1]
+                            indent = orig_first[: len(orig_first) - len(orig_first.lstrip(" \t"))]
+                            reindented_rep = _textwrap.indent(dedented_rep, indent)
+                            if orig_slice.endswith("\n") and not reindented_rep.endswith("\n"):
+                                reindented_rep += "\n"
+                            target_block = orig_slice
+                            replacement_block = reindented_rep
+                            expanded = True
+                            break
+        if not expanded:
+            return (
+                f"Rejected patch: target_block in '{path}' is only a function header, "
+                "so the old body would remain. Include the entire function (header and "
+                "body) in target_block and replacement_block."
+            )
     patched = content.replace(target_block, replacement_block, 1)
     if patched == content:
         return (
