@@ -1,8 +1,8 @@
 diff --git a/limiter.py b/limiter.py
-index 602d0ec..12c0d84 100644
+index 602d0ec..933be88 100644
 --- a/limiter.py
 +++ b/limiter.py
-@@ -24,8 +24,9 @@ class TenantLimiter:
+@@ -24,10 +24,11 @@ class TenantLimiter:
          if cost <= 0:
              raise ValueError("cost must be positive")
          rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=float(self.capacity))
@@ -12,8 +12,11 @@ index 602d0ec..12c0d84 100644
 +        rec.tokens = min(float(self.capacity), rec.tokens + elapsed * self.refill_per_sec)
 +        rec.last_ts = max(rec.last_ts, float(now))
          if rec.tokens < cost:
-             self.store.save(tenant_id, rec, now=now)
+-            self.store.save(tenant_id, rec, now=now)
++            self.store.save(tenant_id, rec, now=None)
              return False
+         rec.tokens -= cost
+         self.store.save(tenant_id, rec, now=now)
 @@ -35,5 +36,5 @@ class TenantLimiter:
  
      def remaining(self, tenant_id: str, now: float) -> float:
