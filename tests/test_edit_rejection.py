@@ -60,3 +60,33 @@ def test_rejection_guidance_carries_real_patch_error():
 def test_rejection_guidance_handles_missing_error():
     msg = describe_edit_rejection("write_file", "")
     assert "write_file" in msg and "no error text" in msg
+
+
+def test_reindent_replacement_preserves_method_indentation(tmp_path):
+    src = (
+        "class TokenBucket:\n"
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        if self.tokens >= amount:\n"
+        "            self.tokens -= amount\n"
+        "            return True\n"
+        "        return False\n"
+    )
+    p = tmp_path / "rate_limiter.py"
+    p.write_text(src, encoding="utf-8")
+    out = patch_file(
+        str(p),
+        "elapsed = max(0.0, now - self.last_ts)",
+        "elapsed = max(0.0, now - self.last_ts)\nself.last_ts = max(self.last_ts, now)",
+    )
+    assert out == f"Successfully patched '{p}'"
+    assert "        self.last_ts = max(self.last_ts, now)\n" in p.read_text(encoding="utf-8")
+
+
+def test_not_found_target_block_reports_sibling_test_file(tmp_path):
+    impl = tmp_path / "rate_limiter.py"
+    impl.write_text("class TokenBucket:\n    pass\n", encoding="utf-8")
+    test_f = tmp_path / "test_rate_limiter.py"
+    test_f.write_text("def test_bucket():\n    assert True\n", encoding="utf-8")
+    out = patch_file(str(impl), "def test_bucket():", "def test_bucket():\n    pass")
+    assert "That block is from test_rate_limiter.py; copy it from" in out

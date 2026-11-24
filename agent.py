@@ -1490,6 +1490,72 @@ def _extract_assertion_sequence(failure: str, method_short: str) -> List[str]:
     return calls
 
 
+def find_stale_cursor(fn_src: str):
+    """Return (ts_attr, ts_arg) if `<arg> - self.<attr>` is read but self.<attr> is never assigned."""
+    import textwrap
+    try:
+        tree = ast.parse(textwrap.dedent(fn_src))
+    except SyntaxError:
+        return None
+    fnode = next((n for n in ast.walk(tree)
+                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    if fnode is None:
+        return None
+    params = {a.arg for a in fnode.args.args}
+    written, pairs = set(), []
+    for n in ast.walk(fnode):
+        if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for t in targets:
+                if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                    written.add(t.attr)
+        if (isinstance(n, ast.BinOp) and isinstance(n.op, ast.Sub)
+                and isinstance(n.left, ast.Name) and n.left.id in params
+                and isinstance(n.right, ast.Attribute)
+                and isinstance(n.right.value, ast.Name) and n.right.value.id == "self"):
+            pairs.append((n.right.attr, n.left.id))
+    stale = [(a, p) for a, p in pairs if a not in written]
+    return stale[0] if stale else None
+
+
+def apply_stale_cursor_fix(source: str, fn_name: str, ts_attr: str, ts_arg: str) -> Optional[str]:
+    """Insert `self.<ts_attr> = max(self.<ts_attr>, <ts_arg>)` right after the elapsed computation."""
+    new_stmt = f"self.{ts_attr} = max(self.{ts_attr}, {ts_arg})"
+    if new_stmt in source:
+        return None
+    tree = ast.parse(source)
+    lines = source.splitlines(keepends=True)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == fn_name:
+            for stmt in node.body:
+                seg = "".join(lines[stmt.lineno - 1 : stmt.end_lineno])
+                if f"{ts_arg} - self.{ts_attr}" in seg:
+                    first = lines[stmt.lineno - 1]
+                    indent = first[: len(first) - len(first.lstrip(" \t"))]
+                    lines.insert(stmt.end_lineno, f"{indent}{new_stmt}\n")
+                    out = "".join(lines)
+                    ast.parse(out)
+                    return out
+    return None
+
+
+def try_deterministic_stale_cursor(cwd: str, target: str, fn: str, src: str):
+    """Apply the stale-cursor fix, run pytest, restore the file on failure. Returns (ok, out) or None."""
+    found = find_stale_cursor(_extract_func_source(src, fn))
+    if not found:
+        return None
+    ts_attr, ts_arg = found
+    fixed = apply_stale_cursor_fix(src, fn.rsplit(".", 1)[-1], ts_attr, ts_arg)
+    if not fixed:
+        return None
+    path = Path(cwd) / target
+    path.write_text(fixed, encoding="utf-8")
+    ok, out = run_pytest(cwd)
+    if not ok:
+        path.write_text(src, encoding="utf-8")
+    return ok, out
+
+
 def build_stateful_diagnosis(
     fn_src: str,
     fn_name: str,
@@ -2272,6 +2338,8 @@ def run_coding_agent() -> None:
     no_tool_response_streak = 0
     read_only_task = any(k in user_goal.lower() for k in ("search_text", "detect_test_command", "repository_summary", "find all", "search ", "locate ", "explain", "summarize", "do not modify", "report failures only"))
     requires_test_pass = (not read_only_task) and ((not any(user_goal.lower().strip().startswith(p) for p in ("find ", "search ", "locate ", "where ", "list ", "explain ", "summarize "))) and (any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))))
+    deterministic_tried = False
+    deterministic_fix = False
     max_turns = 30
 
     try:
@@ -2915,6 +2983,20 @@ def run_coding_agent() -> None:
                     if not target:
                         target, fn = cands[0], ""
                     src = (Path(target_working_dir) / target).read_text(encoding="utf-8")
+                    if fn and not deterministic_tried and os.getenv("ENABLE_STATEFUL_AUTOFIX", "0") == "1":
+                        deterministic_tried = True
+                        res = try_deterministic_stale_cursor(target_working_dir, target, fn, src)
+                        if res and res[0]:
+                            deterministic_fix = True
+                            files_modified = True
+                            files_modified_set.add(target)
+                            tests_verified = True
+                            last_pytest_exit_code = 0
+                            needs_test_verification = False
+                            console.print("[bold green]✓ Deterministic stale-cursor fix applied; pytest passed.[/bold green]")
+                            break
+                        elif res:
+                            last_failure = res[1]
                     fnode = find_func(src, fn) if fn else None
                     fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
                     diag_msg = (

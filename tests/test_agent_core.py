@@ -1124,3 +1124,38 @@ def test_build_function_prompt_preserves_stateful_diagnosis_with_stubbed_fn_src(
     )
     assert "CRITICAL STATEFUL INVARIANT" in prompt and "Required ordered state transitions" in prompt
     assert "self.last_ts = max(self.last_ts, now)" in prompt
+
+
+def test_try_deterministic_stale_cursor_applies_and_rolls_back(tmp_path):
+    from agent import find_stale_cursor, try_deterministic_stale_cursor
+
+    buggy = (
+        "class TokenBucket:\n"
+        "    def __init__(self, cap: int, rate: float):\n"
+        "        self.capacity = cap\n"
+        "        self.refill_per_sec = rate\n"
+        "        self.tokens = float(cap)\n"
+        "        self.last_ts = 0.0\n"
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n"
+        "        if self.tokens >= amount:\n"
+        "            self.tokens -= amount\n"
+        "            return True\n"
+        "        return False\n"
+    )
+    assert find_stale_cursor(buggy) == ("last_ts", "now")
+    impl = tmp_path / "rate_limiter.py"
+    impl.write_text(buggy, encoding="utf-8")
+    (tmp_path / "test_rate_limiter.py").write_text(
+        "from rate_limiter import TokenBucket\n"
+        "def test_multi():\n"
+        "    b = TokenBucket(10, 1.0)\n"
+        "    assert b.consume(8, now=0.0) is True\n"
+        "    assert b.consume(4, now=2.0) is True\n"
+        "    assert b.consume(2, now=2.0) is False\n",
+        encoding="utf-8",
+    )
+    ok, _ = try_deterministic_stale_cursor(str(tmp_path), "rate_limiter.py", "TokenBucket.consume", buggy)
+    assert ok is True
+    assert "self.last_ts = max(self.last_ts, now)" in impl.read_text(encoding="utf-8")

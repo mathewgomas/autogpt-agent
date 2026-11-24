@@ -29,6 +29,26 @@ def read_file(path: str) -> str:
         return f"Error: '{path}' is a directory, not a file."
     return target.read_text(encoding="utf-8")
 
+def reindent_replacement(content: str, start: int, target_block: str, replacement_block: str) -> str:
+    """Re-indent continuation lines when target_block starts at a line's indent."""
+    line_start = content.rfind("\n", 0, start) + 1
+    prefix = content[line_start:start]
+    if prefix.strip():  # match begins mid-statement; leave alone
+        return replacement_block
+    lead = target_block[: len(target_block) - len(target_block.lstrip(" \t"))]
+    indent = prefix + lead
+    lines = replacement_block.split("\n")
+    rest = [l for l in lines[1:] if l.strip()]
+    if not rest:
+        return replacement_block
+    min_rest = min(len(l) - len(l.lstrip(" \t")) for l in rest)
+    shift = len(indent) - min_rest
+    if shift <= 0:  # already absolute
+        return replacement_block
+    pad = " " * shift
+    return "\n".join([lines[0]] + [(pad + l) if l.strip() else l for l in lines[1:]])
+
+
 def patch_file(path: str, target_block: str, replacement_block: str) -> str:
     target = Path(path)
     if not target.exists():
@@ -45,7 +65,15 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
             "Copy an exact block from the implementation file with read_file."
         )
     if target_block not in content:
-        return f"Error: target_block not found in '{path}'. Check exact lines with read_file first."
+        hint = ""
+        for p in sorted(target.parent.glob("test_*.py")):
+            try:
+                if target_block in p.read_text(encoding="utf-8"):
+                    hint = f" That block is from {p.name}; copy it from '{path}' instead."
+                    break
+            except OSError:
+                continue
+        return f"Error: target_block not found in '{path}'.{hint} Check exact lines with read_file first."
     if content.count(target_block) > 1:
         return (
             f"Error: target_block matches {content.count(target_block)} locations in '{path}'. "
@@ -108,6 +136,8 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
                 "so the old body would remain. Include the entire function (header and "
                 "body) in target_block and replacement_block."
             )
+    start = content.index(target_block)
+    replacement_block = reindent_replacement(content, start, target_block, replacement_block)
     patched = content.replace(target_block, replacement_block, 1)
     if patched == content:
         return (

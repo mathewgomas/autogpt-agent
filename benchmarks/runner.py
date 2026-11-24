@@ -349,6 +349,7 @@ def run_benchmark(
         "duration_s": duration_s,
         "goal_hash": goal_hash(task_prompt),
         "config": config_snapshot(),
+        "deterministic_fix": "Deterministic stale-cursor fix applied" in str(agent_res.get("stdout") or ""),
     }
     try:
         _persist_diagnostics(
