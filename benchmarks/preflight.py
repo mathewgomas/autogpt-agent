@@ -70,8 +70,16 @@ def check_model(
     base_url: str = "http://127.0.0.1:11434",
     opener: Callable[..., Any] = urllib.request.urlopen,
 ) -> Dict[str, Any]:
-    """Verify the requested Ollama model is pulled locally."""
+    """Verify the requested Ollama model is pulled locally (or ZAI_API_KEY is set for Z.AI models)."""
     target_model = (model or os.environ.get("MODEL") or "qwen2.5-coder:3b").strip()
+    if target_model.lower().startswith("glm-") or os.environ.get("LLM_PROVIDER", "").strip().lower() in ("z.ai", "zai"):
+        if not os.environ.get("ZAI_API_KEY", "").strip():
+            return {
+                "ok": False,
+                "cause": "missing_zai_api_key",
+                "fix": "Export ZAI_API_KEY before running Z.AI models (e.g. export ZAI_API_KEY=...)",
+            }
+        return {"ok": True, "message": f"Z.AI model '{target_model}' configured via ZAI_API_KEY"}
     ollama_res = check_ollama(base_url=base_url, opener=opener)
     if not ollama_res["ok"]:
         return ollama_res

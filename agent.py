@@ -19,6 +19,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 
 from config import CODER_MODEL, ENABLE_DEEP_REVIEW, FAST_MODEL, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, REVIEW_MODEL
+from providers.zai import EpisodeTracker, call_glm_turn, resolve_provider_config
 from llm import apply_seed_options, coder_llm, planner_llm, review_llm
 from planner import plan_tasks
 from memory.memory import load_recent_memories, save_memory
@@ -2094,7 +2095,22 @@ def run_coding_agent() -> None:
     os.chdir(target_working_dir)
     console.print(f"[dim]Switched active workspace to: {Path.cwd()}[/dim]")
 
-    client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=float(os.getenv("LLM_TIMEOUT", "180.0")), max_retries=1)
+    provider_cfg = resolve_provider_config(
+        CODER_MODEL,
+        default_base_url=LLM_BASE_URL,
+        default_api_key=LLM_API_KEY,
+    )
+    episode_tracker = EpisodeTracker(
+        provider=provider_cfg["provider"],
+        model=provider_cfg["model"],
+        endpoint=provider_cfg["endpoint"],
+    )
+    client = OpenAI(
+        base_url=provider_cfg["endpoint"],
+        api_key=provider_cfg["api_key"] or "missing-api-key",
+        timeout=float(os.getenv("LLM_TIMEOUT", "180.0")),
+        max_retries=1,
+    )
 
     recent_memories = []  # Disabled memory injection: recent_memories = load_recent_memories(limit=5)
     memory_context = "\n".join(f"- {m.get('entry', '')}" for m in recent_memories) if recent_memories else "None"
@@ -2375,15 +2391,24 @@ def run_coding_agent() -> None:
                     else:
                         req_kwargs["tools"] = TOOL_DEFINITIONS
                     req_kwargs["tool_choice"] = "auto"
-                req_kwargs = apply_seed_options(
-                    req_kwargs, attempt=rejection_streak + rewrite_rejection_streak
+                if provider_cfg["provider"] == "ollama":
+                    req_kwargs = apply_seed_options(
+                        req_kwargs, attempt=rejection_streak + rewrite_rejection_streak
+                    )
+                turn_res = call_glm_turn(
+                    client,
+                    req_kwargs,
+                    provider=provider_cfg["provider"],
+                    tracker=episode_tracker,
                 )
-                response = client.chat.completions.create(**req_kwargs)
+                response = turn_res.response
+                episode_tracker.save()
             except (APITimeoutError, APIConnectionError, APIError) as exc:
+                episode_tracker.save()
                 empty_streak += 1
-                console.print(f"[bold yellow]⚠ Ollama runner error ({empty_streak}/3): {exc}[/bold yellow]")
+                console.print(f"[bold yellow]⚠ {provider_cfg['provider']} runner error ({empty_streak}/3): {exc}[/bold yellow]")
                 if empty_streak >= 3:
-                    console.print("[bold red]✗ Ollama failed 3 consecutive times; aborting.[/bold red]")
+                    console.print(f"[bold red]✗ {provider_cfg['provider']} failed 3 consecutive times; aborting.[/bold red]")
                     break
                 if not rewrite_requested and requires_test_pass and not files_modified:
                     cands = [
