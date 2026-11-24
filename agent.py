@@ -1603,16 +1603,18 @@ def build_stateful_diagnosis(
     stale_cursors = [(ts_arg, attr) for ts_arg, attr in ts_cursor_pairs if attr not in written_attrs]
     if stale_cursors:
         ts_arg, ts_attr = stale_cursors[0]
+        branch_hint = f"inside the success branch right before `return True`"
         res_note = ""
         if guarded_resources:
             res_attr, amt_arg = guarded_resources[0]
-            res_note = f" Keep the existing `self.{res_attr} -= {amt_arg}` deduction intact when returning `True`."
+            branch_hint = f"inside the `if self.{res_attr} >= {amt_arg}:` block right alongside `self.{res_attr} -= {amt_arg}` and before `return True` (NOT after the `if` block)"
+            res_note = f" Keep `self.{res_attr} -= {amt_arg}` intact."
         return (
             "CRITICAL STATEFUL INVARIANT:\n"
             f"{seq_block}"
             f"- Bug: `self.{ts_attr}` is read in `{ts_arg} - self.{ts_attr}` to compute elapsed time, "
             f"but `self.{ts_attr}` is never updated when `{short}` succeeds. Subsequent calls reuse the stale timestamp and over-refill state.\n"
-            f"- Required change: Set `self.{ts_attr} = {ts_arg}` on the success path before returning `True` "
+            f"- Required change: Add `self.{ts_attr} = {ts_arg}` {branch_hint} "
             f"(do NOT add a cooldown guard that rejects the initial call).{res_note}\n\n"
         )
 
@@ -2898,6 +2900,7 @@ def run_coding_agent() -> None:
                                 else ""
                             ),
                             repo_context=_build_repo_context(target_working_dir, last_failure or init_out, target=target),
+                            diagnostic_fn_src=(_extract_func_source(src, fn) if fnode else ""),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)
@@ -2951,6 +2954,7 @@ def run_coding_agent() -> None:
                                 else ""
                             ),
                             repo_context=_build_repo_context(target_working_dir, last_failure or init_out, target=target),
+                            diagnostic_fn_src=(_extract_func_source(src, fn) if fnode else ""),
                         )
                         if fn
                         else build_rewrite_prompt(target, src, last_failure or init_out, goal=user_goal)

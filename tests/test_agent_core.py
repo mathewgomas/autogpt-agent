@@ -1093,3 +1093,34 @@ def test_build_stateful_diagnosis_detects_missing_resource_deduction():
     diag = build_stateful_diagnosis(fn_src, "consume", failure)
     assert "CRITICAL STATEFUL INVARIANT:" in diag
     assert "self.tokens -= amount" in diag
+
+
+def test_build_function_prompt_preserves_stateful_diagnosis_with_stubbed_fn_src():
+    from agent import build_function_prompt
+
+    stub_src = "def consume(self, amount: int, now: float) -> bool:\n    ...\n"
+    orig_src = (
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n"
+        "        if self.tokens >= amount:\n"
+        "            self.tokens -= amount\n"
+        "            return True\n"
+        "        return False\n"
+    )
+    failure = (
+        "    def test_token_bucket_multi_call_refill():\n"
+        "        assert bucket.consume(8, now=0.0) is True\n"
+        "        assert bucket.consume(4, now=2.0) is True\n"
+        ">       assert bucket.consume(2, now=2.0) is False\n"
+    )
+    prompt = build_function_prompt(
+        "rate_limiter.py",
+        "consume",
+        stub_src,
+        "",
+        failure,
+        diagnostic_fn_src=orig_src,
+    )
+    assert "CRITICAL STATEFUL INVARIANT:" in prompt
+    assert "inside the `if self.tokens >= amount:` block" in prompt
