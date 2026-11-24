@@ -65,3 +65,16 @@
 **Consequences:**
 - Modular numeric diagnosis and multi-target bootstrap diagnosis remain enabled by default alongside `ENABLE_REPAIR_PLAN=0`.
 - Remaining `multifile_3` variance (`1/5` marginal failure) and the uncalibrated `stateful` fixture (`0/3` valid runs) provide clear, isolated targets for M6.4 / M7.
+
+## 2026-11-24 — Stateful Diagnosis Evaluation & Floor Benchmark Calibration (M6.3)
+
+**Status:** Experimental / Non-regressing (`ENABLE_REPAIR_PLAN=0`)
+
+**Context:** Evaluated `build_stateful_diagnosis(...)` (detecting stale timestamp cursors and missing resource deductions across sequential failing assertions) across 5 additional `stateful` seeds (`18` cumulative valid runs) plus regression runs on `multifile_2`, `multifile_3`, `twohop`, and `single_file`.
+
+**Decisions:**
+- **Keep `build_stateful_diagnosis` non-regressing in codebase, treat as experimental:** Existing calibrated benchmarks remained healthy (`multifile_2` 49.1%, `multifile_3` 70.5%, `twohop` 63.0%, `single_file` 100.0%), while `stateful` remained at `0/18` (`0.0%`, `4` distinct trajectories).
+- **Classify `stateful` as a confirmed floor benchmark:** Halt heuristic expansion until recent `stateful` diagnostic bundles (`final_diff.patch`, `post_test.stdout.txt`, and `agent.stdout.txt`) are inspected to see why all 4 trajectories still drop or invert the consume/timestamp invariants.
+
+**Consequences:**
+- Benchmark portfolio now cleanly separates four capability axes: `single_file` (100%, ceiling), `multifile_2` (49.1%, percentage reasoning), `multifile_3` (70.5%, numeric/dependency reasoning), `twohop` (63.0%, cross-file target selection), and `stateful` (0.0%, floor state-transition reasoning).

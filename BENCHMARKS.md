@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.3 Stateful Diagnosis Evaluation](#m63-stateful-diagnosis-evaluation)
 - [M6.3 Numeric Diagnosis Evaluation](#m63-numeric-diagnosis-evaluation)
 - [M6.2 Prompt Attribution Study](#m62-prompt-attribution-study)
 - [M5.1 Calibration Baseline (M6 Before-State)](#m51-calibration-baseline-m6-before-state)
@@ -23,6 +24,7 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
 
 ---
+
 
 
 
@@ -97,6 +99,26 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.3 Stateful Diagnosis Evaluation
+
+Archived in `benchlogs/m6.3_stateful_diagnosis.txt` (`qwen2.5-coder:3b`, `ENABLE_REPAIR_PLAN=0`):
+
+**Changes Evaluated:**
+- Added `build_stateful_diagnosis(...)` with AST tracking for stale timestamp/cursor updates (`now - self.last_ts` without `self.last_ts = now`) and explicit resource deduction checks (`self.tokens -= amount` / `self.tokens = self.tokens - amount` distinguished from replenishment writes).
+- Wired stateful invariant diagnosis into both `build_function_prompt(...)` and the multi-target repair bootstrap block.
+
+| Benchmark | Pre-Stateful Baseline | Post-M6.3 Stateful | Delta | Distinct Trajectories | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `multifile_2` | 47.1% (24/51) | **49.1%** (26/53) | **+2.0 pp** | 21 | Discriminating |
+| `multifile_3` | 71.4% (30/42) | **70.5%** (31/44) | **-0.9 pp** | 18 | Discriminating |
+| `twohop` | 60.0% (15/25) | **63.0%** (17/27) | **+3.0 pp** | 5 | Discriminating |
+| `single_file` | 100.0% (18/18) | **100.0%** (21/21) | **0.0 pp** | 1 | Ceiling |
+| `stateful` | 0.0% (0/3) | **0.0%** (0/18) | **0.0 pp** | 4 | Floor |
+
+**Observation:** Stateful diagnostics produced zero regressions on calibrated arithmetic and target-selection benchmarks (`multifile_2` 49.1%, `multifile_3` 70.5%, `twohop` 63.0%, `single_file` 100.0%), while `stateful` (`0/18` across `4` trajectories) is now confirmed as a floor benchmark requiring deeper trace/invariant inspection before adding further rules.
 
 ---
 
