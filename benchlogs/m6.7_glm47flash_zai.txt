@@ -1,0 +1,49 @@
+Benchmark: multifile_2
+
+Valid runs: 4 (invalid: 2)
+Passes: 4
+Pass rate: 100%
+
+Distinct trajectories: 4
+
+Status: active
+---
+Benchmark: multifile_3
+
+Valid runs: 5 (invalid: 0)
+Passes: 5
+Pass rate: 100%
+
+Distinct trajectories: 2
+
+Status: ceiling
+---
+Benchmark: single_file
+
+Valid runs: 0 (invalid: 0)
+Passes: 0
+Pass rate: 0%
+
+Distinct trajectories: 0
+
+Status: active
+---
+Benchmark: stateful
+
+Valid runs: 5 (invalid: 1)
+Passes: 5
+Pass rate: 100%
+
+Distinct trajectories: 1
+
+Status: ceiling
+---
+Benchmark: twohop
+
+Valid runs: 5 (invalid: 0)
+Passes: 5
+Pass rate: 100%
+
+Distinct trajectories: 3
+
+Status: ceiling
