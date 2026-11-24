@@ -2288,7 +2288,7 @@ def run_coding_agent() -> None:
                     "model": active_model,
                     "messages": messages,
                     "temperature": 0.35 if (rejection_streak > 0 or rewrite_rejection_streak > 0) else 0.15,
-                    "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "2048")) if task_type == "repair" else 512,
+                    "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "1024")) if task_type == "repair" else 512,
                     "frequency_penalty": 0.2,
                     "extra_body": {"options": {"num_ctx": 8192}},
                 }
@@ -2343,6 +2343,8 @@ def run_coding_agent() -> None:
                 empty_streak += 1
                 console.print(f"[bold yellow]⚠ Empty model reply ({empty_streak}/3)[/bold yellow]")
                 if empty_streak < 3:
+                    if task_type == "repair" and not rewrite_requested and requires_test_pass and not files_modified:
+                        empty_fallback_no_tools = True
                     if task_type == "repair":
                         empty_fallback_no_tools = False
                         recap = (
