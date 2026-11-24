@@ -29,6 +29,7 @@ OUTCOME_INVALID_HARNESS = "INVALID_HARNESS"
 OUTCOME_INVALID_ENV = "INVALID_ENV"
 OUTCOME_INVALID_FIXTURE = "INVALID_FIXTURE"
 OUTCOME_TIMEOUT = "TIMEOUT"
+OUTCOME_PROVIDER_ERROR = "PROVIDER_ERROR"
 
 
 def materialize_fixture(fixture_dir: Path, workdir: Optional[Path] = None) -> Path:
@@ -180,13 +181,16 @@ def classify_outcome(
     timed_out: bool,
     agent_returncode: Optional[int],
     post_test_passed: bool,
-    oracle_passed: bool,
+    oracle_passed: bool = True,
+    provider_error: Optional[str] = None,
 ) -> str:
     """Classify a benchmark execution into a canonical outcome label."""
     if not preflight_ok:
         return OUTCOME_INVALID_ENV
     if not baseline_ok:
         return OUTCOME_INVALID_FIXTURE
+    if provider_error:
+        return OUTCOME_PROVIDER_ERROR
     if timed_out:
         return OUTCOME_TIMEOUT
     if agent_returncode is None or agent_returncode != 0:
@@ -209,6 +213,9 @@ def _run_agent_default(
     env["MODEL"] = model
     env["SEED"] = str(seed)
     env["ENABLE_REPO_GRAPH"] = str(repo_graph)
+    telem_fd, telem_path = tempfile.mkstemp(prefix="agent_telemetry_", suffix=".json")
+    os.close(telem_fd)
+    env["AGENT_TELEMETRY_PATH"] = telem_path
     payload = f"{task_prompt}\n{workdir}\nn\n"
     try:
         res = subprocess.run(
@@ -220,14 +227,37 @@ def _run_agent_default(
             text=True,
             timeout=timeout_s,
         )
-        return {"timed_out": False, "returncode": res.returncode, "stdout": res.stdout, "stderr": res.stderr}
+        telemetry = {}
+        tp = Path(telem_path)
+        if tp.exists() and tp.stat().st_size > 0:
+            try:
+                telemetry = json.loads(tp.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                telemetry = {}
+        return {
+            "timed_out": False,
+            "returncode": res.returncode,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "telemetry": telemetry,
+        }
     except subprocess.TimeoutExpired as exc:
+        telemetry = {}
+        tp = Path(telem_path)
+        if tp.exists() and tp.stat().st_size > 0:
+            try:
+                telemetry = json.loads(tp.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                telemetry = {}
         return {
             "timed_out": True,
             "returncode": 124,
             "stdout": exc.stdout or "",
             "stderr": exc.stderr or "",
+            "telemetry": telemetry,
         }
+    finally:
+        Path(telem_path).unlink(missing_ok=True)
 
 
 def run_benchmark(
@@ -329,6 +359,11 @@ def run_benchmark(
             oracle_passed = ores.returncode == 0
     print("✓ post-check completed")
 
+    from providers.zai import resolve_provider_config
+
+    telem = dict(agent_res.get("telemetry") or {})
+    pcfg = resolve_provider_config(resolved_model)
+    provider_error = telem.get("provider_error")
     outcome = classify_outcome(
         preflight_ok=True,
         baseline_ok=True,
@@ -336,11 +371,14 @@ def run_benchmark(
         agent_returncode=agent_rc,
         post_test_passed=post_test_passed,
         oracle_passed=oracle_passed,
+        provider_error=provider_error,
     )
     traj_hash = compute_trajectory_hash(str(agent_res.get("stdout") or ""), workdir=ws)
     duration_s = round(time.monotonic() - t0, 2)
     record = {
         "benchmark": bench_name,
+        "provider": telem.get("provider", pcfg["provider"]),
+        "endpoint": telem.get("endpoint", pcfg["endpoint"]),
         "model": resolved_model,
         "seed": seed,
         "repo_graph": repo_graph,
@@ -350,6 +388,13 @@ def run_benchmark(
         "goal_hash": goal_hash(task_prompt),
         "config": config_snapshot(),
         "deterministic_fix": "Deterministic stale-cursor fix applied" in str(agent_res.get("stdout") or ""),
+        "calls": int(telem.get("calls", 0)),
+        "attempts_total": int(telem.get("attempts_total", 0)),
+        "latency_ms_total": int(telem.get("latency_ms_total", 0)),
+        "prompt_tokens_total": int(telem.get("prompt_tokens_total", 0)),
+        "completion_tokens_total": int(telem.get("completion_tokens_total", 0)),
+        "total_tokens": int(telem.get("total_tokens", 0)),
+        "provider_error": provider_error,
     }
     try:
         _persist_diagnostics(
