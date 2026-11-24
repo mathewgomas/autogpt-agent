@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.5.1 Stateful Token-Cap & Prompt-Preservation Evaluation](#m651-stateful-token-cap--prompt-preservation-evaluation)
 - [M6.5 Live State-Transition Execution Trace Evaluation](#m65-live-state-transition-execution-trace-evaluation)
 - [M6.4 Stateful Trace & Rewrite-Preservation Checkpoint](#m64-stateful-trace--rewrite-preservation-checkpoint)
 - [M6.3 Stateful Diagnosis Evaluation](#m63-stateful-diagnosis-evaluation)
@@ -27,6 +28,7 @@
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
 
 ---
+
 
 
 
@@ -106,6 +108,22 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.5.1 Stateful Token-Cap & Prompt-Preservation Evaluation
+
+Archived in `benchlogs/m6.5.1_stateful_neutral.txt` (`qwen2.5-coder:3b`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`):
+
+| Benchmark | Pre-M6.5.1 Cumulative | Post-M6.5.1 Cumulative | Marginal M6.5.1 Batch | Distinct Trajectories | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `stateful` | 8.9% (4/45) | **8.0%** (4/50) | **0.0%** (0/5 PASS: `c85f1005` ×2, `6a8c9722` ×3) | 11 | Active |
+| `single_file` | 100.0% (34/34) | **100.0%** (36/36) | 2/2 (100.0%) | 1 | Ceiling |
+| `multifile_2` | 50.0% (27/54) | **50.0%** (27/54) | — | 21 | Discriminating |
+| `multifile_3` | 71.1% (32/45) | **71.1%** (32/45) | — | 19 | Discriminating |
+| `twohop` | 60.7% (17/28) | **60.7%** (17/28) | — | 5 | Discriminating |
+
+**Outcome:** **Neutral.** The `REPAIR_MAX_TOKENS=1024` adjustment produced `0/5` passes in the evaluation sweep (`c85f1005` ×2, `6a8c9722` ×3). Aggregate `stateful` pass rate remains non-zero at **8.0%** (`4/50` valid runs) from the M6.5 live state-trace and invariant-preservation work, but no uplift can be attributed to the M6.5.1 token-cap adjustment.
 
 ---
 

@@ -118,3 +118,13 @@
 **Decisions:**
 - **Record `ENABLE_REPAIR_PLAN` attribution as confounded:** Claim only that numeric diagnosis improvements materially raised `multifile_2` (50.0%) and `multifile_3` (71.1%) and that `ENABLE_REPAIR_PLAN=0` remained competitive on that codebase; defer the controlled 2×2 factorial matrix (`Repair Plan × Numeric Diagnosis` on a fixed commit) to a dedicated attribution pass.
 - **Prioritize state-transition reasoning (M6.5.1):** Keep active engineering focus on lifting `stateful` (`2.6%` cumulative, `20.0%` marginal) into a discriminating pass rate.
+
+## 2026-11-24 — M6.5.1 Stateful Token-Cap Refinement (Neutral) & Positive-Trajectory Mining
+
+**Status:** Accepted (`ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`)
+
+**Context:** Following M6.5's breakthrough lifting `stateful` off the 0% floor (`4/45` cumulative), M6.5.1 capped default `REPAIR_MAX_TOKENS=1024` and expanded conditional-deduction preservation, scoring `0/5` (`c85f1005` ×2, `6a8c9722` ×3; `4/50` = `8.0%` cumulative).
+
+**Decisions:**
+- **Record M6.5.1 as Neutral:** Attribute the non-zero `stateful` pass rate (`8.0%`, `4/50`) to M6.5's live state-transition trace rather than the M6.5.1 token-cap change.
+- **Stop adding speculative diagnosis rules; mine the 4 passing `stateful` bundles (`M6.6`):** Compare `run.json`, `final_diff.patch`, and turn-by-turn actions across all 4 `PASS` bundles against the dominant failing trajectories (`86ed5aa8`, `929e2b8a`, `6a8c9722`, `c85f1005`) to isolate what code and execution path distinguished every passing repair.
