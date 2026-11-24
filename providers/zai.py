@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -50,11 +50,9 @@ def prepare_chat_kwargs(
     """Sanitize chat.completions.create kwargs for Z.AI vs. local Ollama."""
     cleaned = dict(req_kwargs)
     if provider == "z.ai":
-        # Strip Ollama-specific `extra_body={"options": ...}` and disable reasoning token drain by default
         cleaned.pop("extra_body", None)
         if os.getenv("ZAI_ENABLE_THINKING", "0").strip() != "1":
             cleaned["extra_body"] = {"thinking": {"type": "disabled"}}
-        # Ensure generous max_tokens so tool-call JSON is never truncated
         cleaned["max_tokens"] = max(int(cleaned.get("max_tokens", 1024)), 2048)
     return cleaned
 
@@ -130,6 +128,11 @@ class EpisodeTracker:
         p.write_text(json.dumps(self.to_metadata(), indent=2), encoding="utf-8")
 
 
+def _is_retryable_rate_limit(exc: Exception) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return "429" in msg or "rate limit" in msg or "temporarily overloaded" in msg
+
+
 def call_glm_turn(
     client: Any,
     req_kwargs: Dict[str, Any],
@@ -137,37 +140,50 @@ def call_glm_turn(
     provider: str = "z.ai",
     tracker: Optional[EpisodeTracker] = None,
 ) -> TurnResult:
-    """Execute one chat completion turn, capturing usage tokens, latency, and provider errors."""
+    """Execute one chat completion turn with 429 exponential backoff and telemetry."""
     prepared = prepare_chat_kwargs(req_kwargs, provider=provider)
+    max_retries = int(os.getenv("ZAI_MAX_RETRIES", "3")) if provider == "z.ai" else 0
+    base_backoff_s = float(os.getenv("ZAI_BACKOFF_S", "3.0"))
+    turn_delay_s = float(os.getenv("ZAI_TURN_DELAY_S", "1.5")) if provider == "z.ai" else 0.0
+
+    if turn_delay_s > 0 and tracker is not None and tracker.calls > 0:
+        time.sleep(turn_delay_s)
+
     t0 = time.monotonic()
-    try:
-        resp = client.chat.completions.create(**prepared)
-        latency_ms = int(round((time.monotonic() - t0) * 1000))
-        usage = getattr(resp, "usage", None)
-        p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
-        c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-        t_tok = int(getattr(usage, "total_tokens", 0) or (p_tok + c_tok))
-        turn = TurnResult(
-            response=resp,
-            latency_ms=latency_ms,
-            prompt_tokens=p_tok,
-            completion_tokens=c_tok,
-            total_tokens=t_tok,
-            attempts=1,
-            provider_error=None,
-        )
-        if tracker is not None:
-            tracker.record_turn(turn)
-        return turn
-    except Exception as exc:
-        latency_ms = int(round((time.monotonic() - t0) * 1000))
-        err_msg = f"{type(exc).__name__}: {exc}"
-        turn = TurnResult(
-            response=None,
-            latency_ms=latency_ms,
-            attempts=1,
-            provider_error=err_msg,
-        )
-        if tracker is not None:
-            tracker.record_turn(turn)
-        raise
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            resp = client.chat.completions.create(**prepared)
+            latency_ms = int(round((time.monotonic() - t0) * 1000))
+            usage = getattr(resp, "usage", None)
+            p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+            c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+            t_tok = int(getattr(usage, "total_tokens", 0) or (p_tok + c_tok))
+            turn = TurnResult(
+                response=resp,
+                latency_ms=latency_ms,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=t_tok,
+                attempts=attempts,
+                provider_error=None,
+            )
+            if tracker is not None:
+                tracker.record_turn(turn)
+            return turn
+        except Exception as exc:
+            if attempts <= max_retries and _is_retryable_rate_limit(exc):
+                time.sleep(base_backoff_s * (2 ** (attempts - 1)))
+                continue
+            latency_ms = int(round((time.monotonic() - t0) * 1000))
+            err_msg = f"{type(exc).__name__}: {exc}"
+            turn = TurnResult(
+                response=None,
+                latency_ms=latency_ms,
+                attempts=attempts,
+                provider_error=err_msg,
+            )
+            if tracker is not None:
+                tracker.record_turn(turn)
+            raise

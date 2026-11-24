@@ -129,3 +129,26 @@ def test_model_env_overrides_coder_model_and_report_filters_by_provider(monkeypa
     zai_only = summarize_benchmark("multifile_2", recs, model="glm-4.7-flash", provider="z.ai")
     assert zai_only["valid_runs"] == 1
     assert zai_only["passes"] == 0
+
+
+def test_call_glm_turn_retries_429_before_recording_success(monkeypatch):
+    monkeypatch.setenv("ZAI_MAX_RETRIES", "2")
+    monkeypatch.setenv("ZAI_BACKOFF_S", "0.01")
+    monkeypatch.setenv("ZAI_TURN_DELAY_S", "0")
+    tracker = EpisodeTracker(provider="z.ai", model="glm-4.7-flash", endpoint=ZAI_DEFAULT_BASE_URL)
+    state = {"n": 0}
+
+    def _flaky(**kw):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise RuntimeError("RateLimitError: Error code: 429 - temporarily overloaded")
+        return SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=50, completion_tokens=20, total_tokens=70)
+        )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_flaky)))
+    turn = call_glm_turn(client, {"model": "glm-4.7-flash", "messages": []}, tracker=tracker)
+    assert turn.attempts == 2
+    assert turn.provider_error is None
+    assert tracker.provider_error is None
+    assert tracker.attempts_total == 2
