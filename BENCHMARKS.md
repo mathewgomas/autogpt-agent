@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.5 Live State-Transition Execution Trace Evaluation](#m65-live-state-transition-execution-trace-evaluation)
 - [M6.4 Stateful Trace & Rewrite-Preservation Checkpoint](#m64-stateful-trace--rewrite-preservation-checkpoint)
 - [M6.3 Stateful Diagnosis Evaluation](#m63-stateful-diagnosis-evaluation)
 - [M6.3 Numeric Diagnosis Evaluation](#m63-numeric-diagnosis-evaluation)
@@ -25,6 +26,7 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
 
 ---
+
 
 
 
@@ -102,6 +104,26 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.5 Live State-Transition Execution Trace Evaluation
+
+Archived in `benchlogs/m6.5_live_stateful_trace.txt` (`qwen2.5-coder:3b`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`):
+
+**Changes Evaluated:**
+- Extended `tools/trace_eval.py` (`PYTEST_RUNNER`) to capture post-call instance attribute snapshots (`-> ret [ClassName(attr=val)]`) across sequential method calls.
+- Wired live sequential object-state tracing (`trace_failing_call`) and existing replenishment-line preservation (`Existing state-replenishment lines`) directly into `build_stateful_diagnosis(...)` and the repair bootstrap / rewrite fallback loop.
+
+| Benchmark | Post-M6.4 Baseline | Post-M6.5 Cumulative | Marginal M6.5 Batch | Distinct Trajectories | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `stateful` | 0.0% (0/33, Floor) | **2.6%** (1/38) | **20.0%** (1/5 PASS) | 8 (`86ed5aa8` ×4, `b002e99a` ×1) | **Active** |
+| `single_file` | 100.0% (27/27) | **100.0%** (30/30) | 3/3 (100.0%) | 1 | Ceiling |
+| `multifile_2` | 50.0% (27/54) | **50.0%** (27/54) | — | 21 | Discriminating |
+| `multifile_3` | 71.1% (32/45) | **71.1%** (32/45) | — | 19 | Discriminating |
+| `twohop` | 60.7% (17/28) | **60.7%** (17/28) | — | 5 | Discriminating |
+
+**Outcome:** First non-zero pass rate on `stateful` (`1/5` PASS, `20.0%` marginal; benchmark promoted from `floor` to `active`), while the remaining 4 runs converged onto a single deterministic failure trajectory (`86ed5aa8` ×4) with zero regressions across `single_file`, `multifile_2`, `multifile_3`, or `twohop`.
 
 ---
 

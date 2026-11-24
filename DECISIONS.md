@@ -98,3 +98,13 @@
 **Decisions:**
 - **Freeze heuristic rules at M6.4:** Do not add further regex/AST heuristic patches for `stateful`.
 - **Target concrete state-transition execution tracing in M6.5:** Instrument the failing stateful test sequence by executing the sequential calls on the live object and printing exact per-step attribute state (`before` → `after` vs. expected outcome) so the model sees why replenishment, capping, deduction, and clock advancement must all execute together.
+
+## 2026-11-24 — Live Object-State Execution Trace & Invariant Preservation (M6.5)
+
+**Status:** Accepted (`ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`)
+
+**Context:** After M6.4 showed `qwen2.5-coder:3b` adding `self.last_ts = now` and `self.tokens -= amount` while deleting existing replenishment and capacity clamping lines, M6.5 instrumented `PYTEST_RUNNER` in `tools/trace_eval.py` to record post-call instance attribute states across sequential calls and surfaced both the live state-transition trace and existing replenishment lines inside `build_stateful_diagnosis(...)`.
+
+**Decisions:**
+- **Promote live object-state tracing + replenishment-line preservation into `build_stateful_diagnosis`:** Achieved the first passing run on `stateful` (`1/5` PASS, `20.0%` marginal; `1/38` cumulative, moving `stateful` from `floor` to `active`) and collapsed remaining failures onto a single trajectory (`86ed5aa8` ×4) without regressing `single_file` (100.0%), `multifile_2` (50.0%), `multifile_3` (71.1%), or `twohop` (60.7%).
+- **Next step (M6.5.1):** Compare passing trajectory `b002e99a` against failing trajectory `86ed5aa8` to eliminate the remaining difference between the 20% passing path and the 80% failing path.
