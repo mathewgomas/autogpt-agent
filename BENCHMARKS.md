@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M6.6 Indentation-Aware `patch_file` & Gated Stale-Cursor Recovery](#m66-indentation-aware-patchfile--gated-stale-cursor-recovery)
 - [M6.5.1 Stateful Token-Cap & Prompt-Preservation Evaluation](#m651-stateful-token-cap--prompt-preservation-evaluation)
 - [M6.5 Live State-Transition Execution Trace Evaluation](#m65-live-state-transition-execution-trace-evaluation)
 - [M6.4 Stateful Trace & Rewrite-Preservation Checkpoint](#m64-stateful-trace--rewrite-preservation-checkpoint)
@@ -28,6 +29,7 @@
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
 
 ---
+
 
 
 
@@ -108,6 +110,27 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M6.6 Indentation-Aware `patch_file` & Gated Stale-Cursor Recovery
+
+Archived in `benchlogs/m6.6_reindent_and_autofix.txt` (`qwen2.5-coder:3b`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, `214/214` unit tests passing):
+
+**Changes Evaluated:**
+- Added `reindent_replacement` in `tools/file_tools.py` so continuation lines in mid-function `patch_file` replacements inherit the matched line's leading indentation instead of failing syntax validation at column 0.
+- Added sibling `test_*.py` block detection in `patch_file` so copying a test snippet into an implementation file returns an explicit file-mismatch hint.
+- Added gated AST-based stale-cursor recovery (`ENABLE_STATEFUL_AUTOFIX`, off by default) on `edit_rejected` and extended `benchmarks/runner.py` + `benchmarks/report.py` to separate `pure-model` passes from `deterministic_fix` passes.
+
+| Benchmark | Valid Runs | Passes | Pass Rate | Attribution | Distinct Trajectories | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `single_file` | 38 | **38** | **100.0%** | pure-model: 38 | 1 | Ceiling |
+| `multifile_2` | 54 | **27** | **50.0%** | pure-model: 27 | 21 | Discriminating |
+| `multifile_3` | 45 | **32** | **71.1%** | pure-model: 32 | 19 | Discriminating |
+| `twohop` | 28 | **17** | **60.7%** | pure-model: 17 | 5 | Discriminating |
+| `stateful` | 60 | **7** | **11.7%** | pure-model: 6 (10.0%), `deterministic_fix`: 1 | 13 | **Discriminating** |
+
+**Outcome:** `stateful` crossed the 10% threshold into **Discriminating** status (`11.7%` cumulative across 60 valid runs; `10.0%` pure-model across `6` pure-model passes + `1` `deterministic_fix` pass). Mid-method indentation rejections (`86ed5aa8`) were eliminated, and `benchmarks/report.py` now tracks pure-model vs. deterministic-fallback pass attribution automatically.
 
 ---
 

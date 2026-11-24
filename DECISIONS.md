@@ -128,3 +128,13 @@
 **Decisions:**
 - **Record M6.5.1 as Neutral:** Attribute the non-zero `stateful` pass rate (`8.0%`, `4/50`) to M6.5's live state-transition trace rather than the M6.5.1 token-cap change.
 - **Stop adding speculative diagnosis rules; mine the 4 passing `stateful` bundles (`M6.6`):** Compare `run.json`, `final_diff.patch`, and turn-by-turn actions across all 4 `PASS` bundles against the dominant failing trajectories (`86ed5aa8`, `929e2b8a`, `6a8c9722`, `c85f1005`) to isolate what code and execution path distinguished every passing repair.
+
+## 2026-11-24 — Indentation-Aware `patch_file` & Separated `deterministic_fix` Attribution (M6.6)
+
+**Status:** Accepted (`ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, `ENABLE_STATEFUL_AUTOFIX=0` default)
+
+**Context:** Mining all 4 initial passing `stateful` bundles (`b002e99a`, `bb3823eb` ×3) against dominant failures (`86ed5aa8`, `929e2b8a`, `6a8c9722`) showed every passing run succeeded via a single-line `patch_file` insertion on Turn 1, whereas failures stemmed from column-0 continuation lines inside methods (`86ed5aa8`), test-file `target_block` confusion (`6a8c9722`), or destructive full-function rewrites (`929e2b8a`).
+
+**Decisions:**
+- **Re-indent mid-method `patch_file` continuation lines (`tools/file_tools.py`):** Eliminated `86ed5aa8` indentation rejections and raised pure-model `stateful` passes to `6/60` (`10.0%`).
+- **Keep deterministic AST recovery (`ENABLE_STATEFUL_AUTOFIX`) gated and attributed:** Tag `"deterministic_fix": true` in `run.json` and report `pure-model` vs. `deterministic_fix` pass rates separately in `benchmarks/report.py` (`11.7%` total, `10.0%` pure-model, promoting `stateful` to `discriminating`).
