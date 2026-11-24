@@ -209,8 +209,14 @@ def _run_agent_default(
     timeout_s: int,
 ) -> Dict[str, Any]:
     """Execute `agent.py` against `workdir` with bounded wall-clock timeout."""
+    from providers.zai import resolve_provider_config
+
+    pcfg = resolve_provider_config(model)
     env = os.environ.copy()
     env["MODEL"] = model
+    env["CODER_MODEL"] = model
+    env["LLM_MODEL"] = model
+    env["LLM_PROVIDER"] = pcfg["provider"]
     env["SEED"] = str(seed)
     env["ENABLE_REPO_GRAPH"] = str(repo_graph)
     telem_fd, telem_path = tempfile.mkstemp(prefix="agent_telemetry_", suffix=".json")

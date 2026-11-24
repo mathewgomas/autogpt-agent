@@ -2095,8 +2095,9 @@ def run_coding_agent() -> None:
     os.chdir(target_working_dir)
     console.print(f"[dim]Switched active workspace to: {Path.cwd()}[/dim]")
 
+    resolved_agent_model = (os.getenv("MODEL") or CODER_MODEL).strip()
     provider_cfg = resolve_provider_config(
-        CODER_MODEL,
+        resolved_agent_model,
         default_base_url=LLM_BASE_URL,
         default_api_key=LLM_API_KEY,
     )

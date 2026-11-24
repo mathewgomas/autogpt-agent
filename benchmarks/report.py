@@ -35,9 +35,15 @@ def summarize_benchmark(
     records: List[Dict[str, Any]],
     *,
     model: Optional[str] = None,
+    provider: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute pass rate, distinct trajectory count, and saturation classification."""
-    filtered = [r for r in records if model is None or r.get("model") == model]
+    filtered = [
+        r
+        for r in records
+        if (model is None or r.get("model") == model)
+        and (provider is None or (r.get("provider") or "ollama") == provider)
+    ]
     valid = [r for r in filtered if r.get("outcome") in VALID_OUTCOMES]
     invalid = [r for r in filtered if r.get("outcome") not in VALID_OUTCOMES]
     passes = [r for r in valid if r.get("outcome") == OUTCOME_PASS]
@@ -111,6 +117,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Summarize archived benchmark results.")
     parser.add_argument("benchmark", nargs="?", default=None, help="Benchmark name (omit for all)")
     parser.add_argument("--model", default=None, help="Filter records to a specific model")
+    parser.add_argument("--provider", default=None, help="Filter records to a specific provider (e.g. z.ai, ollama)")
     parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
     args = parser.parse_args(argv)
 
@@ -126,7 +133,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     blocks: List[str] = []
     for name in names:
         recs = load_records(name, results_dir=args.results_dir)
-        summary = summarize_benchmark(name, recs, model=args.model)
+        summary = summarize_benchmark(name, recs, model=args.model, provider=args.provider)
         blocks.append(format_report(summary))
 
     print("\n---\n".join(blocks))

@@ -113,3 +113,19 @@ def test_preflight_check_model_zai_requires_api_key(monkeypatch):
     monkeypatch.setenv("ZAI_API_KEY", "valid-key")
     good = check_model("glm-4.7-flash")
     assert good["ok"] is True
+
+
+def test_model_env_overrides_coder_model_and_report_filters_by_provider(monkeypatch):
+    monkeypatch.setenv("ZAI_API_KEY", "secret-123")
+    monkeypatch.setenv("MODEL", "glm-4.7-flash")
+    cfg = resolve_provider_config(None)
+    assert cfg["provider"] == "z.ai"
+    assert cfg["model"] == "glm-4.7-flash"
+
+    recs = [
+        {"model": "glm-4.7-flash", "provider": "ollama", "outcome": "PASS", "trajectory_hash": "old"},
+        {"model": "glm-4.7-flash", "provider": "z.ai", "outcome": "FAIL", "trajectory_hash": "new"},
+    ]
+    zai_only = summarize_benchmark("multifile_2", recs, model="glm-4.7-flash", provider="z.ai")
+    assert zai_only["valid_runs"] == 1
+    assert zai_only["passes"] == 0
