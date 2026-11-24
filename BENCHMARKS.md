@@ -33,6 +33,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -116,9 +117,9 @@ Archived in `benchlogs/m6.3_stateful_diagnosis.txt` (`qwen2.5-coder:3b`, `ENABLE
 | `multifile_3` | 71.4% (30/42) | **70.5%** (31/44) | **-0.9 pp** | 18 | Discriminating |
 | `twohop` | 60.0% (15/25) | **63.0%** (17/27) | **+3.0 pp** | 5 | Discriminating |
 | `single_file` | 100.0% (18/18) | **100.0%** (21/21) | **0.0 pp** | 1 | Ceiling |
-| `stateful` | 0.0% (0/3) | **0.0%** (0/18) | **0.0 pp** | 4 | Floor |
+| `stateful` | 0.0% (0/3) | **0.0%** (0/23, 0/5 post-`25fd0c3`) | **0.0 pp** | 6 (`929e2b8a` ×4, `04ce543a` ×1) | Floor |
 
-**Observation:** Stateful diagnostics produced zero regressions on calibrated arithmetic and target-selection benchmarks (`multifile_2` 49.1%, `multifile_3` 70.5%, `twohop` 63.0%, `single_file` 100.0%), while `stateful` (`0/18` across `4` trajectories) is now confirmed as a floor benchmark requiring deeper trace/invariant inspection before adding further rules.
+**Observation:** Stateful diagnostics produced zero regressions on calibrated arithmetic and target-selection benchmarks (`multifile_2` 49.1%, `multifile_3` 70.5%, `twohop` 63.0%, `single_file` 100.0%), while `stateful` (`0/23` across `6` trajectories) is now confirmed as a floor benchmark (state-transition reasoning remains an unsolved capability area) requiring deeper trace/invariant inspection before adding further rules.
 
 ---
 

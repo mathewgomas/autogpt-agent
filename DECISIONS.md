@@ -78,3 +78,13 @@
 
 **Consequences:**
 - Benchmark portfolio now cleanly separates four capability axes: `single_file` (100%, ceiling), `multifile_2` (49.1%, percentage reasoning), `multifile_3` (70.5%, numeric/dependency reasoning), `twohop` (63.0%, cross-file target selection), and `stateful` (0.0%, floor state-transition reasoning).
+
+## 2026-11-24 — Stateful Diagnosis Evaluation & M6.4 Trace Analysis Handoff (M6.3)
+
+**Status:** Accepted
+
+**Outcome:**
+- Numeric and arithmetic diagnosis improvements (`build_numeric_diagnosis` + multi-target bootstrap) were retained (`multifile_2` 49.1%, `multifile_3` 70.5%, `twohop` 63.0%, `single_file` 100.0%).
+- Stateful diagnosis (`build_stateful_diagnosis` + `diagnostic_fn_src` fallback propagation) was prototyped and evaluated across 23 valid runs (`6` distinct trajectories, `0/5` on post-`25fd0c3` with `929e2b8a` ×4 and `04ce543a` ×1).
+- The `stateful` benchmark remained at `0%` pass rate with zero regression on previously calibrated benchmarks.
+- **M6.4 Direction:** Halt additional generic heuristics and inspect the `929e2b8a` and `04ce543a` diagnostic archives against the oracle patch to characterize why every trajectory drops or inverts the consume/timestamp invariants.
