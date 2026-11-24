@@ -1044,3 +1044,52 @@ def test_build_numeric_diagnosis_detects_added_discount_sign_inversion():
     assert "CRITICAL ARITHMETIC FIX:" in diag
     assert "adds `discount` instead of subtracting it" in diag
     assert "Replace `+ discount` with `- discount`" in diag
+
+
+def test_build_stateful_diagnosis_detects_missing_timestamp_cursor_update():
+    from agent import build_stateful_diagnosis
+
+    fn_src = (
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n"
+        "        if self.tokens >= amount:\n"
+        "            self.tokens -= amount\n"
+        "            return True\n"
+        "        return False\n"
+    )
+    failure = (
+        "    def test_token_bucket_multi_call_refill():\n"
+        "        bucket = TokenBucket(10, 1.0)\n"
+        "        assert bucket.consume(8, now=0.0) is True\n"
+        "        assert bucket.consume(4, now=2.0) is True\n"
+        ">       assert bucket.consume(2, now=2.0) is False\n"
+    )
+    diag = build_stateful_diagnosis(fn_src, "TokenBucket.consume", failure)
+    assert "CRITICAL STATEFUL INVARIANT:" in diag
+    assert "self.last_ts" in diag
+    assert "self.last_ts = now" in diag
+    assert "self.tokens -= amount" in diag
+
+
+def test_build_stateful_diagnosis_detects_missing_resource_deduction():
+    from agent import build_stateful_diagnosis
+
+    fn_src = (
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n"
+        "        self.last_ts = now\n"
+        "        if self.tokens >= amount:\n"
+        "            return True\n"
+        "        return False\n"
+    )
+    failure = (
+        "    def test_token_bucket_multi_call_refill():\n"
+        "        assert bucket.consume(8, now=0.0) is True\n"
+        "        assert bucket.consume(4, now=2.0) is True\n"
+        ">       assert bucket.consume(2, now=2.0) is False\n"
+    )
+    diag = build_stateful_diagnosis(fn_src, "consume", failure)
+    assert "CRITICAL STATEFUL INVARIANT:" in diag
+    assert "self.tokens -= amount" in diag

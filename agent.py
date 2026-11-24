@@ -1479,6 +1479,130 @@ def build_percentage_diagnosis(
     return build_numeric_diagnosis(fn_src, fn_name, failure, callee_context=callee_context)
 
 
+def _extract_assertion_sequence(failure: str, method_short: str) -> List[str]:
+    """Extract sequential assert statements mentioning `method_short` from pytest failure output."""
+    calls: List[str] = []
+    for raw_line in failure.splitlines():
+        stripped = raw_line.lstrip("> ").strip()
+        if stripped.startswith("assert ") and f"{method_short}(" in stripped:
+            if stripped not in calls:
+                calls.append(stripped)
+    return calls
+
+
+def build_stateful_diagnosis(
+    fn_src: str,
+    fn_name: str,
+    failure: str,
+) -> str:
+    """Build state-transition guidance when a stateful method omits a required state update across sequential calls."""
+    short = fn_name.rsplit(".", 1)[-1]
+    if "..." in fn_src or not failure:
+        return ""
+    stateful_names = {
+        "consume", "acquire", "release", "withdraw", "deposit",
+        "enqueue", "dequeue", "put", "get", "increment", "decrement",
+        "spend", "reserve", "allocate",
+    }
+    if short not in stateful_names and "self." not in fn_src:
+        return ""
+
+    import textwrap
+    dedented = textwrap.dedent(fn_src)
+    try:
+        tree = ast.parse(dedented)
+    except SyntaxError:
+        return ""
+
+    fnode = next(
+        (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == short),
+        None,
+    )
+    if fnode is None:
+        return ""
+
+    params = [a.arg for a in fnode.args.args if a.arg not in ("self", "cls")]
+    if not params:
+        return ""
+
+    # Track self.<attr> reads vs writes
+    read_attrs: Set[str] = set()
+    written_attrs: Set[str] = set()
+    ts_cursor_pairs: List[tuple[str, str]] = []
+    guarded_resources: List[tuple[str, str]] = []
+
+    for node in ast.walk(fnode):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+            if isinstance(node.ctx, ast.Load):
+                read_attrs.add(node.attr)
+            elif isinstance(node.ctx, (ast.Store, ast.Del)):
+                written_attrs.add(node.attr)
+        # Detect `<ts_param> - self.<ts_attr>`
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+            if (
+                isinstance(node.left, ast.Name)
+                and node.left.id in params
+                and isinstance(node.right, ast.Attribute)
+                and isinstance(node.right.value, ast.Name)
+                and node.right.value.id == "self"
+            ):
+                pair = (node.left.id, node.right.attr)
+                if pair not in ts_cursor_pairs:
+                    ts_cursor_pairs.append(pair)
+        # Detect `self.<res_attr> >= <amt_param>`
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.GtE, ast.Gt)):
+            if (
+                isinstance(node.left, ast.Attribute)
+                and isinstance(node.left.value, ast.Name)
+                and node.left.value.id == "self"
+                and len(node.comparators) == 1
+                and isinstance(node.comparators[0], ast.Name)
+                and node.comparators[0].id in params
+            ):
+                rpair = (node.left.attr, node.comparators[0].id)
+                if rpair not in guarded_resources:
+                    guarded_resources.append(rpair)
+
+    seq = _extract_assertion_sequence(failure, short)
+    if len(seq) < 2 and not ts_cursor_pairs:
+        return ""
+
+    seq_block = ""
+    if seq:
+        numbered = "\n".join(f"  {idx}. {line}" for idx, line in enumerate(seq, start=1))
+        seq_block = f"- Observed sequential calls in failing test:\n{numbered}\n"
+
+    # Case 1: Timestamp/cursor attribute read in `now - self.last_ts` but never updated on success
+    stale_cursors = [(ts_arg, attr) for ts_arg, attr in ts_cursor_pairs if attr not in written_attrs]
+    if stale_cursors:
+        ts_arg, ts_attr = stale_cursors[0]
+        res_note = ""
+        if guarded_resources:
+            res_attr, amt_arg = guarded_resources[0]
+            res_note = f" Keep the existing `self.{res_attr} -= {amt_arg}` deduction intact when returning `True`."
+        return (
+            "CRITICAL STATEFUL INVARIANT:\n"
+            f"{seq_block}"
+            f"- Bug: `self.{ts_attr}` is read in `{ts_arg} - self.{ts_attr}` to compute elapsed time, "
+            f"but `self.{ts_attr}` is never updated when `{short}` succeeds. Subsequent calls reuse the stale timestamp and over-refill state.\n"
+            f"- Required change: Set `self.{ts_attr} = {ts_arg}` on the success path before returning `True` "
+            f"(do NOT add a cooldown guard that rejects the initial call).{res_note}\n\n"
+        )
+
+    # Case 2: Resource checked (`self.tokens >= amount`) but never deducted (`self.tokens` not written)
+    unupdated_resources = [(res_attr, amt_arg) for res_attr, amt_arg in guarded_resources if res_attr not in written_attrs]
+    if unupdated_resources:
+        res_attr, amt_arg = unupdated_resources[0]
+        return (
+            "CRITICAL STATEFUL INVARIANT:\n"
+            f"{seq_block}"
+            f"- Bug: `self.{res_attr}` is checked against `{amt_arg}`, but `self.{res_attr}` is never decremented when `{short}` succeeds.\n"
+            f"- Required change: Deduct `self.{res_attr} -= {amt_arg}` on the success path before returning `True`.\n\n"
+        )
+
+    return ""
+
+
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "", diagnostic_fn_src: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
@@ -1492,6 +1616,9 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     arithmetic_src = diagnostic_fn_src or fn_src
     msg += build_numeric_diagnosis(
         arithmetic_src, short, failure, callee_context
+    )
+    msg += build_stateful_diagnosis(
+        arithmetic_src, short, failure
     )
     if goal:
         msg += (
@@ -1952,6 +2079,19 @@ def run_coding_agent() -> None:
                 pt_file, pt_fn = pick_target(init_out, non_test_files, target_working_dir)
                 if pt_file and pt_fn:
                     ranked_targets = [(pt_file, pt_fn)]
+            if not ranked_targets:
+                for rel_impl in non_test_files:
+                    impl_p = Path(target_working_dir) / rel_impl
+                    if not impl_p.is_file():
+                        continue
+                    try:
+                        impl_tree = ast.parse(impl_p.read_text(encoding="utf-8"))
+                    except SyntaxError:
+                        continue
+                    for node in ast.walk(impl_tree):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+                            if f"{node.name}(" in init_out:
+                                ranked_targets.append((rel_impl, node.name))
             diag_blocks: List[str] = []
             seen_diag_pairs: Set[tuple[str, str]] = set()
             for cand_file, cand_fn in ranked_targets:
@@ -1963,12 +2103,15 @@ def run_coding_agent() -> None:
                     continue
                 cand_source = cand_path.read_text(encoding="utf-8")
                 cand_func_src = _extract_func_source(cand_source, cand_fn)
-                cand_diag = build_numeric_diagnosis(cand_func_src, cand_fn, init_out)
+                cand_diag = (
+                    build_numeric_diagnosis(cand_func_src, cand_fn, init_out)
+                    or build_stateful_diagnosis(cand_func_src, cand_fn, init_out)
+                )
                 if cand_diag:
                     diag_blocks.append(f"[{cand_file}::{cand_fn}]\n{cand_diag.strip()}")
             if diag_blocks:
                 initial_diagnostic_section = (
-                    "READ-ONLY ARITHMETIC DIAGNOSIS:\n"
+                    "READ-ONLY INVARIANT DIAGNOSIS:\n"
                     + "\n\n".join(diag_blocks)
                     + "\n\n"
                 )
