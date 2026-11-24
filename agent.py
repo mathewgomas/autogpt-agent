@@ -2118,6 +2118,7 @@ def run_coding_agent() -> None:
     needs_test_verification = False
     task_type = classify_goal(user_goal)
     repair_state: Dict[str, str] = {}
+    baseline_sources: Dict[str, str] = {}
     if task_type == "repair":
         requires_test_pass = True
         det_info = detect_test_command(target_working_dir)
@@ -2345,7 +2346,6 @@ def run_coding_agent() -> None:
     no_tool_response_streak = 0
     read_only_task = any(k in user_goal.lower() for k in ("search_text", "detect_test_command", "repository_summary", "find all", "search ", "locate ", "explain", "summarize", "do not modify", "report failures only"))
     requires_test_pass = (not read_only_task) and ((not any(user_goal.lower().strip().startswith(p) for p in ("find ", "search ", "locate ", "where ", "list ", "explain ", "summarize "))) and (any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))))
-    baseline_sources: Dict[str, str] = {}
     deterministic_tried = False
     deterministic_fix = False
     deterministic_fix_succeeded = False
