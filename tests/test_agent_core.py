@@ -1159,3 +1159,55 @@ def test_try_deterministic_stale_cursor_applies_and_rolls_back(tmp_path):
     ok, _ = try_deterministic_stale_cursor(str(tmp_path), "rate_limiter.py", "TokenBucket.consume", buggy)
     assert ok is True
     assert "self.last_ts = max(self.last_ts, now)" in impl.read_text(encoding="utf-8")
+
+
+def test_try_deterministic_stale_cursor_recovers_from_baseline_after_broken_edit(tmp_path):
+    from agent import try_deterministic_stale_cursor
+
+    baseline = (
+        "class TokenBucket:\n"
+        "    def __init__(self, cap: int, rate: float):\n"
+        "        self.capacity = cap\n"
+        "        self.refill_per_sec = rate\n"
+        "        self.tokens = float(cap)\n"
+        "        self.last_ts = 0.0\n"
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n"
+        "        if self.tokens >= amount:\n"
+        "            self.tokens -= amount\n"
+        "            return True\n"
+        "        return False\n"
+    )
+    # Simulate f01f38b2: model edited consume() to update last_ts, but dropped self.tokens -= amount
+    broken_edit = (
+        "class TokenBucket:\n"
+        "    def __init__(self, cap: int, rate: float):\n"
+        "        self.capacity = cap\n"
+        "        self.refill_per_sec = rate\n"
+        "        self.tokens = float(cap)\n"
+        "        self.last_ts = 0.0\n"
+        "    def consume(self, amount: int, now: float) -> bool:\n"
+        "        elapsed = max(0.0, now - self.last_ts)\n"
+        "        self.tokens = min(float(self.capacity), self.tokens + elapsed * self.refill_per_sec)\n"
+        "        self.last_ts = now\n"
+        "        return self.tokens >= amount\n"
+    )
+    impl = tmp_path / "rate_limiter.py"
+    impl.write_text(broken_edit, encoding="utf-8")
+    (tmp_path / "test_rate_limiter.py").write_text(
+        "from rate_limiter import TokenBucket\n"
+        "def test_multi():\n"
+        "    b = TokenBucket(10, 1.0)\n"
+        "    assert b.consume(8, now=0.0) is True\n"
+        "    assert b.consume(4, now=2.0) is True\n"
+        "    assert b.consume(2, now=2.0) is False\n",
+        encoding="utf-8",
+    )
+    ok, _ = try_deterministic_stale_cursor(
+        str(tmp_path), "rate_limiter.py", "TokenBucket.consume", baseline
+    )
+    assert ok is True
+    final_src = impl.read_text(encoding="utf-8")
+    assert "self.last_ts = max(self.last_ts, now)" in final_src
+    assert "self.tokens -= amount" in final_src

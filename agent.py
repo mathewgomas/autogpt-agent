@@ -2160,6 +2160,10 @@ def run_coding_agent() -> None:
             console.print(f"[cyan]Repair bootstrap files:[/cyan] {tb_paths}")
             non_test_files = [p for p in tb_paths if not is_test_file(Path(p))]
             test_files = [p for p in tb_paths if is_test_file(Path(p))]
+            for p in non_test_files:
+                fp = Path(target_working_dir) / p
+                if fp.exists():
+                    baseline_sources[p] = fp.read_text(encoding="utf-8")
 
             excerpt_names = failure_names(init_out)
             excerpt_chars = int(os.getenv("REPAIR_EXCERPT_CHARS", "2000"))
@@ -2341,8 +2345,10 @@ def run_coding_agent() -> None:
     no_tool_response_streak = 0
     read_only_task = any(k in user_goal.lower() for k in ("search_text", "detect_test_command", "repository_summary", "find all", "search ", "locate ", "explain", "summarize", "do not modify", "report failures only"))
     requires_test_pass = (not read_only_task) and ((not any(user_goal.lower().strip().startswith(p) for p in ("find ", "search ", "locate ", "where ", "list ", "explain ", "summarize "))) and (any(k in user_goal.lower() for k in ("fix", "patch", "pytest", "test", "bug"))))
+    baseline_sources: Dict[str, str] = {}
     deterministic_tried = False
     deterministic_fix = False
+    deterministic_fix_succeeded = False
     max_turns = 30
 
     try:
@@ -2908,6 +2914,42 @@ def run_coding_agent() -> None:
                             f"{result.get('stderr', '')}"
                         ).strip()
 
+                        if (
+                            files_modified
+                            and not deterministic_tried
+                            and os.getenv("ENABLE_STATEFUL_AUTOFIX", "0") == "1"
+                        ):
+                            cands = [
+                                p for p in tb_paths
+                                if not is_test_file(Path(p)) and (Path(target_working_dir) / p).exists()
+                            ]
+                            if cands:
+                                target, fn = pick_target(combined_out or init_out, cands, target_working_dir)
+                                if not target:
+                                    target, fn = cands[0], ""
+                                if fn:
+                                    deterministic_tried = True
+                                    target_fp = Path(target_working_dir) / target
+                                    cur_edited_src = target_fp.read_text(encoding="utf-8")
+                                    base_src = baseline_sources.get(target, cur_edited_src)
+                                    res = try_deterministic_stale_cursor(
+                                        target_working_dir, target, fn, base_src
+                                    )
+                                    if res and res[0]:
+                                        deterministic_fix = True
+                                        deterministic_fix_succeeded = True
+                                        files_modified = True
+                                        files_modified_set.add(target)
+                                        tests_verified = True
+                                        last_pytest_exit_code = 0
+                                        needs_test_verification = False
+                                        console.print(
+                                            "[bold green]✓ Deterministic stale-cursor fix applied; pytest passed.[/bold green]"
+                                        )
+                                        break
+                                    else:
+                                        target_fp.write_text(cur_edited_src, encoding="utf-8")
+
                         sig = (exit_code, combined_out[:500])
 
                         if sig == last_failure_sig:
@@ -2971,6 +3013,9 @@ def run_coding_agent() -> None:
                         "role": "system",
                         "content": f"Tool result for {fn_name}: {tool_result_content}",
                     })
+
+            if deterministic_fix_succeeded:
+                break
 
             if (
                 (noop_rejected or edit_rejected)
