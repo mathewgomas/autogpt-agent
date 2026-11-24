@@ -1,0 +1,8 @@
+{
+  "name": "unlocalized_stateful",
+  "description": "Unlocalized cross-module stateful rate limiter with TTL eviction and monotonic refill invariants.",
+  "test_command": "python -m pytest -q",
+  "baseline_exit_code": 1,
+  "task_prompt": "Run pytest in the workspace, diagnose the failing behavior across the codebase, and fix the root cause without modifying test files.",
+  "status": "active"
+}

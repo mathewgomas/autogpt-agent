@@ -1,0 +1,46 @@
+diff --git a/limiter.py b/limiter.py
+index 602d0ec..12c0d84 100644
+--- a/limiter.py
++++ b/limiter.py
+@@ -24,8 +24,9 @@ class TenantLimiter:
+         if cost <= 0:
+             raise ValueError("cost must be positive")
+         rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=float(self.capacity))
+-        elapsed = now - rec.last_ts
+-        rec.tokens = rec.tokens + elapsed * self.refill_per_sec
++        elapsed = max(0.0, now - rec.last_ts)
++        rec.tokens = min(float(self.capacity), rec.tokens + elapsed * self.refill_per_sec)
++        rec.last_ts = max(rec.last_ts, float(now))
+         if rec.tokens < cost:
+             self.store.save(tenant_id, rec, now=now)
+             return False
+@@ -35,5 +36,5 @@ class TenantLimiter:
+ 
+     def remaining(self, tenant_id: str, now: float) -> float:
+         rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=float(self.capacity))
+-        elapsed = now - rec.last_ts
+-        return rec.tokens + elapsed * self.refill_per_sec
++        elapsed = max(0.0, now - rec.last_ts)
++        return min(float(self.capacity), rec.tokens + elapsed * self.refill_per_sec)
+diff --git a/storage.py b/storage.py
+index 22be489..110e90c 100644
+--- a/storage.py
++++ b/storage.py
+@@ -28,7 +28,7 @@ class BucketStore:
+         initial_tokens: float = float(DEFAULT_CAPACITY),
+     ) -> BucketRecord:
+         rec = self._records.get(tenant_id)
+-        if rec is not None and (now - rec.updated_at) >= self.idle_ttl:
++        if rec is not None and (now - rec.updated_at) > self.idle_ttl:
+             del self._records[tenant_id]
+             rec = None
+         if rec is None:
+@@ -41,6 +41,8 @@ class BucketStore:
+         return rec
+ 
+     def save(self, tenant_id: str, record: BucketRecord, now: Optional[float] = None) -> None:
++        if now is not None:
++            record.updated_at = float(now)
+         self._records[tenant_id] = record
+ 
+     def active_count(self) -> int:
