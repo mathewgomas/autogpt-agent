@@ -26,6 +26,7 @@ from memory.memory import load_recent_memories, save_memory
 from tools.code_index import format_repo_digest
 from tools.test_discovery import detect_test_command
 from tools.symbols import Symbol, format_candidates, list_symbols, resolve_symbol
+from tools.schema_guard import format_object_contracts, validate_domain_attributes
 from tools.excerpts import build_excerpt
 from tools.repair_plan import build_repair_plan, format_repair_plan_prompt
 from tools.registry import TOOL_DEFINITIONS, dispatch_tool
