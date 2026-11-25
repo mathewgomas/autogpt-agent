@@ -1,3 +1,4 @@
+from tools.schema_guard import validate_domain_attributes
 import ast
 import re
 from pathlib import Path
@@ -17,6 +18,16 @@ def write_file(path: str, content: str) -> str:
     if not check["valid"]:
         return f"Rejected write: {check['error']}."
     target = Path(path)
+    if target.suffix == ".py" and not target.name.startswith("test_") and not target.name.endswith("_test.py"):
+        orig_text = target.read_text(encoding="utf-8") if target.exists() else None
+        schema_err = validate_domain_attributes(
+            content,
+            target.parent,
+            original_src=orig_text,
+            target_path=target,
+        )
+        if schema_err:
+            return f"Rejected write: {schema_err}"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"Successfully wrote {len(content)} characters to {path}"
@@ -148,6 +159,15 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
     check = validate_syntax(path, patched)
     if not check["valid"]:
         return f"Rejected patch: {check['error']}."
+    if target.suffix == ".py" and not target.name.startswith("test_") and not target.name.endswith("_test.py"):
+        schema_err = validate_domain_attributes(
+            patched,
+            target.parent,
+            original_src=content,
+            target_path=target,
+        )
+        if schema_err:
+            return f"Rejected patch: {schema_err}"
     target.write_text(patched, encoding="utf-8")
     return f"Successfully patched '{path}'"
 

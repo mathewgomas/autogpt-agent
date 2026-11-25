@@ -404,7 +404,17 @@ def try_apply_fenced_python_patch(content: str, working_dir: str, user_goal: str
             old_src = target.read_text(encoding="utf-8")
             if old_src.strip() == candidate.strip():
                 continue
-            if validate_patch_relevance(old_src, candidate, user_goal) is None and validate_new_imports(old_src, candidate, working_dir) is None:
+            if (
+                validate_patch_relevance(old_src, candidate, user_goal) is None
+                and validate_new_imports(old_src, candidate, working_dir) is None
+                and validate_domain_attributes(
+                    candidate,
+                    working_dir,
+                    original_src=old_src,
+                    target_path=target,
+                )
+                is None
+            ):
                 target.write_text(candidate, encoding="utf-8")
                 return rel_path
     return None
@@ -1759,6 +1769,10 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     msg += build_stateful_diagnosis(
         arithmetic_src, short, failure, cwd=cwd, target_file=target
     )
+    contracts_src = (Path(cwd) / target).read_text(encoding="utf-8") if (cwd and target and (Path(cwd) / target).exists()) else fn_src
+    contracts_block = format_object_contracts(contracts_src, workspace_dir=cwd, fn_name=fn)
+    if contracts_block:
+        msg += f"{contracts_block}\n\n"
     if goal:
         msg += (
             "Original repair requirement (must be followed):\n"
@@ -2526,6 +2540,13 @@ def run_coding_agent() -> None:
                 if candidate is not None and rewrite_error is None:
                     from tools.name_check import undefined_name_error
                     rewrite_error = undefined_name_error(rewrite_src or "", candidate)
+                if candidate is not None and rewrite_error is None:
+                    rewrite_error = validate_domain_attributes(
+                        candidate,
+                        target_working_dir,
+                        original_src=rewrite_src,
+                        target_path=(Path(target_working_dir) / rewrite_target) if rewrite_target else None,
+                    )
                 if candidate is not None and rewrite_error is None:
                     rewrite_error = dropped_imported_helper_error(rewrite_src or "", candidate, rewrite_fn)
                 if candidate is None or rewrite_error is not None:
