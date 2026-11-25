@@ -385,18 +385,30 @@ def build_noop_diagnosis(rel_target: str, source_text: str, failure_text: str) -
 def detect_reasoning_loop(
     recent_thoughts: List[str],
     candidate_thought: str,
-    threshold: float = 0.85,
+    threshold: float = 0.78,
 ) -> bool:
-    """Return True when `candidate_thought` repeats or oscillates back to one of the last 3 reasoning turns."""
+    """Return True on intra-turn degenerate paragraph loops OR cross-turn diagnosis oscillation."""
     import difflib as _difflib
+    from collections import Counter as _Counter
 
-    norm = " ".join((candidate_thought or "").split()).strip()
+    raw = candidate_thought or ""
+    # 1. Intra-turn degenerate repetition (e.g., model repeats the same paragraph 3+ times in one reply)
+    paras = [" ".join(p.split()).strip() for p in raw.split("\n\n") if len(" ".join(p.split()).strip()) >= 80]
+    if paras:
+        counts = _Counter(paras)
+        if max(counts.values()) >= 3:
+            return True
+
+    # 2. Cross-turn repetition / oscillation against last 3 reasoning turns
+    norm = " ".join(raw.split()).strip()
     if len(norm) < 80:
         return False
-    probe = norm[:1200]
+    head_probe = norm[:900]
+    tail_probe = norm[-900:]
     for prev in recent_thoughts[-3:]:
-        ratio = _difflib.SequenceMatcher(None, prev[:1200], probe).ratio()
-        if ratio >= threshold:
+        if _difflib.SequenceMatcher(None, prev[:900], head_probe).ratio() >= threshold:
+            return True
+        if _difflib.SequenceMatcher(None, prev[-900:], tail_probe).ratio() >= threshold:
             return True
     return False
 
@@ -423,7 +435,7 @@ def check_redundant_file_read(
     return None
 
 
-def compact_message_history(messages: List[Dict[str, Any]], keep_recent: int = 6, max_old_chars: int = 400) -> List[Dict[str, Any]]:
+def compact_message_history(messages: List[Dict[str, Any]], keep_recent: int = 4, max_old_chars: int = 280) -> List[Dict[str, Any]]:
     """Keep system/task prefix and the most recent `keep_recent` messages intact; truncate older verbose tool/test payloads."""
     if len(messages) <= keep_recent + 2:
         return [dict(m) for m in messages]

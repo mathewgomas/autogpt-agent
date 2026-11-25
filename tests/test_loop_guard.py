@@ -30,3 +30,12 @@ def test_check_redundant_file_read_blocks_third_read_until_file_changes(tmp_path
     # Modifying the file updates its sha256 digest and resets the read budget
     target.write_text("class BucketStore:\n    def save(self): pass\n", encoding="utf-8")
     assert check_redundant_file_read(counts, target, max_reads=2) is None
+
+
+def test_detect_reasoning_loop_flags_intra_turn_paragraph_stutter():
+    para = (
+        "Wait, I think I see the issue now. The problem is that remaining() calls get_or_create() "
+        "which updates updated_at to 100.0 instead of preserving the existing timestamp."
+    )
+    stuttered = "\n\n".join([para] * 4)
+    assert detect_reasoning_loop([], stuttered) is True
