@@ -165,7 +165,7 @@ def _persist_diagnostics(
         "timed_out": bool(agent_res.get("timed_out")),
         "agent_returncode": agent_res.get("returncode"),
         "post_test_passed": post_test_passed,
-        "oracle_passed": oracle_passed,
+        "oracle_passed": bool(post_test_passed and oracle_passed),
         "workdir": str(workdir),
     }
     (diag_dir / "run.json").write_text(

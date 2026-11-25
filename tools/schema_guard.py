@@ -67,7 +67,15 @@ def _infer_rhs_type(
     rhs: Optional[ast.AST],
     schemas: Dict[str, Set[str]],
     ret_types: Dict[str, str],
+    param_types: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
+    if isinstance(rhs, ast.IfExp):
+        return (
+            _infer_rhs_type(rhs.body, schemas, ret_types, param_types)
+            or _infer_rhs_type(rhs.orelse, schemas, ret_types, param_types)
+        )
+    if isinstance(rhs, ast.Name) and param_types and rhs.id in param_types:
+        return param_types[rhs.id]
     if not isinstance(rhs, ast.Call):
         return None
     if isinstance(rhs.func, ast.Name) and rhs.func.id in schemas:
@@ -119,9 +127,7 @@ def collect_self_attr_types(
                         ):
                             attr_map[sub.target.attr] = sub.annotation.id
                         elif isinstance(sub, ast.Assign):
-                            inferred = _infer_rhs_type(sub.value, schemas, ret_types)
-                            if inferred is None and isinstance(sub.value, ast.Name):
-                                inferred = param_types.get(sub.value.id)
+                            inferred = _infer_rhs_type(sub.value, schemas, ret_types, param_types)
                             if inferred:
                                 for t in sub.targets:
                                     if (

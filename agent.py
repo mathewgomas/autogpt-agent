@@ -2639,6 +2639,27 @@ def run_coding_agent() -> None:
                     break
 
                 tests_verified = False
+                unedited_siblings = [
+                    str(p.relative_to(Path(target_working_dir)))
+                    for p in project_python_files(target_working_dir)
+                    if not is_test_file(p)
+                    and p.name != "__init__.py"
+                    and str(p.relative_to(Path(target_working_dir))) not in files_modified_set
+                ]
+                sibling_hint = (
+                    f" Also inspect/fix unedited collaborator module(s): {unedited_siblings} if the remaining failure originates in shared storage/state."
+                    if unedited_siblings
+                    else ""
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Rewrite applied to {rewrite_target}, but pytest still fails.{sibling_hint}\n"
+                            f"Remaining failure output:\n{out[-3000:]}"
+                        ),
+                    }
+                )
                 last_pytest_exit_code = 1
                 needs_test_verification = True
                 rewrite_attempts += 1

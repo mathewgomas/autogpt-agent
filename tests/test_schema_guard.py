@@ -137,3 +137,23 @@ def test_oracle_passed_cannot_exceed_post_test_passed():
         )
         == OUTCOME_FAIL
     )
+
+
+def test_schema_guard_resolves_ternary_self_store_initialization(tmp_path):
+    _seed_store_workspace(tmp_path)
+    bad_candidate = """
+from typing import Optional
+from storage import BucketStore
+
+class TenantLimiter:
+    def __init__(self, store: Optional[BucketStore] = None):
+        self.store = store if store is not None else BucketStore()
+
+    def allow(self, tenant_id: str, now: float) -> bool:
+        rec = self.store.get(tenant_id)
+        return rec is not None
+"""
+    err = validate_domain_attributes(bad_candidate, tmp_path)
+    assert err is not None
+    assert "self.store.get" in err
+    assert "BucketStore" in err
