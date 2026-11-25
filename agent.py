@@ -381,6 +381,48 @@ def build_noop_diagnosis(rel_target: str, source_text: str, failure_text: str) -
 
 
 
+
+def detect_reasoning_loop(
+    recent_thoughts: List[str],
+    candidate_thought: str,
+    threshold: float = 0.85,
+) -> bool:
+    """Return True when `candidate_thought` repeats or oscillates back to one of the last 3 reasoning turns."""
+    import difflib as _difflib
+
+    norm = " ".join((candidate_thought or "").split()).strip()
+    if len(norm) < 80:
+        return False
+    probe = norm[:1200]
+    for prev in recent_thoughts[-3:]:
+        ratio = _difflib.SequenceMatcher(None, prev[:1200], probe).ratio()
+        if ratio >= threshold:
+            return True
+    return False
+
+
+def check_redundant_file_read(
+    read_counts: Dict[Tuple[str, str], int],
+    target_path: Path,
+    max_reads: int = 2,
+) -> Optional[str]:
+    """Track (resolved_path, content_sha256) reads; return a compact nudge once `max_reads` is exceeded."""
+    import hashlib as _hashlib
+
+    if not target_path.exists() or not target_path.is_file():
+        return None
+    digest = _hashlib.sha256(target_path.read_bytes()).hexdigest()[:12]
+    key = (str(target_path.resolve()), digest)
+    count = read_counts.get(key, 0) + 1
+    read_counts[key] = count
+    if count > max_reads:
+        return (
+            f"Loop Guard: '{target_path.name}' (sha256={digest}) is unchanged and was already read {count - 1} times. "
+            "Do not re-read unchanged files—propose one concrete `patch_file` edit for the remaining failing assertion or stop."
+        )
+    return None
+
+
 def compact_message_history(messages: List[Dict[str, Any]], keep_recent: int = 6, max_old_chars: int = 400) -> List[Dict[str, Any]]:
     """Keep system/task prefix and the most recent `keep_recent` messages intact; truncate older verbose tool/test payloads."""
     if len(messages) <= keep_recent + 2:
@@ -2394,6 +2436,8 @@ def run_coding_agent() -> None:
     rewrite_src: Optional[str] = None
     last_failure = ""
     empty_streak = 0
+    unchanged_read_counts: Dict[Tuple[str, str], int] = {}
+    recent_reasoning_history: List[str] = []
     rejection_streak = 0
     last_sig = None
     repeat_streak = 0
@@ -2502,6 +2546,22 @@ def run_coding_agent() -> None:
                     break
             else:
                 empty_streak = 0
+                raw_thought = (msg.content or "").strip()
+                if raw_thought and detect_reasoning_loop(recent_reasoning_history, raw_thought):
+                    console.print("[bold yellow]⚠ Loop Guard: repetitive reasoning detected; forcing concrete action or exit.[/bold yellow]")
+                    messages.append({"role": "assistant", "content": raw_thought})
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "Loop Guard: You are repeating an earlier diagnosis without changing code. "
+                            "Do NOT re-read files or restate the same theory. Either emit ONE concrete `patch_file` "
+                            "tool call testing a single new hypothesis or conclude without tool calls."
+                        ),
+                    })
+                    recent_reasoning_history.append(" ".join(raw_thought.split()))
+                    continue
+                if raw_thought:
+                    recent_reasoning_history.append(" ".join(raw_thought.split()))
 
             # Process code-only rewrite responses before generic no-tool handling.
             if rewrite_requested and (msg.content or "").strip():
