@@ -1,3 +1,4 @@
+import difflib
 """Unified manifest-driven benchmark runner."""
 from __future__ import annotations
 
@@ -158,7 +159,10 @@ def _persist_diagnostics(
         )
         if diff_res.returncode == 0:
             diff_text = diff_res.stdout
+    if not diff_text and baseline_snap is not None:
+        diff_text = _compute_unified_diff(baseline_snap, _snapshot_workspace_texts(Path(workdir)))
     (diag_dir / "final_diff.patch").write_text(diff_text, encoding="utf-8")
+    (diag_dir / "git.diff").write_text(diff_text, encoding="utf-8")
 
     meta = {
         **record,
@@ -166,12 +170,41 @@ def _persist_diagnostics(
         "agent_returncode": agent_res.get("returncode"),
         "post_test_passed": post_test_passed,
         "oracle_passed": bool(post_test_passed and oracle_passed),
+        "diff_bytes": len(diff_text.encode("utf-8")),
         "workdir": str(workdir),
     }
     (diag_dir / "run.json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return diag_dir
+
+
+
+def _snapshot_workspace_texts(workdir: Path) -> Dict[str, str]:
+    snap: Dict[str, str] = {}
+    for p in sorted(workdir.rglob("*")):
+        if not p.is_file():
+            continue
+        if any(part in p.parts for part in (".git", ".venv", "__pycache__", ".pytest_cache")):
+            continue
+        try:
+            snap[str(p.relative_to(workdir))] = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+    return snap
+
+
+def _compute_unified_diff(before: Dict[str, str], after: Dict[str, str]) -> str:
+    chunks: List[str] = []
+    for rel in sorted(set(before) | set(after)):
+        b_lines = before.get(rel, "").splitlines(keepends=True)
+        a_lines = after.get(rel, "").splitlines(keepends=True)
+        if b_lines == a_lines:
+            continue
+        chunks.extend(
+            difflib.unified_diff(b_lines, a_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}")
+        )
+    return "".join(chunks)
 
 
 def classify_outcome(
@@ -305,6 +338,7 @@ def run_benchmark(
     print("✓ preflight")
 
     ws = materialize_fixture(fixture_dir, workdir=workdir)
+    baseline_ws_texts = _snapshot_workspace_texts(ws)
     print(f"✓ fixture created ({ws})")
 
     baseline_ok = verify_baseline(ws, manifest["test_command"], manifest["baseline_exit_code"])
