@@ -148,7 +148,7 @@ def call_glm_turn(
 ) -> TurnResult:
     """Execute one chat completion turn with 429 exponential backoff and telemetry."""
     prepared = prepare_chat_kwargs(req_kwargs, provider=provider)
-    max_retries = int(os.getenv("ZAI_MAX_RETRIES", "3")) if provider == "z.ai" else 0
+    max_retries = int(os.getenv("ZAI_MAX_RETRIES", "5")) if provider == "z.ai" else 0
     base_backoff_s = float(os.getenv("ZAI_BACKOFF_S", "3.0"))
     turn_delay_s = float(os.getenv("ZAI_TURN_DELAY_S", "1.5")) if provider == "z.ai" else 0.0
 
@@ -180,7 +180,7 @@ def call_glm_turn(
             return turn
         except Exception as exc:
             if attempts <= max_retries and _is_retryable_rate_limit(exc):
-                time.sleep(base_backoff_s * (2 ** (attempts - 1)))
+                time.sleep(min(60.0, base_backoff_s * (2 ** (attempts - 1))))
                 continue
             latency_ms = int(round((time.monotonic() - t0) * 1000))
             err_msg = f"{type(exc).__name__}: {exc}"

@@ -3112,6 +3112,38 @@ def run_coding_agent() -> None:
                 (noop_rejected or edit_rejected)
                 and task_type == "repair"
                 and not rewrite_requested
+                and files_modified
+            ):
+                unedited = [
+                    str(p.relative_to(Path(target_working_dir)))
+                    for p in project_python_files(target_working_dir)
+                    if not is_test_file(p)
+                    and p.name != "__init__.py"
+                    and str(p.relative_to(Path(target_working_dir))) not in files_modified_set
+                ]
+                noop_rejected = False
+                edit_rejected = False
+                hint = (
+                    f" Inspect unedited collaborator module(s) {unedited} with read_file if the remaining failure is in shared storage/state."
+                    if unedited
+                    else ""
+                )
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            f"Previous edit was rejected ({last_edit_error or 'no-op edit'}). "
+                            "Call read_file on the target file to inspect current lines before calling patch_file."
+                            f"{hint}"
+                        ),
+                    }
+                )
+                continue
+
+            if (
+                (noop_rejected or edit_rejected)
+                and task_type == "repair"
+                and not rewrite_requested
             ):
                 cands = [
                     p for p in tb_paths

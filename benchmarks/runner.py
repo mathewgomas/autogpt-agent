@@ -133,6 +133,7 @@ def _persist_diagnostics(
     post_test_passed: bool,
     oracle_passed: bool,
     record: Dict[str, Any],
+    baseline_snap: Optional[Dict[str, str]] = None,
 ) -> Path:
     """Persist per-run stdout, stderr, final workspace diff, and run metadata."""
     base_results = Path(results_dir) if results_dir is not None else (REPO_ROOT / "results")
