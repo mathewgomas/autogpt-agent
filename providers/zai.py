@@ -130,7 +130,13 @@ class EpisodeTracker:
 
 def _is_retryable_rate_limit(exc: Exception) -> bool:
     msg = f"{type(exc).__name__}: {exc}".lower()
-    return "429" in msg or "rate limit" in msg or "temporarily overloaded" in msg
+    return (
+        "429" in msg
+        or "rate limit" in msg
+        or "temporarily overloaded" in msg
+        or "error code: 500" in msg
+        or "internalservererror" in msg
+    )
 
 
 def call_glm_turn(

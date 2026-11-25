@@ -380,6 +380,28 @@ def build_noop_diagnosis(rel_target: str, source_text: str, failure_text: str) -
     )
 
 
+
+def compact_message_history(messages: List[Dict[str, Any]], keep_recent: int = 6, max_old_chars: int = 400) -> List[Dict[str, Any]]:
+    """Keep system/task prefix and the most recent `keep_recent` messages intact; truncate older verbose tool/test payloads."""
+    if len(messages) <= keep_recent + 2:
+        return [dict(m) for m in messages]
+    head = [dict(m) for m in messages[:2]]
+    middle = messages[2:-keep_recent]
+    tail = [dict(m) for m in messages[-keep_recent:]]
+    compacted_mid: List[Dict[str, Any]] = []
+    for m in middle:
+        cm = dict(m)
+        content = cm.get("content")
+        if isinstance(content, str) and len(content) > max_old_chars:
+            cm["content"] = (
+                content[: max_old_chars // 2]
+                + f"\n... [compacted {len(content) - max_old_chars} chars] ...\n"
+                + content[-max_old_chars // 2 :]
+            )
+        compacted_mid.append(cm)
+    return head + compacted_mid + tail
+
+
 def is_valid_pytest_pass(result: Dict[str, Any]) -> bool:
     """Returns True only when pytest exited 0 and actually executed passing tests."""
     try:
@@ -2395,7 +2417,7 @@ def run_coding_agent() -> None:
                 ]
                 req_kwargs: Dict[str, Any] = {
                     "model": active_model,
-                    "messages": messages,
+                    "messages": compact_message_history(messages),
                     "temperature": 0.35 if (rejection_streak > 0 or rewrite_rejection_streak > 0) else 0.15,
                     "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "1024")) if task_type == "repair" else 512,
                     "frequency_penalty": 0.2,
