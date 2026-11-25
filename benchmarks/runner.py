@@ -1,6 +1,6 @@
-import difflib
 """Unified manifest-driven benchmark runner."""
 from __future__ import annotations
+import difflib
 
 import argparse
 import json
