@@ -90,3 +90,24 @@ def test_not_found_target_block_reports_sibling_test_file(tmp_path):
     test_f.write_text("def test_bucket():\n    assert True\n", encoding="utf-8")
     out = patch_file(str(impl), "def test_bucket():", "def test_bucket():\n    pass")
     assert "That block is from test_rate_limiter.py; copy it from" in out
+
+
+def test_patch_file_stale_target_block_includes_current_function_body(tmp_path):
+    p = tmp_path / "limiter.py"
+    p.write_text(
+        "class TenantLimiter:\n"
+        "    def allow(self, cost: int = 1) -> bool:\n"
+        "        self.tokens -= cost\n"
+        "        self.last_ts = 10.0\n"
+        "        return True\n",
+        encoding="utf-8",
+    )
+    stale_block = (
+        "    def allow(self, cost: int = 1) -> bool:\n"
+        "        self.tokens -= cost\n"
+        "        return True"
+    )
+    out = patch_file(str(p), stale_block, "    def allow(self, cost: int = 1) -> bool:\n        return False")
+    assert out.startswith(f"Error: target_block not found in '{p}'.")
+    assert f"Current `allow` in '{p}':" in out
+    assert "self.last_ts = 10.0" in out
