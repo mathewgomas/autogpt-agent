@@ -464,6 +464,11 @@ def check_redundant_file_read(
     return None
 
 
+def update_non_mutating_streak(streak: int, turn_made_code_edit: bool) -> int:
+    """Reset consecutive non-mutating turn count on a successful file edit, otherwise increment."""
+    return 0 if turn_made_code_edit else streak + 1
+
+
 def compact_message_history(messages: List[Dict[str, Any]], keep_recent: int = 4, max_old_chars: int = 280) -> List[Dict[str, Any]]:
     """Keep system/task prefix and the most recent `keep_recent` messages intact; truncate older verbose tool/test payloads."""
     if len(messages) <= keep_recent + 2:
@@ -2529,6 +2534,7 @@ def run_coding_agent() -> None:
     last_failure = ""
     empty_streak = 0
     reasoning_loop_streak = 0
+    non_mutating_streak = 0
     unchanged_read_counts: Dict[Tuple[str, str], int] = {}
     recent_reasoning_history: List[str] = []
     last_edit_path = ""
@@ -3025,6 +3031,7 @@ def run_coding_agent() -> None:
                 repeat_streak = 0
             last_sig = sig
 
+            turn_made_code_edit = False
             for call_id, fn_name, raw_args in normalized_calls:
                 if isinstance(raw_args, dict):
                     args = dict(raw_args)
@@ -3168,6 +3175,7 @@ def run_coding_agent() -> None:
                     last_edit_error = ""
                     last_edit_fn = ""
                     files_modified = True
+                    turn_made_code_edit = True
                     mod_rel = str(args.get("path", "")).lstrip("./")
                     if mod_rel:
                         files_modified_set.add(mod_rel)
@@ -3313,6 +3321,28 @@ def run_coding_agent() -> None:
 
             if deterministic_fix_succeeded:
                 break
+
+            if task_type == "repair" and not rewrite_requested:
+                non_mutating_streak = update_non_mutating_streak(
+                    non_mutating_streak, turn_made_code_edit
+                )
+                if non_mutating_streak >= 5:
+                    console.print(
+                        "[bold red]✗ Stagnation Guard: 5 consecutive turns without code changes; aborting.[/bold red]"
+                    )
+                    break
+                if non_mutating_streak == 3:
+                    console.print(
+                        "[bold yellow]⚠ Stagnation Guard: 3 consecutive non-mutating turns; forcing code edit or exit.[/bold yellow]"
+                    )
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "Stagnation Guard: 3 consecutive turns have run without modifying any source file. "
+                            "Do NOT run more diagnostic probes or re-read files—either apply ONE concrete `patch_file` "
+                            "edit testing your hypothesis now or conclude without tool calls."
+                        ),
+                    })
 
             if (
                 (noop_rejected or edit_rejected)

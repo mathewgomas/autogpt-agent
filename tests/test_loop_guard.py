@@ -157,3 +157,15 @@ def test_detect_repetitive_reasoning_block_allows_normal_structured_diagnosis():
         "3. `TenantLimiter.allow` must clamp negative elapsed time to 0.0 and cap refilled tokens at `float(self.capacity)`."
     )
     assert detect_repetitive_reasoning_block(normal) is False
+
+
+def test_update_non_mutating_streak_increments_and_resets():
+    from agent import update_non_mutating_streak
+
+    streak = 0
+    streak = update_non_mutating_streak(streak, False)
+    streak = update_non_mutating_streak(streak, False)
+    streak = update_non_mutating_streak(streak, False)
+    assert streak == 3
+    streak = update_non_mutating_streak(streak, True)
+    assert streak == 0
