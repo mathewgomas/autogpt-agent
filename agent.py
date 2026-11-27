@@ -2451,6 +2451,7 @@ def run_coding_agent() -> None:
     reasoning_loop_streak = 0
     unchanged_read_counts: Dict[Tuple[str, str], int] = {}
     recent_reasoning_history: List[str] = []
+    last_edit_path = ""
     rejection_streak = 0
     last_sig = None
     repeat_streak = 0
@@ -3033,6 +3034,7 @@ def run_coding_agent() -> None:
                             else:
                                 edit_rejected = True
                                 last_edit_fn = fn_name
+                                last_edit_path = str(args.get("path", "")).strip()
                                 last_edit_error = edit_error_text(result)
                     except Exception as e:
                         result = {"error": f"Dispatcher exception on {fn_name}: {e}"}
@@ -3221,6 +3223,16 @@ def run_coding_agent() -> None:
                 continue
 
             if (
+                edit_rejected
+                and not noop_rejected
+                and task_type == "repair"
+                and not rewrite_requested
+                and "Current `" in (last_edit_error or "")
+            ):
+                edit_rejected = False
+                continue
+
+            if (
                 (noop_rejected or edit_rejected)
                 and task_type == "repair"
                 and not rewrite_requested
@@ -3229,6 +3241,13 @@ def run_coding_agent() -> None:
                     p for p in tb_paths
                     if not is_test_file(Path(p)) and (Path(target_working_dir) / p).exists()
                 ]
+                if (
+                    last_edit_path
+                    and not is_test_file(Path(last_edit_path))
+                    and (Path(target_working_dir) / last_edit_path).exists()
+                    and last_edit_path not in cands
+                ):
+                    cands = [last_edit_path] + cands
                 if cands:
                     target, fn = pick_target(last_failure or init_out, cands, target_working_dir)
                     if not target:
