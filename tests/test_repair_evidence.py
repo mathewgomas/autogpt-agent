@@ -3,6 +3,8 @@ from agent import (
     failing_test_source,
     failure_evidence,
     rewrite_limit_reached,
+    update_pytest_failure_state,
+    repeated_failure_rewrite_due,
 )
 from tools.file_tools import patch_file
 
@@ -79,3 +81,80 @@ def test_patch_file_accepts_a_whole_function(tmp_path):
     out = patch_file(str(p), "def f(x):\n    return x", "def f(x):\n    return x + 1")
     assert out.startswith("Successfully patched")
     assert "return x + 1" in p.read_text(encoding="utf-8")
+
+
+
+def test_pytest_failure_state_counts_repeats_and_resets_on_success():
+    signature, count = update_pytest_failure_state(1, "same failure", None, 0)
+    assert signature == (1, "same failure")
+    assert count == 1
+
+    signature, count = update_pytest_failure_state(1, "same failure", signature, count)
+    assert count == 2
+
+    signature, count = update_pytest_failure_state(1, "different failure", signature, count)
+    assert signature == (1, "different failure")
+    assert count == 1
+
+    signature, count = update_pytest_failure_state(0, "", signature, count)
+    assert signature is None
+    assert count == 0
+
+
+def test_repeated_failure_recovery_threshold_is_not_an_exact_match():
+    assert repeated_failure_rewrite_due(2, "repair", False) is False
+    assert repeated_failure_rewrite_due(3, "repair", False) is True
+    assert repeated_failure_rewrite_due(4, "repair", False) is True
+    assert repeated_failure_rewrite_due(4, "repair", True) is False
+    assert repeated_failure_rewrite_due(4, "review", False) is False
+
+
+def test_apply_deterministic_retry_result_preserves_failure_state_unless_passed(tmp_path):
+    from agent import apply_deterministic_retry_result
+
+    prev_sig = (1, "FAILED test_limiter.py::test_x")
+    prev_failure = "FAILED test_limiter.py::test_x"
+    target_fp = tmp_path / "limiter.py"
+    target_fp.write_text("stale_snapshot\n", encoding="utf-8")
+
+    # 1. None (pattern not applicable): leaves signature, count, and last_failure untouched; restores file
+    ok, fail_out, sig, count = apply_deterministic_retry_result(
+        None,
+        prev_failure,
+        prev_sig,
+        2,
+        target_fp=target_fp,
+        restore_src="edited_by_model\n",
+    )
+    assert ok is False
+    assert fail_out == prev_failure
+    assert sig == prev_sig
+    assert count == 2
+    assert target_fp.read_text(encoding="utf-8") == "edited_by_model\n"
+
+    # 2. Failed retry (False, det_err): leaves model failure state untouched; restores file
+    target_fp.write_text("stale_snapshot\n", encoding="utf-8")
+    ok, fail_out, sig, count = apply_deterministic_retry_result(
+        (False, "DIFFERENT deterministic failure"),
+        prev_failure,
+        prev_sig,
+        2,
+        target_fp=target_fp,
+        restore_src="edited_by_model\n",
+    )
+    assert ok is False
+    assert fail_out == prev_failure
+    assert sig == prev_sig
+    assert count == 2
+    assert target_fp.read_text(encoding="utf-8") == "edited_by_model\n"
+
+    # 3. Successful retry (True, pass_out): marks succeeded and resets failure tracking
+    ok, fail_out, sig, count = apply_deterministic_retry_result(
+        (True, "5 passed in 0.02s"),
+        prev_failure,
+        prev_sig,
+        2,
+    )
+    assert ok is True
+    assert sig is None
+    assert count == 0

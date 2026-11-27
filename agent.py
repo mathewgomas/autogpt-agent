@@ -1032,6 +1032,27 @@ def rewrite_limit_reached(
     return target_attempts >= per_target or total_attempts >= total
 
 
+def update_pytest_failure_state(
+    exit_code: int,
+    output: str,
+    previous_signature: Optional[Tuple[int, str]],
+    previous_count: int,
+) -> Tuple[Optional[Tuple[int, str]], int]:
+    """Track consecutive pytest failures and reset the state after success."""
+    if exit_code == 0:
+        return None, 0
+    signature = (int(exit_code), str(output).strip()[:500])
+    count = previous_count + 1 if signature == previous_signature else 1
+    return signature, count
+
+
+def repeated_failure_rewrite_due(
+    failure_count: int, task_type: str, rewrite_requested: bool
+) -> bool:
+    """Keep rewrite recovery eligible after its threshold until requested."""
+    return failure_count >= 3 and task_type == "repair" and not rewrite_requested
+
+
 def failing_test_context(src: str, node: ast.AST) -> str:
     """Test source with its decorators and the same-file fixtures it uses."""
     lines = src.splitlines()
@@ -1674,6 +1695,25 @@ def try_deterministic_stale_cursor(cwd: str, target: str, fn: str, src: str):
     if not ok:
         path.write_text(src, encoding="utf-8")
     return ok, out
+
+
+def apply_deterministic_retry_result(
+    res: Optional[Tuple[bool, str]],
+    last_failure: Optional[str],
+    last_failure_sig: Optional[Tuple[int, str]],
+    same_failure_count: int,
+    target_fp: Optional[Path] = None,
+    restore_src: Optional[str] = None,
+) -> Tuple[bool, Optional[str], Optional[Tuple[int, str]], int]:
+    """Apply deterministic retry outcome without mutating model failure state on None or failed retry."""
+    if res and res[0]:
+        new_sig, new_count = update_pytest_failure_state(
+            0, res[1], last_failure_sig, same_failure_count
+        )
+        return True, last_failure, new_sig, new_count
+    if target_fp is not None and restore_src is not None:
+        target_fp.write_text(restore_src, encoding="utf-8")
+    return False, last_failure, last_failure_sig, same_failure_count
 
 
 def build_stateful_diagnosis(
@@ -2555,7 +2595,13 @@ def run_coding_agent() -> None:
                     ]
                     if cands:
                         if not last_failure:
-                            _, last_failure = run_pytest(target_working_dir)
+                            baseline_ok, last_failure = run_pytest(target_working_dir)
+                            last_failure_sig, same_failure_count = update_pytest_failure_state(
+                                0 if baseline_ok else 1,
+                                last_failure,
+                                last_failure_sig,
+                                same_failure_count,
+                            )
                         target, fn = pick_target(last_failure, cands, target_working_dir)
                         src = str(dispatch_tool("read_file", {"path": str(Path(target_working_dir) / target)}))
                         rewrite_target = target
@@ -2773,6 +2819,10 @@ def run_coding_agent() -> None:
 
                 ok, out = run_pytest(target_working_dir)
                 last_failure = out
+                last_pytest_exit_code = 0 if ok else 1
+                last_failure_sig, same_failure_count = update_pytest_failure_state(
+                    last_pytest_exit_code, out, last_failure_sig, same_failure_count
+                )
 
                 if ok:
                     tests_verified = True
@@ -2927,6 +2977,11 @@ def run_coding_agent() -> None:
                     if not (tests_verified and last_pytest_exit_code == 0):
                         console.print("[bold yellow]⚠ Post-Patch Verification Guard: running pytest before allowing completion...[/bold yellow]")
                         ok, out = run_pytest(target_working_dir)
+                        last_failure = out
+                        last_pytest_exit_code = 0 if ok else 1
+                        last_failure_sig, same_failure_count = update_pytest_failure_state(
+                            last_pytest_exit_code, out, last_failure_sig, same_failure_count
+                        )
                         needs_test_verification = False
                         if ok:
                             tests_verified = True
@@ -2956,7 +3011,7 @@ def run_coding_agent() -> None:
             sig = json.dumps([(n, a) for _, n, a in normalized_calls], sort_keys=True, default=str)
             if sig == last_sig:
                 repeat_streak += 1
-                # One extra identical run lets the repeated-failure rewrite (same_failure_count == 3) fire.
+                # One extra identical run lets repeated-failure recovery reach its threshold.
                 recovery_pending = (
                     repeat_streak == 2
                     and task_type == "repair"
@@ -3138,8 +3193,9 @@ def run_coding_agent() -> None:
 
                     if is_valid_pytest_pass(result):
                         tests_verified = True
-                        last_failure_sig = None
-                        same_failure_count = 0
+                        last_failure_sig, same_failure_count = update_pytest_failure_state(
+                            0, "", last_failure_sig, same_failure_count
+                        )
                         console.print(
                             "[bold green]✓ Verification passed: pytest exited with 0![/bold green]"
                         )
@@ -3150,6 +3206,10 @@ def run_coding_agent() -> None:
                             f"{result.get('stdout', '')}\n"
                             f"{result.get('stderr', '')}"
                         ).strip()
+                        last_failure = combined_out
+                        last_failure_sig, same_failure_count = update_pytest_failure_state(
+                            exit_code, combined_out, last_failure_sig, same_failure_count
+                        )
 
                         if (
                             files_modified
@@ -3172,7 +3232,17 @@ def run_coding_agent() -> None:
                                     res = try_deterministic_stale_cursor(
                                         target_working_dir, target, fn, base_src
                                     )
-                                    if res and res[0]:
+                                    det_ok, last_failure, last_failure_sig, same_failure_count = (
+                                        apply_deterministic_retry_result(
+                                            res,
+                                            last_failure,
+                                            last_failure_sig,
+                                            same_failure_count,
+                                            target_fp=target_fp,
+                                            restore_src=cur_edited_src,
+                                        )
+                                    )
+                                    if det_ok:
                                         deterministic_fix = True
                                         deterministic_fix_succeeded = True
                                         files_modified = True
@@ -3184,16 +3254,6 @@ def run_coding_agent() -> None:
                                             "[bold green]✓ Deterministic stale-cursor fix applied; pytest passed.[/bold green]"
                                         )
                                         break
-                                    else:
-                                        target_fp.write_text(cur_edited_src, encoding="utf-8")
-
-                        sig = (exit_code, combined_out[:500])
-
-                        if sig == last_failure_sig:
-                            same_failure_count += 1
-                        else:
-                            last_failure_sig = sig
-                            same_failure_count = 1
 
                         stderr_head = "\n".join(
                             str(result.get("stderr", "") or "").splitlines()[:5]
@@ -3323,7 +3383,15 @@ def run_coding_agent() -> None:
                     if fn and not deterministic_tried and os.getenv("ENABLE_STATEFUL_AUTOFIX", "0") == "1":
                         deterministic_tried = True
                         res = try_deterministic_stale_cursor(target_working_dir, target, fn, src)
-                        if res and res[0]:
+                        det_ok, last_failure, last_failure_sig, same_failure_count = (
+                            apply_deterministic_retry_result(
+                                res,
+                                last_failure,
+                                last_failure_sig,
+                                same_failure_count,
+                            )
+                        )
+                        if det_ok:
                             deterministic_fix = True
                             files_modified = True
                             files_modified_set.add(target)
@@ -3332,8 +3400,6 @@ def run_coding_agent() -> None:
                             needs_test_verification = False
                             console.print("[bold green]✓ Deterministic stale-cursor fix applied; pytest passed.[/bold green]")
                             break
-                        elif res:
-                            last_failure = res[1]
                     fnode = find_func(src, fn) if fn else None
                     fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
                     diag_msg = (
@@ -3388,7 +3454,9 @@ def run_coding_agent() -> None:
             if files_modified and tests_verified:
                 break
 
-            if same_failure_count == 3 and task_type == "repair" and not rewrite_requested:
+            if repeated_failure_rewrite_due(
+                same_failure_count, task_type, rewrite_requested
+            ):
                 cands = [
                     cand for cand in tb_paths
                     if not is_test_file(Path(cand)) and (Path(target_working_dir) / cand).exists()
