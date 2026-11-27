@@ -328,3 +328,65 @@ def test_format_repo_context_flags_unused_callee_parameter(tmp_path):
     failure = "= FAILURES =\nFAILED test_limiter.py::test_allow\nlimiter.py:6: AssertionError\n"
     ctx = format_repo_context(str(tmp_path), failure)
     assert "Unused callee parameters: storage.py::BucketStore.save ignores parameter 'now'" in ctx
+
+
+def test_repair_bootstrap_includes_repo_graph_unused_callee_hint_when_enabled(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import agent
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "storage.py").write_text(
+        "class BucketStore:\n"
+        "    def __init__(self):\n"
+        "        self._records = {}\n"
+        "    def save(self, tenant_id, record, now=None):\n"
+        "        self._records[tenant_id] = record\n",
+        encoding="utf-8",
+    )
+    (workspace / "limiter.py").write_text(
+        "from storage import BucketStore\n"
+        "class TenantLimiter:\n"
+        "    def __init__(self):\n"
+        "        self.store = BucketStore()\n"
+        "    def allow(self, tenant_id, now=0.0):\n"
+        "        self.store.save(tenant_id, None, now=now)\n"
+        "        return False\n",
+        encoding="utf-8",
+    )
+    (workspace / "test_limiter.py").write_text(
+        "from limiter import TenantLimiter\n"
+        "def test_allow():\n"
+        "    assert TenantLimiter().allow('t1', now=1.0) is True\n",
+        encoding="utf-8",
+    )
+
+    class StopAfterFirstCall(Exception):
+        pass
+
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs)
+        raise StopAfterFirstCall
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+    answers = iter(["Fix TenantLimiter.allow so test_limiter.py passes.", str(workspace)])
+    monkeypatch.setenv("ENABLE_REPO_GRAPH", "1")
+    monkeypatch.setenv("ENABLE_REPAIR_PLAN", "0")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(agent.Prompt, "ask", lambda *a, **k: next(answers))
+    monkeypatch.setattr(agent.Confirm, "ask", lambda *a, **k: False)
+    monkeypatch.setattr(agent, "OpenAI", lambda *a, **k: client)
+    monkeypatch.setattr(agent, "save_memory", lambda *a, **k: None)
+
+    try:
+        agent.run_coding_agent()
+    except StopAfterFirstCall:
+        pass
+
+    assert len(captured) == 1
+    first_prompt = "\n".join(str(m.get("content", "")) for m in captured[0]["messages"])
+    assert "CROSS-MODULE CALL & DEPENDENCY CONTEXT:" in first_prompt
+    assert "Unused callee parameters: storage.py::BucketStore.save ignores parameter 'now'" in first_prompt

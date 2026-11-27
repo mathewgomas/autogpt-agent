@@ -2377,6 +2377,16 @@ def run_coding_agent() -> None:
                     + "\n\n"
                 )
 
+            repo_context_section = ""
+            if not plan_section:
+                _repo_ctx = _build_repo_context(target_working_dir, init_out, target="")
+                if _repo_ctx:
+                    repo_context_section = (
+                        "CROSS-MODULE CALL & DEPENDENCY CONTEXT:\n"
+                        + _repo_ctx
+                        + "\n\n"
+                    )
+
             messages[-1]["content"] = (
                 f"{user_goal}\n\n"
                 f"Initial `{test_cmd}` failed (exit_code={init_exit}):\n{init_out}\n\n"
@@ -2386,6 +2396,7 @@ def run_coding_agent() -> None:
                 f"{test_blob or '(No test source files loaded.)'}\n\n"
                 f"{initial_diagnostic_section}"
                 f"{plan_section}"
+                f"{repo_context_section}"
                 "Repair rules:\n"
                 "1. Modify only requested implementation files, and edit each function ONLY inside the exact file where it is defined.\n"
                 "2. Copy patch_file target_block verbatim from that target implementation file, never from another module or test file.\n"
