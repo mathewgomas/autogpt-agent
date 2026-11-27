@@ -2448,6 +2448,7 @@ def run_coding_agent() -> None:
     rewrite_src: Optional[str] = None
     last_failure = ""
     empty_streak = 0
+    reasoning_loop_streak = 0
     unchanged_read_counts: Dict[Tuple[str, str], int] = {}
     recent_reasoning_history: List[str] = []
     rejection_streak = 0
@@ -2560,6 +2561,12 @@ def run_coding_agent() -> None:
                 empty_streak = 0
                 raw_thought = (msg.content or "").strip()
                 if raw_thought and detect_reasoning_loop(recent_reasoning_history, raw_thought):
+                    reasoning_loop_streak += 1
+                    if reasoning_loop_streak >= 3:
+                        console.print(
+                            "[bold red]✗ Loop Guard: repeated reasoning 3 times without progress; aborting.[/bold red]"
+                        )
+                        break
                     console.print("[bold yellow]⚠ Loop Guard: repetitive reasoning detected; forcing concrete action or exit.[/bold yellow]")
                     messages.append({"role": "assistant", "content": raw_thought})
                     messages.append({
@@ -2572,6 +2579,7 @@ def run_coding_agent() -> None:
                     })
                     recent_reasoning_history.append(" ".join(raw_thought.split()))
                     continue
+                reasoning_loop_streak = 0
                 if raw_thought:
                     recent_reasoning_history.append(" ".join(raw_thought.split()))
 
