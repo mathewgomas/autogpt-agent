@@ -6,3 +6,4 @@ logs/
 !/memory/memory.py
 *.log
 results/
+node_modules
