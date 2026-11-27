@@ -134,3 +134,26 @@ def test_loop_guard_resets_after_progress(monkeypatch, tmp_path):
     calls = _install_loop_fakes(monkeypatch, tmp_path, turns)
     agent.run_coding_agent()
     assert calls["n"] == 7
+
+
+def test_detect_repetitive_reasoning_block_catches_single_paragraph_sentence_loop():
+    from agent import detect_repetitive_reasoning_block, detect_reasoning_loop
+
+    degenerated = (
+        "I see the issue now. "
+        + "Let me check if the issue is that get_or_create is being called in remaining() which doesn't update last_ts when now < rec.last_ts. But I already added that logic. "
+        * 12
+    )
+    assert detect_repetitive_reasoning_block(degenerated) is True
+    assert detect_reasoning_loop([], degenerated) is True
+
+
+def test_detect_repetitive_reasoning_block_allows_normal_structured_diagnosis():
+    from agent import detect_repetitive_reasoning_block
+
+    normal = (
+        "1. `BucketStore.get_or_create` evicts records when `(now - rec.updated_at) >= self.idle_ttl` instead of strictly `>`.\n"
+        "2. `BucketStore.save` accepts `now: Optional[float] = None` but never updates `record.updated_at = float(now)`.\n"
+        "3. `TenantLimiter.allow` must clamp negative elapsed time to 0.0 and cap refilled tokens at `float(self.capacity)`."
+    )
+    assert detect_repetitive_reasoning_block(normal) is False

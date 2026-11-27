@@ -382,22 +382,51 @@ def build_noop_diagnosis(rel_target: str, source_text: str, failure_text: str) -
 
 
 
+def detect_repetitive_reasoning_block(candidate_thought: str) -> bool:
+    """Return True when a single model reply degenerates into repeated paragraphs, sentences, or word n-grams."""
+    from collections import Counter as _Counter
+
+    raw = candidate_thought or ""
+    if not raw.strip():
+        return False
+
+    # 1. Repeated paragraphs (>= 3 identical paragraphs of >= 80 chars)
+    paras = [" ".join(p.split()).strip() for p in raw.split("\n\n") if len(" ".join(p.split()).strip()) >= 80]
+    if paras and max(_Counter(paras).values()) >= 3:
+        return True
+
+    # Strip fenced code blocks so legitimate repetitive test/table literals aren't flagged
+    prose = re.sub(r"```[\s\S]*?```", " ", raw)
+    norm = " ".join(prose.split()).strip()
+    if len(norm) < 200:
+        return False
+
+    # 2. Repeated sentences inside a single paragraph (>= 4 identical sentences of >= 40 chars)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", norm) if len(s.strip()) >= 40]
+    if sentences and max(_Counter(sentences).values()) >= 4:
+        return True
+
+    # 3. Sliding 10-word n-gram window (>= 5 exact repeats across >= 60 words)
+    words = norm.lower().split()
+    if len(words) >= 60:
+        ngrams = [" ".join(words[i : i + 10]) for i in range(len(words) - 9)]
+        if ngrams and max(_Counter(ngrams).values()) >= 5:
+            return True
+
+    return False
+
+
 def detect_reasoning_loop(
     recent_thoughts: List[str],
     candidate_thought: str,
     threshold: float = 0.78,
 ) -> bool:
-    """Return True on intra-turn degenerate paragraph loops OR cross-turn diagnosis oscillation."""
+    """Return True on intra-turn degenerate repetition OR cross-turn diagnosis oscillation."""
     import difflib as _difflib
-    from collections import Counter as _Counter
 
     raw = candidate_thought or ""
-    # 1. Intra-turn degenerate repetition (e.g., model repeats the same paragraph 3+ times in one reply)
-    paras = [" ".join(p.split()).strip() for p in raw.split("\n\n") if len(" ".join(p.split()).strip()) >= 80]
-    if paras:
-        counts = _Counter(paras)
-        if max(counts.values()) >= 3:
-            return True
+    if detect_repetitive_reasoning_block(raw):
+        return True
 
     # 2. Cross-turn repetition / oscillation against last 3 reasoning turns
     norm = " ".join(raw.split()).strip()
@@ -2570,6 +2599,29 @@ def run_coding_agent() -> None:
                 if empty_streak >= 3:
                     console.print("[bold red]✗ Model returned 3 empty replies; aborting.[/bold red]")
                     break
+            elif (
+                not rewrite_requested
+                and (msg.content or "").strip()
+                and detect_repetitive_reasoning_block((msg.content or "").strip())
+            ):
+                empty_streak = 0
+                raw_thought = (msg.content or "").strip()
+                reasoning_loop_streak += 1
+                if reasoning_loop_streak >= 2:
+                    console.print(
+                        "[bold red]✗ Loop Guard: intra-turn degenerate reasoning loop detected; aborting.[/bold red]"
+                    )
+                    break
+                console.print("[bold yellow]⚠ Loop Guard: intra-turn repetitive reasoning detected; requesting concise action.[/bold yellow]")
+                messages.append({"role": "assistant", "content": raw_thought[:600]})
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        "Loop Guard: Your previous thought degenerated into repeated text. "
+                        "Stop repeating prose and emit ONLY a single concise `patch_file` tool call or conclude."
+                    ),
+                })
+                continue
             else:
                 empty_streak = 0
                 raw_thought = (msg.content or "").strip()
