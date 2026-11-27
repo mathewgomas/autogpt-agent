@@ -303,3 +303,28 @@ def test_build_repo_context_skips_single_module_and_includes_multimodule_archite
     )
     assert "Repository dependency & call context (read-only architectural overview):" in prompt
     assert "Primary target: tax.py" in prompt
+
+
+def test_format_repo_context_flags_unused_callee_parameter(tmp_path):
+    from tools.repo_graph import format_repo_context
+
+    (tmp_path / "storage.py").write_text(
+        "class BucketStore:\n"
+        "    def __init__(self):\n"
+        "        self._records = {}\n"
+        "    def save(self, tenant_id, record, now=None):\n"
+        "        self._records[tenant_id] = record\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "limiter.py").write_text(
+        "from storage import BucketStore\n"
+        "class TenantLimiter:\n"
+        "    def __init__(self):\n"
+        "        self.store = BucketStore()\n"
+        "    def allow(self, tenant_id, now=0.0):\n"
+        "        self.store.save(tenant_id, None, now=now)\n",
+        encoding="utf-8",
+    )
+    failure = "= FAILURES =\nFAILED test_limiter.py::test_allow\nlimiter.py:6: AssertionError\n"
+    ctx = format_repo_context(str(tmp_path), failure)
+    assert "Unused callee parameters: storage.py::BucketStore.save ignores parameter 'now'" in ctx

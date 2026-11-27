@@ -328,7 +328,29 @@ def summarize_call_relationships(
         if not symbols:
             continue
 
+        class_attr_instances: Dict[Tuple[str, str], Tuple[str, str]] = {}
         for sym in symbols:
+            if "." not in sym.qualname:
+                continue
+            cls_owner = sym.qualname.split(".", 1)[0]
+            for node in ast.walk(sym.node):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                    if isinstance(node.value.func, ast.Name) and node.value.func.id in bindings:
+                        b = bindings[node.value.func.id]
+                        if b.target_symbol and b.target_symbol in repo.defined_classes.get(b.target_module, []):
+                            for tgt in node.targets:
+                                if (
+                                    isinstance(tgt, ast.Attribute)
+                                    and isinstance(tgt.value, ast.Name)
+                                    and tgt.value.id == "self"
+                                ):
+                                    class_attr_instances[(cls_owner, tgt.attr)] = (
+                                        b.target_module,
+                                        b.target_symbol,
+                                    )
+
+        for sym in symbols:
+            cls_owner = sym.qualname.split(".", 1)[0] if "." in sym.qualname else ""
             local_instances: Dict[str, Tuple[str, str]] = {}
             for node in ast.walk(sym.node):
                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
@@ -370,6 +392,21 @@ def summarize_call_relationships(
                         inst_mod, inst_cls = local_instances[recv]
                         resolved = _resolve_target_symbol(
                             repo, inst_mod, f"{inst_cls}.{attr}"
+                        )
+                        if resolved:
+                            callee_mod, callee_sym = inst_mod, resolved
+                elif (
+                    cls_owner
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Attribute)
+                    and isinstance(node.func.value.value, ast.Name)
+                    and node.func.value.value.id == "self"
+                ):
+                    inst_info = class_attr_instances.get((cls_owner, node.func.value.attr))
+                    if inst_info:
+                        inst_mod, inst_cls = inst_info
+                        resolved = _resolve_target_symbol(
+                            repo, inst_mod, f"{inst_cls}.{node.func.attr}"
                         )
                         if resolved:
                             callee_mod, callee_sym = inst_mod, resolved
@@ -633,6 +670,90 @@ def _scope_line(cwd: str, target: str, max_names: int = 12) -> str:
     )
 
 
+def _unused_callee_param_notes(
+    cwd: str,
+    edges: Sequence[CallEdge],
+    max_notes: int = 3,
+) -> List[str]:
+    """Flag non-self/cls parameters accepted by cross-module callees but never referenced in their bodies."""
+    if not cwd or not edges:
+        return []
+    root = Path(cwd)
+    parsed_cache: Dict[str, Optional[ast.AST]] = {}
+    notes: List[str] = []
+    seen: Set[Tuple[str, str, str]] = set()
+
+    for e in edges:
+        if e.callee_module not in parsed_cache:
+            try:
+                parsed_cache[e.callee_module] = ast.parse(
+                    (root / e.callee_module).read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                parsed_cache[e.callee_module] = None
+        tree = parsed_cache[e.callee_module]
+        if tree is None:
+            continue
+
+        parts = e.callee_symbol.split(".")
+        target_fn: Optional[ast.FunctionDef | ast.AsyncFunctionDef] = None
+        if len(parts) == 2:
+            cls_name, fn_name = parts
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    for sub in node.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == fn_name:
+                            target_fn = sub
+                            break
+        elif len(parts) == 1:
+            fn_name = parts[0]
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == fn_name:
+                    target_fn = node
+                    break
+
+        if target_fn is None:
+            continue
+
+        all_args = [
+            a.arg
+            for a in (
+                list(target_fn.args.posonlyargs)
+                + list(target_fn.args.args)
+                + list(target_fn.args.kwonlyargs)
+            )
+            if a.arg not in {"self", "cls"} and not a.arg.startswith("_")
+        ]
+        if not all_args:
+            continue
+
+        # Exclude docstring expression from body name scan
+        body_nodes = list(target_fn.body)
+        if (
+            body_nodes
+            and isinstance(body_nodes[0], ast.Expr)
+            and isinstance(body_nodes[0].value, ast.Constant)
+            and isinstance(body_nodes[0].value.value, str)
+        ):
+            body_nodes = body_nodes[1:]
+
+        used_names: Set[str] = set()
+        for bnode in body_nodes:
+            for sub in ast.walk(bnode):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    used_names.add(sub.id)
+
+        for arg_name in all_args:
+            if arg_name not in used_names:
+                key = (e.callee_module, e.callee_symbol, arg_name)
+                if key not in seen:
+                    seen.add(key)
+                    notes.append(f"{e.callee_module}::{e.callee_symbol} ignores parameter '{arg_name}'")
+                    if len(notes) >= max_notes:
+                        return notes
+    return notes
+
+
 def format_repo_context(
     cwd: str,
     failure: str,
@@ -700,6 +821,9 @@ def format_repo_context(
     if edge_lines:
         lines.append(edge_header)
         lines.extend(edge_lines)
+    unused_notes = _unused_callee_param_notes(cwd, relevant_edges)
+    if unused_notes:
+        lines.append("Unused callee parameters: " + "; ".join(unused_notes))
     lines.extend(def_lines)
 
     out_lines: List[str] = []
