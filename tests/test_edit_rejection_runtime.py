@@ -174,3 +174,71 @@ def test_rejected_function_patch_with_current_context_skips_forced_rewrite_hijac
     payload = "\n".join(str(m.get("content", "")) for m in client.calls[1]["messages"])
     assert "Current `save` in 'app/storage.py':" in payload
     assert "valid complete Python source" not in payload
+
+
+def test_rejected_function_patch_escalates_on_second_mismatch_for_same_function(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    (workspace / "app").mkdir(parents=True)
+    (workspace / "tests").mkdir()
+    (workspace / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (workspace / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (workspace / "app" / "rate_limiter.py").write_text(BUGGY, encoding="utf-8")
+    (workspace / "app" / "storage.py").write_text(
+        "class BucketStore:\n"
+        "    def save(self, tenant_id, rec, now=None):\n"
+        "        self._records[tenant_id] = rec\n",
+        encoding="utf-8",
+    )
+    (workspace / "tests" / "test_rate_limiter.py").write_text(TESTS, encoding="utf-8")
+
+    stale_patch = _tool_call(
+        "call_1",
+        "patch_file",
+        {
+            "path": "app/storage.py",
+            "target_block": (
+                "    def save(self, tenant_id, rec, now=None):\n"
+                "        self._records[tenant_id] = rec\n"
+                "        rec.stale_field = 1"
+            ),
+            "replacement_block": (
+                "    def save(self, tenant_id, rec, now=None):\n"
+                "        if now is not None:\n"
+                "            rec.updated_at = now\n"
+                "        self._records[tenant_id] = rec"
+            ),
+        },
+    )
+    stale_patch_2 = _tool_call(
+        "call_2",
+        "patch_file",
+        {
+            "path": "app/storage.py",
+            "target_block": (
+                "    def save(self, tenant_id, rec, now=None):\n"
+                "        self._records[tenant_id] = rec\n"
+                "        rec.still_wrong = 2"
+            ),
+            "replacement_block": (
+                "    def save(self, tenant_id, rec, now=None):\n"
+                "        if now is not None:\n"
+                "            rec.updated_at = now\n"
+                "        self._records[tenant_id] = rec"
+            ),
+        },
+    )
+    client = RecordingClient([_response(tool_calls=[stale_patch]), _response(tool_calls=[stale_patch_2])])
+
+    answers = iter([GOAL, str(workspace)])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(agent.Prompt, "ask", lambda *a, **k: next(answers))
+    monkeypatch.setattr(agent.Confirm, "ask", lambda *a, **k: False)
+    monkeypatch.setattr(agent, "OpenAI", lambda *a, **k: client)
+    monkeypatch.setattr(agent, "save_memory", lambda *a, **k: None)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert len(client.calls) == 3
+    payload = "\n".join(str(m.get("content", "")) for m in client.calls[2]["messages"])
+    assert "implementation function in a single ```python block" in payload

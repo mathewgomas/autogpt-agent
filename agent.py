@@ -2452,6 +2452,7 @@ def run_coding_agent() -> None:
     unchanged_read_counts: Dict[Tuple[str, str], int] = {}
     recent_reasoning_history: List[str] = []
     last_edit_path = ""
+    fn_context_retried: set[tuple[str, str]] = set()
     rejection_streak = 0
     last_sig = None
     repeat_streak = 0
@@ -3222,13 +3223,16 @@ def run_coding_agent() -> None:
                 )
                 continue
 
+            _fn_ctx_key = (last_edit_path, last_edit_fn or "")
             if (
                 edit_rejected
                 and not noop_rejected
                 and task_type == "repair"
                 and not rewrite_requested
                 and "Current `" in (last_edit_error or "")
+                and _fn_ctx_key not in fn_context_retried
             ):
+                fn_context_retried.add(_fn_ctx_key)
                 edit_rejected = False
                 continue
 
