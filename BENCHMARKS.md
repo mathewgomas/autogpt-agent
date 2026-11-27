@@ -9,6 +9,7 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M7A–M7G `unlocalized_stateful` Guardrail & Cross-Module Diagnosis Triage](#m7am7g-unlocalizedstateful-guardrail--cross-module-diagnosis-triage)
 - [M6.7 Cross-Provider Evaluation: Z.AI `glm-4.7-flash` vs. Local `qwen2.5-coder:3b`](#m67-cross-provider-evaluation-zai-glm-47-flash-vs-local-qwen25-coder3b)
 - [M6.6.1 Post-Edit `pytest` Recovery Against Baseline Source](#m661-post-edit-pytest-recovery-against-baseline-source)
 - [M6.6 Indentation-Aware `patch_file` & Gated Stale-Cursor Recovery](#m66-indentation-aware-patchfile--gated-stale-cursor-recovery)
@@ -48,6 +49,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -58,7 +60,7 @@ This document tracks verified benchmark and validation results for the AutoGPT A
 
 ### Latest Verified Result
 
-160/160 tests passing
+244/244 tests passing
 
 Status: PASS
 
@@ -114,6 +116,35 @@ Capabilities Validated:
 - Patch application
 - Test rerun workflow
 - Repair retry logic
+
+---
+
+## M7A–M7G `unlocalized_stateful` Guardrail & Cross-Module Diagnosis Triage
+
+Controlled single-variable evaluation on `unlocalized_stateful` (`seed=1`, `glm-4.7-flash` on Z.AI, `--repo-graph 1`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_TRACE_PROMPT=0`, `244/244` unit tests passing):
+
+**Changes Evaluated (`m7-benchmark-triage`):**
+- **M7A (`f754a6b3`):** Included live target function source in `patch_file` rejection errors (`Current <fn> in '<path>':`) so the model can self-correct stale `target_block` snippets without re-reading the file.
+- **M7B (`815927a5`):** Bounded `reasoning_loop_streak` to abort after 3 consecutive Loop Guard cycles instead of burning full 30-turn / 600s timeouts.
+- **M7C (`a88c17d9`, `366c6c72`):** Allowed one function-context recovery turn per `(file, function)` on `patch_file` mismatch before escalating to forced rewrite, preventing cross-module `storage.py` edits from being hijacked into rewriting `limiter.py::allow`.
+- **M7D (`46cd1a94`):** Resolved `self.<attr>` instance calls in `tools/repo_graph.py` (`TenantLimiter.allow -> storage.py::BucketStore.save`) and added static AST detection of unused parameters on cross-module callees (`BucketStore.save ignores parameter 'now'`).
+- **M7E (`27e23bd5`):** Wired `_build_repo_context` into the initial repair bootstrap prompt when `--repo-graph 1` is active and `ENABLE_REPAIR_PLAN=0`.
+- **M7F (`d7364934`):** Prioritized `Unused callee parameters:` ahead of definition snippets in `format_repo_context` so tight character budgets (`budget=1200`) never truncate callee warnings.
+- **M7G (`317d9a4d`):** Added `detect_repetitive_reasoning_block` to catch intra-turn single-paragraph sentence and n-gram degeneration before burning additional turns.
+
+| Run / Trajectory | Commit | Step | Outcome | Calls | Prompt Tokens | Duration | Key Observation |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `35d810a2` | `8d888d0` | Baseline (`--repo-graph 1`) | `TIMEOUT` | 10 | 46,831 | 600.51s | Repeated patch rejections & diagnosis oscillation |
+| `33e21edc` | `f754a6b3` | **M7A** (function context on rejection) | `PROVIDER_ERROR` (429) | 30 | 85,856 | 469.77s | Self-corrected patches, hit Z.AI 429 overload |
+| `31fdc8c8` | `815927a5` | **M7A + M7B** (3-strike Loop Guard abort) | `FAIL` (clean exit) | **6** | **12,849** | **130.51s** | **-78% duration**, **-73% prompt tokens** vs. baseline |
+| `2ae5b41a` | `a88c17d9` | **M7C** (function-context recovery pre-rewrite) | `TIMEOUT` | 22 | 136,228 | 600.41s | Unblocked `storage.py` edits; unbounded retry turns |
+| `e1989a5a` | `27e23bd5` | **M7C-bound + M7D + M7E** (Turn 1 repo-graph) | `FAIL` (clean exit) | **13** | **51,603** | **191.92s** | 5 clean `patch_file` edits across `storage.py` & `limiter.py` |
+| `a65edb7d` | `d7364934` | **M7F** (prioritized unused-param warning) | `TIMEOUT` | 29 | — | 600.44s | Turn 19 intra-turn token degeneration (addressed by M7G) |
+
+**Conclusions (Validated vs. Unproven):**
+- **Validated — Guardrails & Recovery Efficiency:** Bounded patch-rejection recovery (`M7A`/`M7C`) and 3-strike Loop Guard termination (`M7B`) cut wasted `unlocalized_stateful` runtimes from `600.51s` (`35d810a2`) down to `130.51s` (`31fdc8c8`) and `191.92s` (`e1989a5a`) with clean non-timeout exits.
+- **Validated — Diagnosis Bottleneck (`BucketStore.save`):** Even when `Primary target: storage.py`, `TenantLimiter.allow -> storage.py::BucketStore.save`, and `BucketStore.save ignores parameter 'now'` were surfaced at Turn 1, `glm-4.7-flash` (with `ENABLE_REPAIR_PLAN=0` and `ENABLE_CASE_FIX_TEMPLATE=0`) still failed to infer cross-module state ownership across `BucketStore.save` + `TenantLimiter.allow`/`remaining`. The bottleneck is **diagnosis scaffolding**, not symbol retrieval or module ranking.
+- **Next Hypothesis (M8 / Diagnosis Attribution):** Test `ENABLE_REPAIR_PLAN=1` (`ENABLE_CASE_FIX_TEMPLATE=0`, `seed=1`, `glm-4.7-flash`) on the M7G codebase (`317d9a4d`) to isolate whether structured diagnosis scaffolding resolves `unlocalized_stateful`.
 
 ---
 
