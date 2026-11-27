@@ -390,3 +390,31 @@ def test_repair_bootstrap_includes_repo_graph_unused_callee_hint_when_enabled(tm
     first_prompt = "\n".join(str(m.get("content", "")) for m in captured[0]["messages"])
     assert "CROSS-MODULE CALL & DEPENDENCY CONTEXT:" in first_prompt
     assert "Unused callee parameters: storage.py::BucketStore.save ignores parameter 'now'" in first_prompt
+
+
+def test_format_repo_context_preserves_unused_callee_warning_under_tight_budget(tmp_path):
+    from tools.repo_graph import format_repo_context
+
+    (tmp_path / "storage.py").write_text(
+        "DEFAULT_CAPACITY = 5\n"
+        "class BucketStore:\n"
+        "    def __init__(self):\n"
+        "        self._records = {}\n"
+        "    def get_or_create(self, tenant_id, now, initial_tokens=DEFAULT_CAPACITY):\n"
+        "        return self._records.get(tenant_id)\n"
+        "    def save(self, tenant_id, record, now=None):\n"
+        "        self._records[tenant_id] = record\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "limiter.py").write_text(
+        "from storage import BucketStore\n"
+        "class TenantLimiter:\n"
+        "    def __init__(self):\n"
+        "        self.store = BucketStore()\n"
+        "    def allow(self, tenant_id, now=0.0):\n"
+        "        self.store.save(tenant_id, None, now=now)\n",
+        encoding="utf-8",
+    )
+    failure = "= FAILURES =\nFAILED test_limiter.py::test_allow\nlimiter.py:6: AssertionError\n"
+    ctx = format_repo_context(str(tmp_path), failure, budget=650)
+    assert "Unused callee parameters: storage.py::BucketStore.save ignores parameter 'now'" in ctx

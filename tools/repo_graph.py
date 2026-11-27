@@ -791,16 +791,20 @@ def format_repo_context(
             f"- {r.module} (score={r.score}): depends_on=[{dep_str}] | referenced_by=[{rev_str}]"
         )
 
-    scope = _scope_line(cwd, target)
-    if scope:
-        lines.append(scope)
-
     relevant_edges = [
         e for e in edges
         if e.caller_module in focus_set or e.callee_module in focus_set
     ][:max_edges]
 
-    # Reserve room for key definitions first; trim call edges to whatever remains.
+    unused_notes = _unused_callee_param_notes(cwd, relevant_edges)
+    if unused_notes:
+        lines.append("Unused callee parameters: " + "; ".join(unused_notes))
+
+    scope = _scope_line(cwd, target)
+    if scope:
+        lines.append(scope)
+
+    # Reserve room for key definitions after high-signal unused-parameter warnings.
     head_chars = sum(len(l) + 1 for l in lines)
     def_lines = _extract_implicated_definitions(
         cwd,
@@ -821,9 +825,6 @@ def format_repo_context(
     if edge_lines:
         lines.append(edge_header)
         lines.extend(edge_lines)
-    unused_notes = _unused_callee_param_notes(cwd, relevant_edges)
-    if unused_notes:
-        lines.append("Unused callee parameters: " + "; ".join(unused_notes))
     lines.extend(def_lines)
 
     out_lines: List[str] = []
