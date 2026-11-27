@@ -158,3 +158,44 @@ def test_apply_deterministic_retry_result_preserves_failure_state_unless_passed(
     assert ok is True
     assert sig is None
     assert count == 0
+
+
+def test_build_stateful_diagnosis_detects_cross_module_ignored_timestamp_param(tmp_path):
+    from agent import build_stateful_diagnosis
+
+    (tmp_path / "storage.py").write_text(
+        "class BucketStore:\n"
+        "    def __init__(self, idle_ttl: float = 10.0):\n"
+        "        self.idle_ttl = idle_ttl\n"
+        "        self._records = {}\n"
+        "    def get_or_create(self, tenant_id: str, now: float):\n"
+        "        rec = self._records.get(tenant_id)\n"
+        "        if rec is not None and (now - rec.updated_at) >= self.idle_ttl:\n"
+        "            del self._records[tenant_id]\n"
+        "            rec = None\n"
+        "        return rec\n"
+        "    def save(self, tenant_id: str, record, now=None) -> None:\n"
+        "        self._records[tenant_id] = record\n",
+        encoding="utf-8",
+    )
+    limiter_src = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now)\n"
+        "        self.store.save(tenant_id, rec, now=now)\n"
+        "        return True\n"
+    )
+    (tmp_path / "limiter.py").write_text(limiter_src, encoding="utf-8")
+    failure = "FAILED test_limiter.py::test_active_tenant_is_not_evicted_before_idle_ttl\nAssertionError\n"
+
+    diag = build_stateful_diagnosis(
+        limiter_src,
+        "TenantLimiter.allow",
+        failure,
+        cwd=str(tmp_path),
+        target_file="limiter.py",
+    )
+    assert "CRITICAL CROSS-MODULE STATE PERSISTENCE INVARIANT:" in diag
+    assert "storage.py::BucketStore.save" in diag
+    assert "record.updated_at" in diag
+    assert "BucketStore.get_or_create" in diag

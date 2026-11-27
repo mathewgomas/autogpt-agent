@@ -1900,6 +1900,117 @@ def build_stateful_diagnosis(
             f"and inside `if self.{res_attr} >= {amt_arg}:` deduct `self.{res_attr} -= {amt_arg}` before returning `True`.\n\n"
         )
 
+    # Case 3: Cross-module collaborator persistence ignores passed timestamp/state argument
+    if cwd and target_file:
+        cross_diag = _diagnose_cross_module_callee_persistence(
+            fnode, short, cwd, target_file, seq_block=seq_block, preserve_block=preserve_block
+        )
+        if cross_diag:
+            return cross_diag
+
+    return ""
+
+
+def _diagnose_cross_module_callee_persistence(
+    fnode: ast.FunctionDef | ast.AsyncFunctionDef,
+    caller_short: str,
+    cwd: str,
+    target_file: str,
+    seq_block: str = "",
+    preserve_block: str = "",
+) -> str:
+    """Detect when a caller passes a timestamp/state keyword to a collaborator method that ignores it."""
+    callee_calls: List[Tuple[str, Set[str]]] = []
+    for node in ast.walk(fnode):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "self"
+        ):
+            kw_names = {kw.arg for kw in node.keywords if kw.arg}
+            if kw_names:
+                callee_calls.append((node.func.attr, kw_names))
+
+    if not callee_calls:
+        return ""
+
+    root = Path(cwd)
+    for py_path in project_python_files(cwd):
+        if is_test_file(py_path) or py_path.name == "__init__.py":
+            continue
+        rel_mod = str(py_path.relative_to(root))
+        if rel_mod == target_file:
+            continue
+        try:
+            mod_src = py_path.read_text(encoding="utf-8")
+            mod_tree = ast.parse(mod_src)
+        except Exception:
+            continue
+
+        for cls_node in ast.walk(mod_tree):
+            if not isinstance(cls_node, ast.ClassDef):
+                continue
+            methods = {
+                m.name: m
+                for m in cls_node.body
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            for callee_name, passed_kws in callee_calls:
+                mnode = methods.get(callee_name)
+                if mnode is None:
+                    continue
+                m_params = [a.arg for a in mnode.args.args if a.arg not in ("self", "cls")]
+                if len(m_params) < 2:
+                    continue
+                used_names = {
+                    n.id
+                    for n in ast.walk(mnode)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                }
+                ignored_kws = [
+                    kw for kw in sorted(passed_kws) if kw in m_params and kw not in used_names
+                ]
+                if not ignored_kws:
+                    continue
+
+                ignored_param = ignored_kws[0]
+                record_param = m_params[1]
+                # Inspect sibling methods on the same collaborator class for `<ignored_param> - <rec>.<attr>`
+                stale_rec_attr = ""
+                sibling_reader = ""
+                for sib_name, sib_node in methods.items():
+                    if sib_name == callee_name:
+                        continue
+                    for sub in ast.walk(sib_node):
+                        if (
+                            isinstance(sub, ast.BinOp)
+                            and isinstance(sub.op, ast.Sub)
+                            and isinstance(sub.left, ast.Name)
+                            and sub.left.id == ignored_param
+                            and isinstance(sub.right, ast.Attribute)
+                        ):
+                            stale_rec_attr = sub.right.attr
+                            sibling_reader = sib_name
+                            break
+                    if stale_rec_attr:
+                        break
+
+                if stale_rec_attr:
+                    return (
+                        "CRITICAL CROSS-MODULE STATE PERSISTENCE INVARIANT:\n"
+                        f"{seq_block}"
+                        f"{preserve_block}"
+                        f"- Root cause across `{target_file}` and `{rel_mod}`:\n"
+                        f"  1. `{caller_short}` passes `{ignored_param}=...` into `{rel_mod}::{cls_node.name}.{callee_name}(..., {ignored_param}=...)`, "
+                        f"but `{cls_node.name}.{callee_name}` ignores `{ignored_param}` and leaves `{record_param}.{stale_rec_attr}` stale.\n"
+                        f"  2. `{rel_mod}::{cls_node.name}.{sibling_reader}` checks `({ignored_param} - rec.{stale_rec_attr})` for idle/TTL eviction, "
+                        f"so records are evicted prematurely (or retained past TTL depending on boundary comparison).\n"
+                        f"- Required fix separation:\n"
+                        f"  - In `{rel_mod}::{cls_node.name}.{callee_name}`: when `{ignored_param} is not None`, update `{record_param}.{stale_rec_attr} = float({ignored_param})` before storing `{record_param}` (and verify strict `>` vs `>=` boundary semantics in `{sibling_reader}`).\n"
+                        f"  - Keep activity timestamp (`{stale_rec_attr}`) separate from refill/elapsed cursor (`last_ts`), and clamp negative elapsed time (`max(0.0, ...)`).\n\n"
+                    )
     return ""
 
 
