@@ -9,7 +9,8 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
-- [M7A–M7G `unlocalized_stateful` Guardrail & Cross-Module Diagnosis Triage](#m7am7g-unlocalizedstateful-guardrail--cross-module-diagnosis-triage)
+- [M7A–M7G: Trajectory Control and Diagnosis Improvements](#m7am7g-trajectory-control-and-diagnosis-improvements)
+- [M7H: Patch Dispatch Guardrails Evaluation](#m7h-patch-dispatch-guardrails-evaluation)
 - [M6.7 Cross-Provider Evaluation: Z.AI `glm-4.7-flash` vs. Local `qwen2.5-coder:3b`](#m67-cross-provider-evaluation-zai-glm-47-flash-vs-local-qwen25-coder3b)
 - [M6.6.1 Post-Edit `pytest` Recovery Against Baseline Source](#m661-post-edit-pytest-recovery-against-baseline-source)
 - [M6.6 Indentation-Aware `patch_file` & Gated Stale-Cursor Recovery](#m66-indentation-aware-patchfile--gated-stale-cursor-recovery)
@@ -50,6 +51,8 @@
 
 
 
+
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -60,7 +63,7 @@ This document tracks verified benchmark and validation results for the AutoGPT A
 
 ### Latest Verified Result
 
-244/244 tests passing
+256/256 tests passing
 
 Status: PASS
 
@@ -119,7 +122,7 @@ Capabilities Validated:
 
 ---
 
-## M7A–M7G `unlocalized_stateful` Guardrail & Cross-Module Diagnosis Triage
+## M7A–M7G: Trajectory Control and Diagnosis Improvements
 
 Controlled single-variable evaluation on `unlocalized_stateful` (`seed=1`, `glm-4.7-flash` on Z.AI, `--repo-graph 1`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_TRACE_PROMPT=0`, `244/244` unit tests passing):
 
@@ -146,6 +149,26 @@ Controlled single-variable evaluation on `unlocalized_stateful` (`seed=1`, `glm-
 - **Validated — Diagnosis Bottleneck (`BucketStore.save`):** Even when `Primary target: storage.py`, `TenantLimiter.allow -> storage.py::BucketStore.save`, and `BucketStore.save ignores parameter 'now'` were surfaced at Turn 1, `glm-4.7-flash` (with `ENABLE_REPAIR_PLAN=0` and `ENABLE_CASE_FIX_TEMPLATE=0`) still failed to infer cross-module state ownership across `BucketStore.save` + `TenantLimiter.allow`/`remaining`. The bottleneck is **diagnosis scaffolding**, not symbol retrieval or module ranking.
 - **Next Hypothesis (M8 / Diagnosis Attribution):** Test `ENABLE_REPAIR_PLAN=1` (`ENABLE_CASE_FIX_TEMPLATE=0`, `seed=1`, `glm-4.7-flash`) on the M7G codebase (`317d9a4d`) to isolate whether structured diagnosis scaffolding resolves `unlocalized_stateful`.
 
+
+## M7H: Patch Dispatch Guardrails Evaluation
+
+M7H implemented no-op patch rejection, repeated rejected-patch signature detection, a per-path `patch_file` dispatch cap of 6, and a run-level consecutive no-op streak bound (`040097fc`, `80e40154`). These protections are covered by unit tests; the latest verified full-suite baseline is **256/256 passing**. The benchmark runs below used commit `80e40154`.
+
+**Controlled benchmark configuration:** `unlocalized_stateful`, `glm-4.7-flash` on Z.AI, `--repo-graph 1`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_TRACE_PROMPT=0`. The runner's wall-clock timeout was configured at 600 seconds; all three runs completed without timing out. The archived per-run configuration also records `LLM_TIMEOUT=180`, which is a separate setting.
+
+| Seed | Trajectory | Outcome | Calls | Duration | Post-tests | No-op rejects | Repeat rejects | Dispatch cap | Forced AST rewrite | Rewrite result | Stagnation Guard (5) | Final termination |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | :--- |
+| 1 | `cbd22410` | `FAIL` | 20 | 311.14s | 0/4 | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
+| 3 | `3a0ca829` | `FAIL` | 28 | 329.10s | 2/4 | 0 | 0 | 0 | 1 | Rejected: unknown `rec.idle_ttl` attribute | 0 | Loop Guard: repeated reasoning |
+| 5 | `2eb6d056` | `FAIL` | 25 | 261.35s | 2/4 | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
+
+**Guard utilization:** No-op rejection, repeated-patch rejection, and the six-dispatch-per-path cap had zero hits in all three runs. Seed 3's one forced AST rewrite was rejected by validation (`Unknown attribute 'rec.idle_ttl' on 'BucketRecord'`). The five-turn Stagnation Guard aborted seeds 1 and 5. Seed 3 ended at Turn 28/30 when the Loop Guard aborted after three repeated-reasoning turns without progress.
+
+**Provenance:** The archived run records are in `/tmp/autogpt_m7_seed135_results_retry_20261128/unlocalized_stateful.jsonl`. Per-seed diagnostics, including `run.json`, `agent.stdout.txt`, and `post_test.stdout.txt`, are under `/tmp/autogpt_m7_seed135_results_retry_20261128/diagnostics/` in directories named with the corresponding timestamp, seed, and trajectory hash. The archived records identify commit `80e40154`, the configuration, trajectory hashes, durations, outcomes, and `timed_out=false`.
+
+**Comparability caveat:** These runs used `ENABLE_CASE_FIX_TEMPLATE=0`; earlier comparison bundles used `ENABLE_CASE_FIX_TEMPLATE=1`. Z.AI latency also varied substantially in earlier rounds. Therefore, durations should not be treated as directly comparable across those rounds.
+
+**Conclusion (limited to these runs):** M7H's patch-dispatch protections were implemented and unit-tested, but none of the three runs triggered the no-op, repeated-patch, or dispatch-cap guards. Each run ended `FAIL`. The zero hits mean these guardrails neither helped nor hurt these particular runs because they were not activated. This is a null result for M7H's benchmark effect, not evidence establishing the cause of the failures. Seed 3's forced AST rewrite was attempted but rejected; it did not produce a validated repair.
 ---
 
 ## M6.7 Cross-Provider Evaluation: Z.AI `glm-4.7-flash` vs. Local `qwen2.5-coder:3b`
