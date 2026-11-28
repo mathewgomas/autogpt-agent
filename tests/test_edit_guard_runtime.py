@@ -391,3 +391,63 @@ def test_successful_patch_is_not_recorded_as_rejected(tmp_path, monkeypatch):
         "Successful patch dispatches must not be entered in the rejected "
         "signature set, even when the source hash remains unchanged."
     )
+
+
+def _noop_args():
+    return {
+        "path": "app/rate_limiter.py",
+        "target_block": "self.max_requests = max_requests",
+        "replacement_block": "self.max_requests = max_requests",
+    }
+
+
+def _count_phrase(call):
+    return sum(
+        str(m.get("content", "")).count("rejected before dispatch because its target and")
+        for m in call["messages"]
+    )
+
+
+def test_consecutive_noop_turns_get_targeted_followup_once(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+    client = RecordingClient([
+        _response(tool_calls=[_tool_call("call_1", "patch_file", _noop_args())]),
+        _response(tool_calls=[_tool_call("call_2", "patch_file", _noop_args())]),
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    original_dispatch = agent.dispatch_tool
+    dispatches = []
+
+    def recording_dispatch(name, arguments):
+        if name == "patch_file":
+            dispatches.append(arguments)
+        return original_dispatch(name, arguments)
+
+    monkeypatch.setattr(agent, "dispatch_tool", recording_dispatch)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert dispatches == []
+    assert _count_phrase(client.calls[-1]) == 1
+
+
+def test_noop_streak_resets_after_a_code_edit(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+    valid_patch = {
+        "path": "app/rate_limiter.py",
+        "target_block": "(now - self.timestamps[0]) > self.window_seconds",
+        "replacement_block": "(now - self.timestamps[0]) >= self.window_seconds",
+    }
+    client = RecordingClient([
+        _response(tool_calls=[_tool_call("call_1", "patch_file", _noop_args())]),
+        _response(tool_calls=[_tool_call("call_2", "patch_file", valid_patch)]),
+        _response(tool_calls=[_tool_call("call_3", "patch_file", _noop_args())]),
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert _count_phrase(client.calls[-1]) == 2

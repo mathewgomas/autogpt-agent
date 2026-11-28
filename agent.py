@@ -2647,6 +2647,7 @@ def run_coding_agent() -> None:
     recent_reasoning_history: List[str] = []
     last_edit_path = ""
     rejected_patch_sigs: Set[Tuple[str, str, str, str]] = set()
+    patch_noop_streak = 0
     patch_dispatch_counts: Dict[str, int] = {}
     max_patch_dispatches_per_path = 6
     fn_context_retried: set[tuple[str, str]] = set()
@@ -3515,8 +3516,14 @@ def run_coding_agent() -> None:
             if deterministic_fix_succeeded:
                 break
 
+            if turn_made_code_edit or not patch_noop_blocked:
+                patch_noop_streak = 0
+            else:
+                patch_noop_streak += 1
+
             if (
                 patch_noop_blocked
+                and patch_noop_streak <= 1
                 and not edit_rejected
                 and not turn_made_code_edit
                 and task_type == "repair"
