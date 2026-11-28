@@ -1,6 +1,7 @@
 import shlex
 import ast
 import json
+import hashlib
 import os
 import time
 import shutil
@@ -1824,6 +1825,14 @@ def build_stateful_diagnosis(
                     guarded_resources.append(rpair)
 
     seq = _extract_assertion_sequence(failure, short)
+    # Case 3: Cross-module collaborator persistence ignores passed timestamp/state argument
+    if cwd and target_file:
+        cross_diag = _diagnose_cross_module_callee_persistence(
+            fnode, short, cwd, target_file
+        )
+        if cross_diag:
+            return cross_diag
+
     if len(seq) < 2 and not ts_cursor_pairs:
         return ""
 
@@ -1900,14 +1909,6 @@ def build_stateful_diagnosis(
             f"and inside `if self.{res_attr} >= {amt_arg}:` deduct `self.{res_attr} -= {amt_arg}` before returning `True`.\n\n"
         )
 
-    # Case 3: Cross-module collaborator persistence ignores passed timestamp/state argument
-    if cwd and target_file:
-        cross_diag = _diagnose_cross_module_callee_persistence(
-            fnode, short, cwd, target_file, seq_block=seq_block, preserve_block=preserve_block
-        )
-        if cross_diag:
-            return cross_diag
-
     return ""
 
 
@@ -1916,8 +1917,6 @@ def _diagnose_cross_module_callee_persistence(
     caller_short: str,
     cwd: str,
     target_file: str,
-    seq_block: str = "",
-    preserve_block: str = "",
 ) -> str:
     """Detect when a caller passes a timestamp/state keyword to a collaborator method that ignores it."""
     callee_calls: List[Tuple[str, Set[str]]] = []
@@ -2000,8 +1999,6 @@ def _diagnose_cross_module_callee_persistence(
                 if stale_rec_attr:
                     return (
                         "CRITICAL CROSS-MODULE STATE PERSISTENCE INVARIANT:\n"
-                        f"{seq_block}"
-                        f"{preserve_block}"
                         f"- Root cause across `{target_file}` and `{rel_mod}`:\n"
                         f"  1. `{caller_short}` passes `{ignored_param}=...` into `{rel_mod}::{cls_node.name}.{callee_name}(..., {ignored_param}=...)`, "
                         f"but `{cls_node.name}.{callee_name}` ignores `{ignored_param}` and leaves `{record_param}.{stale_rec_attr}` stale.\n"
@@ -2649,6 +2646,9 @@ def run_coding_agent() -> None:
     unchanged_read_counts: Dict[Tuple[str, str], int] = {}
     recent_reasoning_history: List[str] = []
     last_edit_path = ""
+    rejected_patch_sigs: Set[Tuple[str, str, str, str]] = set()
+    patch_dispatch_counts: Dict[str, int] = {}
+    max_patch_dispatches_per_path = 6
     fn_context_retried: set[tuple[str, str]] = set()
     rejection_streak = 0
     last_sig = None
@@ -3143,6 +3143,7 @@ def run_coding_agent() -> None:
             last_sig = sig
 
             turn_made_code_edit = False
+            patch_noop_blocked = False
             for call_id, fn_name, raw_args in normalized_calls:
                 if isinstance(raw_args, dict):
                     args = dict(raw_args)
@@ -3256,8 +3257,89 @@ def run_coding_agent() -> None:
                                 )
                             }
                             blocked_edit = True
+                        patch_noop_this_call = False
+                        if (
+                            not blocked_edit
+                            and fn_name == "patch_file"
+                            and str(args.get("target_block", ""))
+                            == str(args.get("replacement_block", ""))
+                        ):
+                            result = (
+                                "Rejected no-op patch: target_block and replacement_block "
+                                "are identical, so nothing would change. Do not repeat this "
+                                "patch; formulate a materially different edit or conclude "
+                                "if the intended change is already present."
+                            )
+                            blocked_edit = True
+                            patch_noop_blocked = True
+                            patch_noop_this_call = True
+                            last_edit_fn = "patch_file"
+                            last_edit_path = str(args.get("path", "")).strip()
+                            last_edit_error = result
+
+                        patch_attempt_sig = None
+                        if not blocked_edit and fn_name == "patch_file":
+                            patch_path = Path(target_working_dir) / str(args.get("path", ""))
+                            try:
+                                patch_source = patch_path.read_text(encoding="utf-8")
+                            except (OSError, UnicodeError):
+                                patch_source = "<unreadable-source>"
+                            patch_attempt_sig = (
+                                str(patch_path.resolve()),
+                                str(args.get("target_block", "")),
+                                str(args.get("replacement_block", "")),
+                                hashlib.sha256(patch_source.encode("utf-8")).hexdigest(),
+                            )
+                            if patch_attempt_sig in rejected_patch_sigs:
+                                failure_context = (last_failure or init_out or "")[-1500:]
+                                result = (
+                                    "Rejected repeated patch: the same patch was already rejected "
+                                    "against unchanged source. Do not repeat it; formulate a "
+                                    "different patch or inspect another relevant implementation path."
+                                    "\n\nRecent test failure context:\n"
+                                    f"{failure_context}"
+                                )
+                                blocked_edit = True
+                                edit_rejected = True
+                                last_edit_fn = "patch_file"
+                                last_edit_path = str(args.get("path", "")).strip()
+                                last_edit_error = edit_error_text(result)
+
+                            patch_path_key = patch_attempt_sig[0]
+                            if not blocked_edit:
+                                dispatch_count = patch_dispatch_counts.get(patch_path_key, 0)
+                                if dispatch_count >= max_patch_dispatches_per_path:
+                                    failure_context = (last_failure or init_out or "")[-1500:]
+                                    result = (
+                                        f"Rejected patch: reached the limit of "
+                                        f"{max_patch_dispatches_per_path} actual patch_file dispatches "
+                                        f"for '{args.get('path', '')}'. Do not continue alternating "
+                                        "patches in this file. Reassess the failure and inspect "
+                                        "relevant unedited collaborator modules before proposing "
+                                        "a materially different repair.\n\nRecent test failure context:\n"
+                                        f"{failure_context}"
+                                    )
+                                    blocked_edit = True
+                                    edit_rejected = True
+                                    last_edit_fn = "patch_file"
+                                    last_edit_path = str(args.get("path", "")).strip()
+                                    last_edit_error = edit_error_text(result)
+
                         if not blocked_edit:
+                            if fn_name == "patch_file" and patch_attempt_sig is not None:
+                                patch_dispatch_counts[patch_attempt_sig[0]] = (
+                                    patch_dispatch_counts.get(patch_attempt_sig[0], 0) + 1
+                                )
                             result = dispatch_tool(fn_name, args)
+                            if (
+                                fn_name == "patch_file"
+                                and patch_attempt_sig is not None
+                                and not (
+                                    isinstance(result, str)
+                                    and result.startswith("Successfully patched")
+                                )
+                            ):
+                                rejected_patch_sigs.add(patch_attempt_sig)
                         edit_succeeded = (
                             fn_name in ("write_file", "patch_file")
                             and isinstance(result, str)
@@ -3268,7 +3350,7 @@ def run_coding_agent() -> None:
                                 requires_test_pass = True
                                 tests_verified = False
                                 needs_test_verification = True
-                            else:
+                            elif not patch_noop_this_call:
                                 edit_rejected = True
                                 last_edit_fn = fn_name
                                 last_edit_path = str(args.get("path", "")).strip()
@@ -3432,6 +3514,25 @@ def run_coding_agent() -> None:
 
             if deterministic_fix_succeeded:
                 break
+
+            if (
+                patch_noop_blocked
+                and not edit_rejected
+                and not turn_made_code_edit
+                and task_type == "repair"
+                and not rewrite_requested
+            ):
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        "Your patch was rejected before dispatch because its target and "
+                        "replacement blocks were identical. Do not repeat it. Either "
+                        "propose a materially different implementation patch, inspect "
+                        "another relevant implementation path, or conclude if no change "
+                        "is needed."
+                    ),
+                })
+                continue
 
             if task_type == "repair" and not rewrite_requested:
                 non_mutating_streak = update_non_mutating_streak(
