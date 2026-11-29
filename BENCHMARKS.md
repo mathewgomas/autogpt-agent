@@ -32,8 +32,10 @@
 - [Future Benchmark Goals](#future-benchmark-goals)
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
   - [M8 State-Model Hint Experiment (`unlocalized_stateful`, `glm-4.7-flash`, Seeds 1 / 3 / 5)](#m8-state-model-hint-experiment-unlocalizedstateful-glm-47-flash-seeds-1--3--5)
+    - [M8.2 State-Model Guard Validation (`glm-4.7-flash`, `unlocalized_stateful`)](#m82-state-model-guard-validation-glm-47-flash-unlocalizedstateful)
 
 ---
+
 
 
 
@@ -497,3 +499,22 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 - **Improved localization:** Immediately patched `storage.py::BucketStore.save` (`record.updated_at = float(now)`) on Turn 2 and clamped `elapsed = max(0.0, now - rec.last_ts)`.
 - **Invariant enforcement failure:** Inverted `updated_at` vs. `last_ts` in `BucketStore.get_or_create` eviction (Turns 7–10) and rolled `rec.last_ts = float(now)` backward on out-of-order `now=8.0 < 10.0` (Turn 18), failing `test_backward_clock_skew_does_not_drain_tokens_or_isolate_tenants`.
 - **M8.1 refinement:** Explicitly encodes `last_ts` monotonicity (`max(float(now), last_ts)`), advancement immediately after refill (before insufficient-balance rejection), and keeping `updated_at` as the idle-TTL timestamp.
+
+#### M8.2 State-Model Guard Validation (`glm-4.7-flash`, `unlocalized_stateful`)
+
+| Seed | Trajectory | Outcome | Oracle | Post-Tests | Runtime | LLM Turns | AST Rewrites | Guard Interventions |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `078b0c9f` | **PASS** | **PASS** | `4/4` | `492.06s` | `10` | `0` | `0` |
+| 3 | `f9d3538e` | **PASS** | **PASS** | `4/4` | `486.77s` | `8` | `0` | `0` |
+| 5 | `1e22f8ab` | **PASS** | **PASS** | `4/4` | `61.58s` | `6` | `0` | `0` |
+
+**Aggregate (Seeds 1, 3, 5):**
+- `3/3` PASS (`3/3` Oracle PASS, `12/12` post-tests passing)
+- `0` invalid runs, `0` retries required, `0` timeouts, `0` provider errors
+- `0` AST rewrites (`rw=(False, False, False)`), `0` loop/stagnation guard interventions (`guard_event_lines=[]`)
+- Treatment delivery verified in every trajectory (`marker_ok=true`, `marker_before_first_action=true`)
+
+**Observed repair & conclusion:**
+- Preserves `updated_at` as the storage activity/persistence timestamp (`if now is not None: record.updated_at = float(now)` in `BucketStore.save()`) and uses the strict TTL boundary (`(now - rec.updated_at) > self.idle_ttl`) without drifting into `last_ts`-based eviction.
+- Enforces `last_ts` as a monotonic refill cursor (`max(float(now), rec.last_ts)`) advanced before insufficient-balance rejection, with clamped elapsed time (`max(0.0, now - rec.last_ts)`), capacity capping, and `save(tenant_id, rec, now=None)` on denied requests.
+- Adding explicit state-model guardrails prevented the recurring `last_ts` cursor reinterpretation error observed in earlier M8 trajectories and yielded repeatable oracle-matching repairs across all validation seeds.
