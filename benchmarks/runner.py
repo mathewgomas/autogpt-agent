@@ -33,6 +33,15 @@ OUTCOME_TIMEOUT = "TIMEOUT"
 OUTCOME_PROVIDER_ERROR = "PROVIDER_ERROR"
 
 
+def _decode_output(value: Any) -> str:
+    """Convert subprocess output to readable text, including timeout bytes."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if value is None:
+        return ""
+    return str(value)
+
+
 def materialize_fixture(fixture_dir: Path, workdir: Optional[Path] = None) -> Path:
     """Copy fixture `files/` into a fresh git-initialized workspace."""
     files_src = Path(fixture_dir) / "files"
@@ -78,7 +87,7 @@ import hashlib
 import re
 
 
-CONFIG_DEFAULTS = {"ENABLE_TRACE_PROMPT": "0", "ENABLE_CASE_FIX_TEMPLATE": "1", "ENABLE_REPAIR_PLAN": "0", "LLM_TIMEOUT": "180"}
+CONFIG_DEFAULTS = {"ENABLE_TRACE_PROMPT": "0", "ENABLE_CASE_FIX_TEMPLATE": "1", "ENABLE_REPAIR_PLAN": "0", "ENABLE_STATE_MODEL_TEMPLATE": "0", "LLM_TIMEOUT": "180"}
 CONFIG_FLAGS = tuple(CONFIG_DEFAULTS)
 
 
@@ -142,10 +151,10 @@ def _persist_diagnostics(
     diag_dir.mkdir(parents=True, exist_ok=False)
 
     (diag_dir / "agent.stdout.txt").write_text(
-        str(agent_res.get("stdout") or ""), encoding="utf-8"
+        _decode_output(agent_res.get("stdout")), encoding="utf-8"
     )
     (diag_dir / "agent.stderr.txt").write_text(
-        str(agent_res.get("stderr") or ""), encoding="utf-8"
+        _decode_output(agent_res.get("stderr")), encoding="utf-8"
     )
     (diag_dir / "post_test.stdout.txt").write_text(post_stdout, encoding="utf-8")
     (diag_dir / "post_test.stderr.txt").write_text(post_stderr, encoding="utf-8")
@@ -292,8 +301,8 @@ def _run_agent_default(
         return {
             "timed_out": True,
             "returncode": 124,
-            "stdout": exc.stdout or "",
-            "stderr": exc.stderr or "",
+            "stdout": _decode_output(exc.stdout),
+            "stderr": _decode_output(exc.stderr),
             "telemetry": telemetry,
         }
     finally:
@@ -414,7 +423,8 @@ def run_benchmark(
         oracle_passed=oracle_passed,
         provider_error=provider_error,
     )
-    traj_hash = compute_trajectory_hash(str(agent_res.get("stdout") or ""), workdir=ws)
+    agent_stdout_text = _decode_output(agent_res.get("stdout"))
+    traj_hash = compute_trajectory_hash(agent_stdout_text, workdir=ws)
     duration_s = round(time.monotonic() - t0, 2)
     record = {
         "benchmark": bench_name,
@@ -428,7 +438,7 @@ def run_benchmark(
         "duration_s": duration_s,
         "goal_hash": goal_hash(task_prompt),
         "config": config_snapshot(),
-        "deterministic_fix": "Deterministic stale-cursor fix applied" in str(agent_res.get("stdout") or ""),
+        "deterministic_fix": "Deterministic stale-cursor fix applied" in agent_stdout_text,
         "calls": int(telem.get("calls", 0)),
         "attempts_total": int(telem.get("attempts_total", 0)),
         "latency_ms_total": int(telem.get("latency_ms_total", 0)),

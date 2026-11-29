@@ -218,3 +218,37 @@ def test_run_benchmark_archives_when_diagnostics_fail(tmp_path, monkeypatch, cap
     assert len(lines) == 1
     assert lines[0]["outcome"] == OUTCOME_FAIL
     assert lines[0]["seed"] == 4
+
+
+
+def test_run_benchmark_decodes_byte_output_in_timeout_diagnostics(tmp_path):
+    results_dir = tmp_path / "results"
+
+    record = run_benchmark(
+        "multifile_2",
+        model="qwen2.5-coder:7b",
+        seed=6,
+        workdir=tmp_path / "workspace",
+        results_dir=results_dir,
+        preflight_fn=lambda model=None: {"ok": True},
+        agent_fn=lambda **kwargs: {
+            "timed_out": True,
+            "returncode": 124,
+            "stdout": "Turn 1/30\nM8_STATE_MODEL_HINT_V1 present in outgoing request\n".encode("utf-8"),
+            "stderr": "partial stderr\n".encode("utf-8"),
+        },
+    )
+
+    assert record["outcome"] == OUTCOME_TIMEOUT
+
+    diagnostic_dirs = list((results_dir / "diagnostics").glob("multifile_2-*"))
+    assert len(diagnostic_dirs) == 1
+    diagnostic_dir = diagnostic_dirs[0]
+
+    stdout = (diagnostic_dir / "agent.stdout.txt").read_text(encoding="utf-8")
+    stderr = (diagnostic_dir / "agent.stderr.txt").read_text(encoding="utf-8")
+
+    assert stdout.startswith("Turn 1/30\n")
+    assert "M8_STATE_MODEL_HINT_V1" in stdout
+    assert not stdout.startswith("b'")
+    assert stderr == "partial stderr\n"
