@@ -163,3 +163,291 @@ def test_guard_does_not_block_a_valid_implementation_patch(tmp_path, monkeypatch
     for recorded in client.calls:
         text = "\n".join(str(m.get("content", "")) for m in recorded["messages"])
         assert "do not modify test file" not in text
+
+
+def test_identical_block_patch_is_rejected_before_dispatch(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+    before = _snapshot(workspace)
+    noop_patch = _tool_call(
+        "call_1",
+        "patch_file",
+        {
+            "path": "app/rate_limiter.py",
+            "target_block": "self.max_requests = max_requests",
+            "replacement_block": "self.max_requests = max_requests",
+        },
+    )
+    client = RecordingClient([_response(tool_calls=[noop_patch])])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    original_dispatch = agent.dispatch_tool
+    patch_dispatches = []
+
+    def recording_dispatch(name, arguments):
+        if name == "patch_file":
+            patch_dispatches.append(copy.deepcopy(arguments))
+        return original_dispatch(name, arguments)
+
+    monkeypatch.setattr(agent, "dispatch_tool", recording_dispatch)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert patch_dispatches == [], (
+        "An identical-block patch must be rejected before patch_file dispatch."
+    )
+    assert len(client.calls) == 2
+    followup_payload = "\\n".join(
+        str(message.get("content", ""))
+        for message in client.calls[1]["messages"]
+    )
+    assert "Rejected no-op patch" in followup_payload, followup_payload
+    assert "materially different" in followup_payload, followup_payload
+    assert _snapshot(workspace) == before
+
+def test_repeated_rejected_patch_is_blocked_after_reread(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+
+    valid_patch = _tool_call(
+        "call_1",
+        "patch_file",
+        {
+            "path": "app/rate_limiter.py",
+            "target_block": "(now - self.timestamps[0]) > self.window_seconds",
+            "replacement_block": "(now - self.timestamps[0]) >= self.window_seconds",
+        },
+    )
+    rejected_args = {
+        "path": "app/rate_limiter.py",
+        "target_block": "this block does not exist in the source",
+        "replacement_block": "a materially different replacement",
+    }
+    rejected_patch = _tool_call("call_2", "patch_file", rejected_args)
+    reread = _tool_call(
+        "call_3",
+        "read_file",
+        {"path": "app/rate_limiter.py"},
+    )
+    repeated_patch = _tool_call("call_4", "patch_file", rejected_args)
+
+    client = RecordingClient([
+        _response(tool_calls=[valid_patch]),
+        _response(tool_calls=[rejected_patch]),
+        _response(tool_calls=[reread]),
+        _response(tool_calls=[repeated_patch]),
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    original_dispatch = agent.dispatch_tool
+    patch_dispatches = []
+
+    def recording_dispatch(name, arguments):
+        if name == "patch_file":
+            patch_dispatches.append(copy.deepcopy(arguments))
+        return original_dispatch(name, arguments)
+
+    monkeypatch.setattr(agent, "dispatch_tool", recording_dispatch)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert len(patch_dispatches) == 2, (
+        "The valid patch and first rejected patch should dispatch, but the "
+        f"identical retry should be blocked; observed {len(patch_dispatches)}."
+    )
+    assert patch_dispatches[1] == rejected_args
+
+    final_payload = "\\n".join(
+        str(message.get("content", ""))
+        for message in client.calls[-1]["messages"]
+    )
+    assert "same patch" in final_payload.lower() or (
+        "unchanged source" in final_payload.lower()
+    ), final_payload
+
+
+def test_patch_dispatch_limit_blocks_seventh_attempt_for_same_path(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+
+    calls = []
+    for index in range(7):
+        calls.append(
+            _tool_call(
+                f"call_{index + 1}",
+                "patch_file",
+                {
+                    "path": "app/rate_limiter.py",
+                    "target_block": f"missing target block {index}",
+                    "replacement_block": f"replacement block {index}",
+                },
+            )
+        )
+
+    client = RecordingClient([
+        _response(tool_calls=[call]) for call in calls
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    original_dispatch = agent.dispatch_tool
+    patch_dispatches = []
+
+    def recording_dispatch(name, arguments):
+        if name == "patch_file":
+            patch_dispatches.append(copy.deepcopy(arguments))
+        return original_dispatch(name, arguments)
+
+    monkeypatch.setattr(agent, "dispatch_tool", recording_dispatch)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert len(patch_dispatches) == 6, (
+        "Exactly six actual patch_file dispatches should be allowed per path; "
+        f"observed {len(patch_dispatches)}."
+    )
+
+    final_payload = "\\n".join(
+        str(message.get("content", ""))
+        for message in client.calls[-1]["messages"]
+    )
+    assert "reached the limit of 6 actual patch_file dispatches" in final_payload
+    assert "Recent test failure context" in final_payload
+
+
+def test_rejected_patch_is_allowed_again_after_source_changes(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+    patch_args = {
+        "path": "app/rate_limiter.py",
+        "target_block": "missing target",
+        "replacement_block": "replacement",
+    }
+    patch_calls = [
+        _tool_call("call_1", "patch_file", patch_args),
+        _tool_call("call_2", "patch_file", patch_args),
+    ]
+    client = RecordingClient([
+        _response(tool_calls=[call]) for call in patch_calls
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    original_dispatch = agent.dispatch_tool
+    dispatched = []
+
+    def changing_dispatch(name, arguments):
+        if name == "patch_file":
+            dispatched.append(copy.deepcopy(arguments))
+            if len(dispatched) == 1:
+                source_path = workspace / "app" / "rate_limiter.py"
+                source_path.write_text(
+                    source_path.read_text(encoding="utf-8") + "\n# source changed\n",
+                    encoding="utf-8",
+                )
+                return "Rejected patch: target block not found"
+            return "Rejected patch: target block still not found"
+        return original_dispatch(name, arguments)
+
+    monkeypatch.setattr(agent, "dispatch_tool", changing_dispatch)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert dispatched == [patch_args, patch_args], (
+        "A rejected patch should be eligible for another dispatch when the "
+        "source hash changes."
+    )
+
+
+def test_successful_patch_is_not_recorded_as_rejected(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+    patch_args = {
+        "path": "app/rate_limiter.py",
+        "target_block": "a target block",
+        "replacement_block": "a replacement block",
+    }
+    patch_calls = [
+        _tool_call("call_1", "patch_file", patch_args),
+        _tool_call("call_2", "patch_file", patch_args),
+    ]
+    client = RecordingClient([
+        _response(tool_calls=[call]) for call in patch_calls
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    original_dispatch = agent.dispatch_tool
+    dispatched = []
+
+    def successful_dispatch(name, arguments):
+        if name == "patch_file":
+            dispatched.append(copy.deepcopy(arguments))
+            return "Successfully patched 'app/rate_limiter.py'"
+        return original_dispatch(name, arguments)
+
+    monkeypatch.setattr(agent, "dispatch_tool", successful_dispatch)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert dispatched == [patch_args, patch_args], (
+        "Successful patch dispatches must not be entered in the rejected "
+        "signature set, even when the source hash remains unchanged."
+    )
+
+
+def _noop_args():
+    return {
+        "path": "app/rate_limiter.py",
+        "target_block": "self.max_requests = max_requests",
+        "replacement_block": "self.max_requests = max_requests",
+    }
+
+
+def _count_phrase(call):
+    return sum(
+        str(m.get("content", "")).count("rejected before dispatch because its target and")
+        for m in call["messages"]
+    )
+
+
+def test_consecutive_noop_turns_get_targeted_followup_once(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+    client = RecordingClient([
+        _response(tool_calls=[_tool_call("call_1", "patch_file", _noop_args())]),
+        _response(tool_calls=[_tool_call("call_2", "patch_file", _noop_args())]),
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    original_dispatch = agent.dispatch_tool
+    dispatches = []
+
+    def recording_dispatch(name, arguments):
+        if name == "patch_file":
+            dispatches.append(arguments)
+        return original_dispatch(name, arguments)
+
+    monkeypatch.setattr(agent, "dispatch_tool", recording_dispatch)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert dispatches == []
+    assert _count_phrase(client.calls[-1]) == 1
+
+
+def test_noop_streak_resets_after_a_code_edit(tmp_path, monkeypatch):
+    workspace = _make_workspace(tmp_path)
+    valid_patch = {
+        "path": "app/rate_limiter.py",
+        "target_block": "(now - self.timestamps[0]) > self.window_seconds",
+        "replacement_block": "(now - self.timestamps[0]) >= self.window_seconds",
+    }
+    client = RecordingClient([
+        _response(tool_calls=[_tool_call("call_1", "patch_file", _noop_args())]),
+        _response(tool_calls=[_tool_call("call_2", "patch_file", valid_patch)]),
+        _response(tool_calls=[_tool_call("call_3", "patch_file", _noop_args())]),
+    ])
+    _install_fakes(monkeypatch, tmp_path, workspace, client)
+
+    with pytest.raises(StopAgent):
+        agent.run_coding_agent()
+
+    assert _count_phrase(client.calls[-1]) == 2

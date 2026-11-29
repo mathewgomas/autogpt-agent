@@ -84,6 +84,31 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
                     break
             except OSError:
                 continue
+        fn_context = ""
+        m_fn = re.search(r"^\s*(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", target_block, re.MULTILINE)
+        if m_fn:
+            import ast as _ast
+
+            fn_name = m_fn.group(1)
+            try:
+                file_tree = _ast.parse(content)
+            except SyntaxError:
+                file_tree = None
+            if file_tree is not None:
+                lines = content.splitlines(keepends=True)
+                matches = []
+                for node in _ast.walk(file_tree):
+                    if (
+                        isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                        and node.name == fn_name
+                        and getattr(node, "end_lineno", None)
+                    ):
+                        curr_slice = "".join(lines[node.lineno - 1 : node.end_lineno]).rstrip("\n")
+                        matches.append(f"\nCurrent `{fn_name}` in '{path}':\n```python\n{curr_slice}\n```")
+                if matches:
+                    fn_context = "".join(matches[:2])
+        if fn_context:
+            return f"Error: target_block not found in '{path}'.{hint}{fn_context}"
         return f"Error: target_block not found in '{path}'.{hint} Check exact lines with read_file first."
     if content.count(target_block) > 1:
         return (

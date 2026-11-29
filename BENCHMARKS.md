@@ -9,6 +9,8 @@
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
+- [M7A–M7G: Trajectory Control and Diagnosis Improvements](#m7am7g-trajectory-control-and-diagnosis-improvements)
+- [M7H: Patch Dispatch Guardrails Evaluation](#m7h-patch-dispatch-guardrails-evaluation)
 - [M6.7 Cross-Provider Evaluation: Z.AI `glm-4.7-flash` vs. Local `qwen2.5-coder:3b`](#m67-cross-provider-evaluation-zai-glm-47-flash-vs-local-qwen25-coder3b)
 - [M6.6.1 Post-Edit `pytest` Recovery Against Baseline Source](#m661-post-edit-pytest-recovery-against-baseline-source)
 - [M6.6 Indentation-Aware `patch_file` & Gated Stale-Cursor Recovery](#m66-indentation-aware-patchfile--gated-stale-cursor-recovery)
@@ -29,8 +31,15 @@
 - [Safety Validation](#safety-validation)
 - [Future Benchmark Goals](#future-benchmark-goals)
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
+  - [M8 State-Model Hint Experiment (`unlocalized_stateful`, `glm-4.7-flash`, Seeds 1 / 3 / 5)](#m8-state-model-hint-experiment-unlocalizedstateful-glm-47-flash-seeds-1--3--5)
+    - [M8.2 State-Model Guard Validation (`glm-4.7-flash`, `unlocalized_stateful`)](#m82-state-model-guard-validation-glm-47-flash-unlocalizedstateful)
 
 ---
+
+
+
+
+
 
 
 
@@ -58,7 +67,7 @@ This document tracks verified benchmark and validation results for the AutoGPT A
 
 ### Latest Verified Result
 
-160/160 tests passing
+256/256 tests passing
 
 Status: PASS
 
@@ -115,6 +124,55 @@ Capabilities Validated:
 - Test rerun workflow
 - Repair retry logic
 
+---
+
+## M7A–M7G: Trajectory Control and Diagnosis Improvements
+
+Controlled single-variable evaluation on `unlocalized_stateful` (`seed=1`, `glm-4.7-flash` on Z.AI, `--repo-graph 1`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_TRACE_PROMPT=0`, `244/244` unit tests passing):
+
+**Changes Evaluated (`m7-benchmark-triage`):**
+- **M7A (`f754a6b3`):** Included live target function source in `patch_file` rejection errors (`Current <fn> in '<path>':`) so the model can self-correct stale `target_block` snippets without re-reading the file.
+- **M7B (`815927a5`):** Bounded `reasoning_loop_streak` to abort after 3 consecutive Loop Guard cycles instead of burning full 30-turn / 600s timeouts.
+- **M7C (`a88c17d9`, `366c6c72`):** Allowed one function-context recovery turn per `(file, function)` on `patch_file` mismatch before escalating to forced rewrite, preventing cross-module `storage.py` edits from being hijacked into rewriting `limiter.py::allow`.
+- **M7D (`46cd1a94`):** Resolved `self.<attr>` instance calls in `tools/repo_graph.py` (`TenantLimiter.allow -> storage.py::BucketStore.save`) and added static AST detection of unused parameters on cross-module callees (`BucketStore.save ignores parameter 'now'`).
+- **M7E (`27e23bd5`):** Wired `_build_repo_context` into the initial repair bootstrap prompt when `--repo-graph 1` is active and `ENABLE_REPAIR_PLAN=0`.
+- **M7F (`d7364934`):** Prioritized `Unused callee parameters:` ahead of definition snippets in `format_repo_context` so tight character budgets (`budget=1200`) never truncate callee warnings.
+- **M7G (`317d9a4d`):** Added `detect_repetitive_reasoning_block` to catch intra-turn single-paragraph sentence and n-gram degeneration before burning additional turns.
+
+| Run / Trajectory | Commit | Step | Outcome | Calls | Prompt Tokens | Duration | Key Observation |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `35d810a2` | `8d888d0` | Baseline (`--repo-graph 1`) | `TIMEOUT` | 10 | 46,831 | 600.51s | Repeated patch rejections & diagnosis oscillation |
+| `33e21edc` | `f754a6b3` | **M7A** (function context on rejection) | `PROVIDER_ERROR` (429) | 30 | 85,856 | 469.77s | Self-corrected patches, hit Z.AI 429 overload |
+| `31fdc8c8` | `815927a5` | **M7A + M7B** (3-strike Loop Guard abort) | `FAIL` (clean exit) | **6** | **12,849** | **130.51s** | **-78% duration**, **-73% prompt tokens** vs. baseline |
+| `2ae5b41a` | `a88c17d9` | **M7C** (function-context recovery pre-rewrite) | `TIMEOUT` | 22 | 136,228 | 600.41s | Unblocked `storage.py` edits; unbounded retry turns |
+| `e1989a5a` | `27e23bd5` | **M7C-bound + M7D + M7E** (Turn 1 repo-graph) | `FAIL` (clean exit) | **13** | **51,603** | **191.92s** | 5 clean `patch_file` edits across `storage.py` & `limiter.py` |
+| `a65edb7d` | `d7364934` | **M7F** (prioritized unused-param warning) | `TIMEOUT` | 29 | — | 600.44s | Turn 19 intra-turn token degeneration (addressed by M7G) |
+
+**Conclusions (Validated vs. Unproven):**
+- **Validated — Guardrails & Recovery Efficiency:** Bounded patch-rejection recovery (`M7A`/`M7C`) and 3-strike Loop Guard termination (`M7B`) cut wasted `unlocalized_stateful` runtimes from `600.51s` (`35d810a2`) down to `130.51s` (`31fdc8c8`) and `191.92s` (`e1989a5a`) with clean non-timeout exits.
+- **Validated — Diagnosis Bottleneck (`BucketStore.save`):** Even when `Primary target: storage.py`, `TenantLimiter.allow -> storage.py::BucketStore.save`, and `BucketStore.save ignores parameter 'now'` were surfaced at Turn 1, `glm-4.7-flash` (with `ENABLE_REPAIR_PLAN=0` and `ENABLE_CASE_FIX_TEMPLATE=0`) still failed to infer cross-module state ownership across `BucketStore.save` + `TenantLimiter.allow`/`remaining`. The bottleneck is **diagnosis scaffolding**, not symbol retrieval or module ranking.
+- **Next Hypothesis (M8 / Diagnosis Attribution):** Test `ENABLE_REPAIR_PLAN=1` (`ENABLE_CASE_FIX_TEMPLATE=0`, `seed=1`, `glm-4.7-flash`) on the M7G codebase (`317d9a4d`) to isolate whether structured diagnosis scaffolding resolves `unlocalized_stateful`.
+
+
+## M7H: Patch Dispatch Guardrails Evaluation
+
+M7H implemented no-op patch rejection, repeated rejected-patch signature detection, a per-path `patch_file` dispatch cap of 6, and a run-level consecutive no-op streak bound (`040097fc`, `80e40154`). These protections are covered by unit tests; the latest verified full-suite baseline is **256/256 passing**. The benchmark runs below used commit `80e40154`.
+
+**Controlled benchmark configuration:** `unlocalized_stateful`, `glm-4.7-flash` on Z.AI, `--repo-graph 1`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_TRACE_PROMPT=0`. The runner's wall-clock timeout was configured at 600 seconds; all three runs completed without timing out. The archived per-run configuration also records `LLM_TIMEOUT=180`, which is a separate setting.
+
+| Seed | Trajectory | Outcome | Calls | Duration | Post-tests | Case-fix template | Cross-module diagnosis in first request | No-op rejects | Repeat rejects | Dispatch cap | Forced AST rewrite | Rewrite result | Stagnation Guard (5) | Final termination |
+| :--- | :--- | :--- | ---: | ---: | ---: | :---: | :--- | ---: | ---: | ---: | ---: | :--- | ---: | :--- |
+| 1 | `cbd22410` | `FAIL` | 20 | 311.14s | 0/4 | 0 | Unverified | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
+| 3 | `3a0ca829` | `FAIL` | 28 | 329.10s | 2/4 | 0 | Unverified | 0 | 0 | 0 | 1 | Rejected: unknown `rec.idle_ttl` attribute | 0 | Loop Guard: repeated reasoning |
+| 5 | `2eb6d056` | `FAIL` | 25 | 261.35s | 2/4 | 0 | Unverified | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
+
+**Guard utilization:** No-op rejection, repeated-patch rejection, and the six-dispatch-per-path cap had zero hits in all three runs. Seed 3's one forced AST rewrite was rejected by validation (`Unknown attribute 'rec.idle_ttl' on 'BucketRecord'`). The five-turn Stagnation Guard aborted seeds 1 and 5. Seed 3 ended at Turn 28/30 when the Loop Guard aborted after three repeated-reasoning turns without progress.
+
+**Provenance:** The archived run records are in `/tmp/autogpt_m7_seed135_results_retry_20261128/unlocalized_stateful.jsonl`. Per-seed diagnostics, including `run.json`, `agent.stdout.txt`, and `post_test.stdout.txt`, are under `/tmp/autogpt_m7_seed135_results_retry_20261128/diagnostics/` in directories named with the corresponding timestamp, seed, and trajectory hash. The archived records identify commit `80e40154`, the configuration, trajectory hashes, durations, outcomes, and `timed_out=false`.
+
+**Comparability caveat:** These runs used `ENABLE_CASE_FIX_TEMPLATE=0`; earlier comparison bundles used `ENABLE_CASE_FIX_TEMPLATE=1`. Z.AI latency also varied substantially in earlier rounds. Therefore, durations should not be treated as directly comparable across those rounds.
+
+**Conclusion (limited to these runs):** M7H's patch-dispatch protections were implemented and unit-tested, but none of the three runs triggered the no-op, repeated-patch, or dispatch-cap guards. Each run ended `FAIL`. The zero hits mean these guardrails neither helped nor hurt these particular runs because they were not activated. This is a null result for M7H's benchmark effect, not evidence establishing the cause of the failures. Seed 3's forced AST rewrite was attempted but rejected; it did not produce a validated repair.
 ---
 
 ## M6.7 Cross-Provider Evaluation: Z.AI `glm-4.7-flash` vs. Local `qwen2.5-coder:3b`
@@ -421,3 +479,42 @@ The arithmetic-only (`ENABLE_REPAIR_PLAN=0`) evaluation (`5/5` PASS on `multifil
 - **Config C:** `ENABLE_REPAIR_PLAN=0`, Numeric Diagnosis `OFF`
 - **Config D:** `ENABLE_REPAIR_PLAN=1`, Numeric Diagnosis `OFF`
 - Held constant: commit SHA, model (`qwen2.5-coder:3b`), seeds, timeout, and fixtures.
+
+---
+
+### M8 State-Model Hint Experiment (`unlocalized_stateful`, `glm-4.7-flash`, Seeds 1 / 3 / 5)
+
+Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, `LLM_TIMEOUT=180`, comparing Control (`ENABLE_STATE_MODEL_TEMPLATE=0`) vs. Hint-assisted (`ENABLE_STATE_MODEL_TEMPLATE=1`):
+
+| Seed | Arm | Valid Outcome | Tests Passed | Markers | Duration | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | Control (`0`) | *Invalid* (`PROVIDER_ERROR` / `TIMEOUT`) | `2` / `None` | `0` / `0` | `531.28s` / `600.71s` | Primary hit `APIConnectionError`; retry hit 600s wall-clock cap |
+| 1 | Hint-assisted (`1`) | `FAIL` | `0/4` | `21` | `520.43s` | Trajectory `8c67bc40` |
+| 3 | Control (`0`) | `FAIL` | `2/4` | `0` | `247.22s` | Trajectory `37c7a463` |
+| 3 | Hint-assisted (`1`) | *Invalid* (`TIMEOUT` x2) | `None` / `None` | `15` / `8` | `600.42s` / `600.53s` | Slow Z.AI latency (`40–75s/turn`) |
+| 5 | Control (`0`) | `FAIL` | `2/4` | `0` | `503.15s` | Trajectory `34431fbb` |
+| 5 | Hint-assisted (`1`) | `FAIL` | **`3/4`** | `23` | `311.17s` | Trajectory `cfe7a29b`; aborted by Loop Guard at Turn 23 |
+
+**Root-cause classification (`s5-on-retry`, `cfe7a29b`):**
+- **Improved localization:** Immediately patched `storage.py::BucketStore.save` (`record.updated_at = float(now)`) on Turn 2 and clamped `elapsed = max(0.0, now - rec.last_ts)`.
+- **Invariant enforcement failure:** Inverted `updated_at` vs. `last_ts` in `BucketStore.get_or_create` eviction (Turns 7–10) and rolled `rec.last_ts = float(now)` backward on out-of-order `now=8.0 < 10.0` (Turn 18), failing `test_backward_clock_skew_does_not_drain_tokens_or_isolate_tenants`.
+- **M8.1 refinement:** Explicitly encodes `last_ts` monotonicity (`max(float(now), last_ts)`), advancement immediately after refill (before insufficient-balance rejection), and keeping `updated_at` as the idle-TTL timestamp.
+
+#### M8.2 State-Model Guard Validation (`glm-4.7-flash`, `unlocalized_stateful`)
+
+| Seed | Trajectory | Outcome | Oracle | Post-Tests | Runtime | LLM Turns | AST Rewrites | Guard Interventions |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `078b0c9f` | **PASS** | **PASS** | `4/4` | `492.06s` | `10` | `0` | `0` |
+| 3 | `f9d3538e` | **PASS** | **PASS** | `4/4` | `486.77s` | `8` | `0` | `0` |
+| 5 | `1e22f8ab` | **PASS** | **PASS** | `4/4` | `61.58s` | `6` | `0` | `0` |
+
+**Aggregate (Seeds 1, 3, 5):**
+- `3/3` PASS (`3/3` Oracle PASS, `12/12` post-tests passing)
+- `0` invalid runs, `0` retries required, `0` timeouts, `0` provider errors
+- `0` AST rewrites (`rw=(False, False, False)`), `0` loop/stagnation guard interventions (`guard_event_lines=[]`)
+- Treatment delivery verified in every trajectory (`marker_ok=true`, `marker_before_first_action=true`)
+
+**Observed repair & conclusion:**
+- Preserves `updated_at` as the storage activity/persistence timestamp (`if now is not None: record.updated_at = float(now)` in `BucketStore.save()`) and uses the strict TTL boundary (`(now - rec.updated_at) > self.idle_ttl`) without drifting into `last_ts`-based eviction.
+- Enforces `last_ts` as a monotonic refill cursor (`max(float(now), rec.last_ts)`) advanced before insufficient-balance rejection, with clamped elapsed time (`max(0.0, now - rec.last_ts)`), capacity capping, and `save(tenant_id, rec, now=None)` on denied requests.
+- Adding explicit state-model guardrails prevented the recurring `last_ts` cursor reinterpretation error observed in earlier M8 trajectories and yielded repeatable oracle-matching repairs across all validation seeds.

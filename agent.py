@@ -1,6 +1,7 @@
 import shlex
 import ast
 import json
+import hashlib
 import os
 import time
 import shutil
@@ -111,14 +112,36 @@ def top_level_names(src: str) -> Set[str]:
     return names
 
 
+def _extract_collaborator_calls(tree: ast.AST) -> dict[str, list[tuple[int, set[str]]]]:
+    """Collect (positional_arg_count, keyword_names) for self.<collab>.<method>(...) calls."""
+    calls: dict[str, list[tuple[int, set[str]]]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        owner = node.func.value
+        if (
+            isinstance(owner, ast.Attribute)
+            and isinstance(owner.value, ast.Name)
+            and owner.value.id == "self"
+        ):
+            target = f"self.{owner.attr}.{node.func.attr}"
+            pos_count = sum(1 for a in node.args if not isinstance(a, ast.Starred))
+            kw_names = {k.arg for k in node.keywords if k.arg is not None}
+            calls.setdefault(target, []).append((pos_count, kw_names))
+    return calls
+
+
 def validate_rewrite(old: str, new: str) -> Optional[str]:
     try:
+        new_tree = ast.parse(new)
         new_names = top_level_names(new)
     except SyntaxError as e:
         return f"Your code has a syntax error: {e}"
     try:
+        old_tree = ast.parse(old)
         old_names = top_level_names(old)
     except SyntaxError:
+        old_tree = None
         old_names = new_names
     if new.strip() == old.strip():
         return "Your output is identical to the current file. Change the buggy line."
@@ -128,6 +151,26 @@ def validate_rewrite(old: str, new: str) -> Optional[str]:
     removed = sorted(s.split(":", 1)[1] for s in (old_names - new_names))
     if removed:
         return f"You removed {removed}. Keep every existing function and import."
+    if old_tree is not None:
+        old_calls = _extract_collaborator_calls(old_tree)
+        new_calls = _extract_collaborator_calls(new_tree)
+        for target, old_sigs in old_calls.items():
+            if target not in new_calls:
+                continue
+            min_old_pos = min(pos for pos, _ in old_sigs)
+            min_old_kws = min(len(kws) for _, kws in old_sigs)
+            common_old_kws = set.intersection(*(kws for _, kws in old_sigs))
+            for new_pos, new_kws in new_calls[target]:
+                effective_pos = new_pos + len(new_kws - common_old_kws)
+                if effective_pos < min_old_pos:
+                    return (
+                        f"Do not drop required arguments from {target}(...): "
+                        f"expected at least {min_old_pos} positional argument(s), got {new_pos}."
+                    )
+                if min_old_pos == 1 and min_old_kws > 0 and len(new_kws) == 0 and new_pos == 1:
+                    return (
+                        f"Do not drop required keyword arguments from {target}(...)."
+                    )
     return None
 
 
@@ -382,22 +425,51 @@ def build_noop_diagnosis(rel_target: str, source_text: str, failure_text: str) -
 
 
 
+def detect_repetitive_reasoning_block(candidate_thought: str) -> bool:
+    """Return True when a single model reply degenerates into repeated paragraphs, sentences, or word n-grams."""
+    from collections import Counter as _Counter
+
+    raw = candidate_thought or ""
+    if not raw.strip():
+        return False
+
+    # 1. Repeated paragraphs (>= 3 identical paragraphs of >= 80 chars)
+    paras = [" ".join(p.split()).strip() for p in raw.split("\n\n") if len(" ".join(p.split()).strip()) >= 80]
+    if paras and max(_Counter(paras).values()) >= 3:
+        return True
+
+    # Strip fenced code blocks so legitimate repetitive test/table literals aren't flagged
+    prose = re.sub(r"```[\s\S]*?```", " ", raw)
+    norm = " ".join(prose.split()).strip()
+    if len(norm) < 200:
+        return False
+
+    # 2. Repeated sentences inside a single paragraph (>= 4 identical sentences of >= 40 chars)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", norm) if len(s.strip()) >= 40]
+    if sentences and max(_Counter(sentences).values()) >= 4:
+        return True
+
+    # 3. Sliding 10-word n-gram window (>= 5 exact repeats across >= 60 words)
+    words = norm.lower().split()
+    if len(words) >= 60:
+        ngrams = [" ".join(words[i : i + 10]) for i in range(len(words) - 9)]
+        if ngrams and max(_Counter(ngrams).values()) >= 5:
+            return True
+
+    return False
+
+
 def detect_reasoning_loop(
     recent_thoughts: List[str],
     candidate_thought: str,
     threshold: float = 0.78,
 ) -> bool:
-    """Return True on intra-turn degenerate paragraph loops OR cross-turn diagnosis oscillation."""
+    """Return True on intra-turn degenerate repetition OR cross-turn diagnosis oscillation."""
     import difflib as _difflib
-    from collections import Counter as _Counter
 
     raw = candidate_thought or ""
-    # 1. Intra-turn degenerate repetition (e.g., model repeats the same paragraph 3+ times in one reply)
-    paras = [" ".join(p.split()).strip() for p in raw.split("\n\n") if len(" ".join(p.split()).strip()) >= 80]
-    if paras:
-        counts = _Counter(paras)
-        if max(counts.values()) >= 3:
-            return True
+    if detect_repetitive_reasoning_block(raw):
+        return True
 
     # 2. Cross-turn repetition / oscillation against last 3 reasoning turns
     norm = " ".join(raw.split()).strip()
@@ -433,6 +505,11 @@ def check_redundant_file_read(
             "Do not re-read unchanged files—propose one concrete `patch_file` edit for the remaining failing assertion or stop."
         )
     return None
+
+
+def update_non_mutating_streak(streak: int, turn_made_code_edit: bool) -> int:
+    """Reset consecutive non-mutating turn count on a successful file edit, otherwise increment."""
+    return 0 if turn_made_code_edit else streak + 1
 
 
 def compact_message_history(messages: List[Dict[str, Any]], keep_recent: int = 4, max_old_chars: int = 280) -> List[Dict[str, Any]]:
@@ -1001,6 +1078,27 @@ def rewrite_limit_reached(
 ) -> bool:
     """True when either the per-target or the global rewrite budget is spent."""
     return target_attempts >= per_target or total_attempts >= total
+
+
+def update_pytest_failure_state(
+    exit_code: int,
+    output: str,
+    previous_signature: Optional[Tuple[int, str]],
+    previous_count: int,
+) -> Tuple[Optional[Tuple[int, str]], int]:
+    """Track consecutive pytest failures and reset the state after success."""
+    if exit_code == 0:
+        return None, 0
+    signature = (int(exit_code), str(output).strip()[:500])
+    count = previous_count + 1 if signature == previous_signature else 1
+    return signature, count
+
+
+def repeated_failure_rewrite_due(
+    failure_count: int, task_type: str, rewrite_requested: bool
+) -> bool:
+    """Keep rewrite recovery eligible after its threshold until requested."""
+    return failure_count >= 3 and task_type == "repair" and not rewrite_requested
 
 
 def failing_test_context(src: str, node: ast.AST) -> str:
@@ -1647,6 +1745,25 @@ def try_deterministic_stale_cursor(cwd: str, target: str, fn: str, src: str):
     return ok, out
 
 
+def apply_deterministic_retry_result(
+    res: Optional[Tuple[bool, str]],
+    last_failure: Optional[str],
+    last_failure_sig: Optional[Tuple[int, str]],
+    same_failure_count: int,
+    target_fp: Optional[Path] = None,
+    restore_src: Optional[str] = None,
+) -> Tuple[bool, Optional[str], Optional[Tuple[int, str]], int]:
+    """Apply deterministic retry outcome without mutating model failure state on None or failed retry."""
+    if res and res[0]:
+        new_sig, new_count = update_pytest_failure_state(
+            0, res[1], last_failure_sig, same_failure_count
+        )
+        return True, last_failure, new_sig, new_count
+    if target_fp is not None and restore_src is not None:
+        target_fp.write_text(restore_src, encoding="utf-8")
+    return False, last_failure, last_failure_sig, same_failure_count
+
+
 def build_stateful_diagnosis(
     fn_src: str,
     fn_name: str,
@@ -1750,6 +1867,14 @@ def build_stateful_diagnosis(
                     guarded_resources.append(rpair)
 
     seq = _extract_assertion_sequence(failure, short)
+    # Case 3: Cross-module collaborator persistence ignores passed timestamp/state argument
+    if cwd and target_file:
+        cross_diag = _diagnose_cross_module_callee_persistence(
+            fnode, short, cwd, target_file
+        )
+        if cross_diag:
+            return cross_diag
+
     if len(seq) < 2 and not ts_cursor_pairs:
         return ""
 
@@ -1829,6 +1954,145 @@ def build_stateful_diagnosis(
     return ""
 
 
+def _diagnose_cross_module_callee_persistence(
+    fnode: ast.FunctionDef | ast.AsyncFunctionDef,
+    caller_short: str,
+    cwd: str,
+    target_file: str,
+) -> str:
+    """Detect when a caller passes a timestamp/state keyword to a collaborator method that ignores it."""
+    callee_calls: List[Tuple[str, Set[str]]] = []
+    for node in ast.walk(fnode):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "self"
+        ):
+            kw_names = {kw.arg for kw in node.keywords if kw.arg}
+            if kw_names:
+                callee_calls.append((node.func.attr, kw_names))
+
+    if not callee_calls:
+        return ""
+
+    root = Path(cwd)
+    for py_path in project_python_files(cwd):
+        if is_test_file(py_path) or py_path.name == "__init__.py":
+            continue
+        rel_mod = str(py_path.relative_to(root))
+        if rel_mod == target_file:
+            continue
+        try:
+            mod_src = py_path.read_text(encoding="utf-8")
+            mod_tree = ast.parse(mod_src)
+        except Exception:
+            continue
+
+        for cls_node in ast.walk(mod_tree):
+            if not isinstance(cls_node, ast.ClassDef):
+                continue
+            methods = {
+                m.name: m
+                for m in cls_node.body
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            for callee_name, passed_kws in callee_calls:
+                mnode = methods.get(callee_name)
+                if mnode is None:
+                    continue
+                m_params = [a.arg for a in mnode.args.args if a.arg not in ("self", "cls")]
+                if len(m_params) < 2:
+                    continue
+                used_names = {
+                    n.id
+                    for n in ast.walk(mnode)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                }
+                ignored_kws = [
+                    kw for kw in sorted(passed_kws) if kw in m_params and kw not in used_names
+                ]
+                if not ignored_kws:
+                    continue
+
+                ignored_param = ignored_kws[0]
+                record_param = m_params[1]
+                # Inspect sibling methods on the same collaborator class for `<ignored_param> - <rec>.<attr>`
+                stale_rec_attr = ""
+                sibling_reader = ""
+                for sib_name, sib_node in methods.items():
+                    if sib_name == callee_name:
+                        continue
+                    for sub in ast.walk(sib_node):
+                        if (
+                            isinstance(sub, ast.BinOp)
+                            and isinstance(sub.op, ast.Sub)
+                            and isinstance(sub.left, ast.Name)
+                            and sub.left.id == ignored_param
+                            and isinstance(sub.right, ast.Attribute)
+                        ):
+                            stale_rec_attr = sub.right.attr
+                            sibling_reader = sib_name
+                            break
+                    if stale_rec_attr:
+                        break
+
+                if stale_rec_attr:
+                    return (
+                        "CRITICAL CROSS-MODULE STATE PERSISTENCE INVARIANT:\n"
+                        f"- Root cause across `{target_file}` and `{rel_mod}`:\n"
+                        f"  1. `{caller_short}` passes `{ignored_param}=...` into `{rel_mod}::{cls_node.name}.{callee_name}(..., {ignored_param}=...)`, "
+                        f"but `{cls_node.name}.{callee_name}` ignores `{ignored_param}` and leaves `{record_param}.{stale_rec_attr}` stale.\n"
+                        f"  2. `{rel_mod}::{cls_node.name}.{sibling_reader}` checks `({ignored_param} - rec.{stale_rec_attr})` for idle/TTL eviction, "
+                        f"so records are evicted prematurely (or retained past TTL depending on boundary comparison).\n"
+                        f"- Required fix separation:\n"
+                        f"  - In `{rel_mod}::{cls_node.name}.{callee_name}`: when `{ignored_param} is not None`, update `{record_param}.{stale_rec_attr} = float({ignored_param})` before storing `{record_param}` (and verify strict `>` vs `>=` boundary semantics in `{sibling_reader}`).\n"
+                        f"  - Keep `{stale_rec_attr}` as the activity/persistence timestamp governing idle-TTL eviction in `{sibling_reader}` (do NOT switch idle-TTL eviction to `last_ts`).\n"
+                        f"  - Keep `last_ts` as a monotonic refill cursor (`max(float(now), last_ts)`): clamp negative elapsed time to `0.0` without rolling `last_ts` backward, and advance `last_ts` immediately after refill (even when a request is rejected for insufficient tokens).\n\n"
+                    )
+    return ""
+
+
+STATE_MODEL_HINT_MARKER = "M8_STATE_MODEL_HINT_V1"
+
+
+def _state_model_template_enabled() -> bool:
+    """Return True only when the optional M8 state-model hint is enabled."""
+    return os.environ.get("ENABLE_STATE_MODEL_TEMPLATE", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def build_state_model_template() -> str:
+    """Return a compact, hint-assisted state-transition checklist when enabled."""
+    if not _state_model_template_enabled():
+        return ""
+    return (
+        "STATE MODEL REVIEW (hint-assisted):\n"
+        f"{STATE_MODEL_HINT_MARKER}\n"
+        "- Role separation: `updated_at` is the storage activity/persistence timestamp governing idle-TTL eviction (do NOT replace `updated_at` with `last_ts` in idle-TTL checks).\n"
+        "- Monotonic refill cursor (`last_ts`): `last_ts` tracks the latest applied refill calculation and MUST NEVER decrease (`max(float(now), last_ts)`).\n"
+        "- Backward/out-of-order timestamps (`now < last_ts`): clamp `elapsed` to `0.0` and preserve the existing `last_ts` — clamping elapsed time never authorizes rolling `last_ts` backward.\n"
+        "- Operation order: compute clamped `elapsed`, apply refill capped at capacity, advance `last_ts = max(float(now), last_ts)` BEFORE checking insufficient balance (so rejected requests cannot double-count the same refill interval), then deduct if sufficient and persist.\n"
+        "- Denied vs. accepted persistence: a rejected request (`tokens < cost`) advances `last_ts` (refill cursor) and persists the refilled tokens, but MUST NOT refresh `updated_at` (do not pass `now=now` to `save(...)` on the denied branch; only accepted requests refresh idle-activity `updated_at`).\n"
+        "- Infer the exact idle-TTL boundary operator (`>` vs `>=`) from the tests; do not assume it.\n\n"
+    )
+
+
+def _log_state_model_hint_presence(messages: List[Dict[str, Any]]) -> bool:
+    """Log the M8 marker only when it survives into the messages sent to the model."""
+    if any(
+        STATE_MODEL_HINT_MARKER in str(message.get("content", ""))
+        for message in messages
+    ):
+        console.print(
+            f"[dim]{STATE_MODEL_HINT_MARKER} present in outgoing request[/dim]"
+        )
+        return True
+    return False
+
+
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "", diagnostic_fn_src: str = "", cwd: str = "") -> str:
     short = fn.rsplit(".", 1)[-1]
     msg = f"{note}\n\n" if note else ""
@@ -1846,6 +2110,7 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     msg += build_stateful_diagnosis(
         arithmetic_src, short, failure, cwd=cwd, target_file=target
     )
+    msg += build_state_model_template()
     contracts_src = (Path(cwd) / target).read_text(encoding="utf-8") if (cwd and target and (Path(cwd) / target).exists()) else fn_src
     contracts_block = format_object_contracts(contracts_src, workspace_dir=cwd, fn_name=fn)
     if contracts_block:
@@ -2377,6 +2642,16 @@ def run_coding_agent() -> None:
                     + "\n\n"
                 )
 
+            repo_context_section = ""
+            if not plan_section:
+                _repo_ctx = _build_repo_context(target_working_dir, init_out, target="")
+                if _repo_ctx:
+                    repo_context_section = (
+                        "CROSS-MODULE CALL & DEPENDENCY CONTEXT:\n"
+                        + _repo_ctx
+                        + "\n\n"
+                    )
+
             messages[-1]["content"] = (
                 f"{user_goal}\n\n"
                 f"Initial `{test_cmd}` failed (exit_code={init_exit}):\n{init_out}\n\n"
@@ -2385,7 +2660,9 @@ def run_coding_agent() -> None:
                 f"READ-ONLY TEST EVIDENCE — NEVER USE AS PATCH TARGETS:\n"
                 f"{test_blob or '(No test source files loaded.)'}\n\n"
                 f"{initial_diagnostic_section}"
+                f"{build_state_model_template()}"
                 f"{plan_section}"
+                f"{repo_context_section}"
                 "Repair rules:\n"
                 "1. Modify only requested implementation files, and edit each function ONLY inside the exact file where it is defined.\n"
                 "2. Copy patch_file target_block verbatim from that target implementation file, never from another module or test file.\n"
@@ -2448,8 +2725,16 @@ def run_coding_agent() -> None:
     rewrite_src: Optional[str] = None
     last_failure = ""
     empty_streak = 0
+    reasoning_loop_streak = 0
+    non_mutating_streak = 0
     unchanged_read_counts: Dict[Tuple[str, str], int] = {}
     recent_reasoning_history: List[str] = []
+    last_edit_path = ""
+    rejected_patch_sigs: Set[Tuple[str, str, str, str]] = set()
+    patch_noop_streak = 0
+    patch_dispatch_counts: Dict[str, int] = {}
+    max_patch_dispatches_per_path = 6
+    fn_context_retried: set[tuple[str, str]] = set()
     rejection_streak = 0
     last_sig = None
     repeat_streak = 0
@@ -2471,9 +2756,11 @@ def run_coding_agent() -> None:
                     t for t in TOOL_DEFINITIONS
                     if t["function"]["name"] in ("patch_file", "write_file", "read_file", "run_command")
                 ]
+                compacted_messages = compact_message_history(messages)
+                _log_state_model_hint_presence(compacted_messages)
                 req_kwargs: Dict[str, Any] = {
                     "model": active_model,
-                    "messages": compact_message_history(messages),
+                    "messages": compacted_messages,
                     "temperature": 0.35 if (rejection_streak > 0 or rewrite_rejection_streak > 0) else 0.15,
                     "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "1024")) if task_type == "repair" else 512,
                     "frequency_penalty": 0.2,
@@ -2512,7 +2799,13 @@ def run_coding_agent() -> None:
                     ]
                     if cands:
                         if not last_failure:
-                            _, last_failure = run_pytest(target_working_dir)
+                            baseline_ok, last_failure = run_pytest(target_working_dir)
+                            last_failure_sig, same_failure_count = update_pytest_failure_state(
+                                0 if baseline_ok else 1,
+                                last_failure,
+                                last_failure_sig,
+                                same_failure_count,
+                            )
                         target, fn = pick_target(last_failure, cands, target_working_dir)
                         src = str(dispatch_tool("read_file", {"path": str(Path(target_working_dir) / target)}))
                         rewrite_target = target
@@ -2556,10 +2849,39 @@ def run_coding_agent() -> None:
                 if empty_streak >= 3:
                     console.print("[bold red]✗ Model returned 3 empty replies; aborting.[/bold red]")
                     break
+            elif (
+                not rewrite_requested
+                and (msg.content or "").strip()
+                and detect_repetitive_reasoning_block((msg.content or "").strip())
+            ):
+                empty_streak = 0
+                raw_thought = (msg.content or "").strip()
+                reasoning_loop_streak += 1
+                if reasoning_loop_streak >= 2:
+                    console.print(
+                        "[bold red]✗ Loop Guard: intra-turn degenerate reasoning loop detected; aborting.[/bold red]"
+                    )
+                    break
+                console.print("[bold yellow]⚠ Loop Guard: intra-turn repetitive reasoning detected; requesting concise action.[/bold yellow]")
+                messages.append({"role": "assistant", "content": raw_thought[:600]})
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        "Loop Guard: Your previous thought degenerated into repeated text. "
+                        "Stop repeating prose and emit ONLY a single concise `patch_file` tool call or conclude."
+                    ),
+                })
+                continue
             else:
                 empty_streak = 0
                 raw_thought = (msg.content or "").strip()
                 if raw_thought and detect_reasoning_loop(recent_reasoning_history, raw_thought):
+                    reasoning_loop_streak += 1
+                    if reasoning_loop_streak >= 3:
+                        console.print(
+                            "[bold red]✗ Loop Guard: repeated reasoning 3 times without progress; aborting.[/bold red]"
+                        )
+                        break
                     console.print("[bold yellow]⚠ Loop Guard: repetitive reasoning detected; forcing concrete action or exit.[/bold yellow]")
                     messages.append({"role": "assistant", "content": raw_thought})
                     messages.append({
@@ -2572,6 +2894,7 @@ def run_coding_agent() -> None:
                     })
                     recent_reasoning_history.append(" ".join(raw_thought.split()))
                     continue
+                reasoning_loop_streak = 0
                 if raw_thought:
                     recent_reasoning_history.append(" ".join(raw_thought.split()))
 
@@ -2700,6 +3023,10 @@ def run_coding_agent() -> None:
 
                 ok, out = run_pytest(target_working_dir)
                 last_failure = out
+                last_pytest_exit_code = 0 if ok else 1
+                last_failure_sig, same_failure_count = update_pytest_failure_state(
+                    last_pytest_exit_code, out, last_failure_sig, same_failure_count
+                )
 
                 if ok:
                     tests_verified = True
@@ -2854,6 +3181,11 @@ def run_coding_agent() -> None:
                     if not (tests_verified and last_pytest_exit_code == 0):
                         console.print("[bold yellow]⚠ Post-Patch Verification Guard: running pytest before allowing completion...[/bold yellow]")
                         ok, out = run_pytest(target_working_dir)
+                        last_failure = out
+                        last_pytest_exit_code = 0 if ok else 1
+                        last_failure_sig, same_failure_count = update_pytest_failure_state(
+                            last_pytest_exit_code, out, last_failure_sig, same_failure_count
+                        )
                         needs_test_verification = False
                         if ok:
                             tests_verified = True
@@ -2883,7 +3215,7 @@ def run_coding_agent() -> None:
             sig = json.dumps([(n, a) for _, n, a in normalized_calls], sort_keys=True, default=str)
             if sig == last_sig:
                 repeat_streak += 1
-                # One extra identical run lets the repeated-failure rewrite (same_failure_count == 3) fire.
+                # One extra identical run lets repeated-failure recovery reach its threshold.
                 recovery_pending = (
                     repeat_streak == 2
                     and task_type == "repair"
@@ -2897,6 +3229,8 @@ def run_coding_agent() -> None:
                 repeat_streak = 0
             last_sig = sig
 
+            turn_made_code_edit = False
+            patch_noop_blocked = False
             for call_id, fn_name, raw_args in normalized_calls:
                 if isinstance(raw_args, dict):
                     args = dict(raw_args)
@@ -3010,8 +3344,89 @@ def run_coding_agent() -> None:
                                 )
                             }
                             blocked_edit = True
+                        patch_noop_this_call = False
+                        if (
+                            not blocked_edit
+                            and fn_name == "patch_file"
+                            and str(args.get("target_block", ""))
+                            == str(args.get("replacement_block", ""))
+                        ):
+                            result = (
+                                "Rejected no-op patch: target_block and replacement_block "
+                                "are identical, so nothing would change. Do not repeat this "
+                                "patch; formulate a materially different edit or conclude "
+                                "if the intended change is already present."
+                            )
+                            blocked_edit = True
+                            patch_noop_blocked = True
+                            patch_noop_this_call = True
+                            last_edit_fn = "patch_file"
+                            last_edit_path = str(args.get("path", "")).strip()
+                            last_edit_error = result
+
+                        patch_attempt_sig = None
+                        if not blocked_edit and fn_name == "patch_file":
+                            patch_path = Path(target_working_dir) / str(args.get("path", ""))
+                            try:
+                                patch_source = patch_path.read_text(encoding="utf-8")
+                            except (OSError, UnicodeError):
+                                patch_source = "<unreadable-source>"
+                            patch_attempt_sig = (
+                                str(patch_path.resolve()),
+                                str(args.get("target_block", "")),
+                                str(args.get("replacement_block", "")),
+                                hashlib.sha256(patch_source.encode("utf-8")).hexdigest(),
+                            )
+                            if patch_attempt_sig in rejected_patch_sigs:
+                                failure_context = (last_failure or init_out or "")[-1500:]
+                                result = (
+                                    "Rejected repeated patch: the same patch was already rejected "
+                                    "against unchanged source. Do not repeat it; formulate a "
+                                    "different patch or inspect another relevant implementation path."
+                                    "\n\nRecent test failure context:\n"
+                                    f"{failure_context}"
+                                )
+                                blocked_edit = True
+                                edit_rejected = True
+                                last_edit_fn = "patch_file"
+                                last_edit_path = str(args.get("path", "")).strip()
+                                last_edit_error = edit_error_text(result)
+
+                            patch_path_key = patch_attempt_sig[0]
+                            if not blocked_edit:
+                                dispatch_count = patch_dispatch_counts.get(patch_path_key, 0)
+                                if dispatch_count >= max_patch_dispatches_per_path:
+                                    failure_context = (last_failure or init_out or "")[-1500:]
+                                    result = (
+                                        f"Rejected patch: reached the limit of "
+                                        f"{max_patch_dispatches_per_path} actual patch_file dispatches "
+                                        f"for '{args.get('path', '')}'. Do not continue alternating "
+                                        "patches in this file. Reassess the failure and inspect "
+                                        "relevant unedited collaborator modules before proposing "
+                                        "a materially different repair.\n\nRecent test failure context:\n"
+                                        f"{failure_context}"
+                                    )
+                                    blocked_edit = True
+                                    edit_rejected = True
+                                    last_edit_fn = "patch_file"
+                                    last_edit_path = str(args.get("path", "")).strip()
+                                    last_edit_error = edit_error_text(result)
+
                         if not blocked_edit:
+                            if fn_name == "patch_file" and patch_attempt_sig is not None:
+                                patch_dispatch_counts[patch_attempt_sig[0]] = (
+                                    patch_dispatch_counts.get(patch_attempt_sig[0], 0) + 1
+                                )
                             result = dispatch_tool(fn_name, args)
+                            if (
+                                fn_name == "patch_file"
+                                and patch_attempt_sig is not None
+                                and not (
+                                    isinstance(result, str)
+                                    and result.startswith("Successfully patched")
+                                )
+                            ):
+                                rejected_patch_sigs.add(patch_attempt_sig)
                         edit_succeeded = (
                             fn_name in ("write_file", "patch_file")
                             and isinstance(result, str)
@@ -3022,9 +3437,10 @@ def run_coding_agent() -> None:
                                 requires_test_pass = True
                                 tests_verified = False
                                 needs_test_verification = True
-                            else:
+                            elif not patch_noop_this_call:
                                 edit_rejected = True
                                 last_edit_fn = fn_name
+                                last_edit_path = str(args.get("path", "")).strip()
                                 last_edit_error = edit_error_text(result)
                     except Exception as e:
                         result = {"error": f"Dispatcher exception on {fn_name}: {e}"}
@@ -3039,6 +3455,7 @@ def run_coding_agent() -> None:
                     last_edit_error = ""
                     last_edit_fn = ""
                     files_modified = True
+                    turn_made_code_edit = True
                     mod_rel = str(args.get("path", "")).lstrip("./")
                     if mod_rel:
                         files_modified_set.add(mod_rel)
@@ -3064,8 +3481,9 @@ def run_coding_agent() -> None:
 
                     if is_valid_pytest_pass(result):
                         tests_verified = True
-                        last_failure_sig = None
-                        same_failure_count = 0
+                        last_failure_sig, same_failure_count = update_pytest_failure_state(
+                            0, "", last_failure_sig, same_failure_count
+                        )
                         console.print(
                             "[bold green]✓ Verification passed: pytest exited with 0![/bold green]"
                         )
@@ -3076,6 +3494,10 @@ def run_coding_agent() -> None:
                             f"{result.get('stdout', '')}\n"
                             f"{result.get('stderr', '')}"
                         ).strip()
+                        last_failure = combined_out
+                        last_failure_sig, same_failure_count = update_pytest_failure_state(
+                            exit_code, combined_out, last_failure_sig, same_failure_count
+                        )
 
                         if (
                             files_modified
@@ -3098,7 +3520,17 @@ def run_coding_agent() -> None:
                                     res = try_deterministic_stale_cursor(
                                         target_working_dir, target, fn, base_src
                                     )
-                                    if res and res[0]:
+                                    det_ok, last_failure, last_failure_sig, same_failure_count = (
+                                        apply_deterministic_retry_result(
+                                            res,
+                                            last_failure,
+                                            last_failure_sig,
+                                            same_failure_count,
+                                            target_fp=target_fp,
+                                            restore_src=cur_edited_src,
+                                        )
+                                    )
+                                    if det_ok:
                                         deterministic_fix = True
                                         deterministic_fix_succeeded = True
                                         files_modified = True
@@ -3110,16 +3542,6 @@ def run_coding_agent() -> None:
                                             "[bold green]✓ Deterministic stale-cursor fix applied; pytest passed.[/bold green]"
                                         )
                                         break
-                                    else:
-                                        target_fp.write_text(cur_edited_src, encoding="utf-8")
-
-                        sig = (exit_code, combined_out[:500])
-
-                        if sig == last_failure_sig:
-                            same_failure_count += 1
-                        else:
-                            last_failure_sig = sig
-                            same_failure_count = 1
 
                         stderr_head = "\n".join(
                             str(result.get("stderr", "") or "").splitlines()[:5]
@@ -3180,6 +3602,53 @@ def run_coding_agent() -> None:
             if deterministic_fix_succeeded:
                 break
 
+            if turn_made_code_edit or not patch_noop_blocked:
+                patch_noop_streak = 0
+            else:
+                patch_noop_streak += 1
+
+            if (
+                patch_noop_blocked
+                and patch_noop_streak <= 1
+                and not edit_rejected
+                and not turn_made_code_edit
+                and task_type == "repair"
+                and not rewrite_requested
+            ):
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        "Your patch was rejected before dispatch because its target and "
+                        "replacement blocks were identical. Do not repeat it. Either "
+                        "propose a materially different implementation patch, inspect "
+                        "another relevant implementation path, or conclude if no change "
+                        "is needed."
+                    ),
+                })
+                continue
+
+            if task_type == "repair" and not rewrite_requested:
+                non_mutating_streak = update_non_mutating_streak(
+                    non_mutating_streak, turn_made_code_edit
+                )
+                if non_mutating_streak >= 5:
+                    console.print(
+                        "[bold red]✗ Stagnation Guard: 5 consecutive turns without code changes; aborting.[/bold red]"
+                    )
+                    break
+                if non_mutating_streak == 3:
+                    console.print(
+                        "[bold yellow]⚠ Stagnation Guard: 3 consecutive non-mutating turns; forcing code edit or exit.[/bold yellow]"
+                    )
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "Stagnation Guard: 3 consecutive turns have run without modifying any source file. "
+                            "Do NOT run more diagnostic probes or re-read files—either apply ONE concrete `patch_file` "
+                            "edit testing your hypothesis now or conclude without tool calls."
+                        ),
+                    })
+
             if (
                 (noop_rejected or edit_rejected)
                 and task_type == "repair"
@@ -3212,6 +3681,19 @@ def run_coding_agent() -> None:
                 )
                 continue
 
+            _fn_ctx_key = (last_edit_path, last_edit_fn or "")
+            if (
+                edit_rejected
+                and not noop_rejected
+                and task_type == "repair"
+                and not rewrite_requested
+                and "Current `" in (last_edit_error or "")
+                and _fn_ctx_key not in fn_context_retried
+            ):
+                fn_context_retried.add(_fn_ctx_key)
+                edit_rejected = False
+                continue
+
             if (
                 (noop_rejected or edit_rejected)
                 and task_type == "repair"
@@ -3221,6 +3703,13 @@ def run_coding_agent() -> None:
                     p for p in tb_paths
                     if not is_test_file(Path(p)) and (Path(target_working_dir) / p).exists()
                 ]
+                if (
+                    last_edit_path
+                    and not is_test_file(Path(last_edit_path))
+                    and (Path(target_working_dir) / last_edit_path).exists()
+                    and last_edit_path not in cands
+                ):
+                    cands = [last_edit_path] + cands
                 if cands:
                     target, fn = pick_target(last_failure or init_out, cands, target_working_dir)
                     if not target:
@@ -3229,7 +3718,15 @@ def run_coding_agent() -> None:
                     if fn and not deterministic_tried and os.getenv("ENABLE_STATEFUL_AUTOFIX", "0") == "1":
                         deterministic_tried = True
                         res = try_deterministic_stale_cursor(target_working_dir, target, fn, src)
-                        if res and res[0]:
+                        det_ok, last_failure, last_failure_sig, same_failure_count = (
+                            apply_deterministic_retry_result(
+                                res,
+                                last_failure,
+                                last_failure_sig,
+                                same_failure_count,
+                            )
+                        )
+                        if det_ok:
                             deterministic_fix = True
                             files_modified = True
                             files_modified_set.add(target)
@@ -3238,8 +3735,6 @@ def run_coding_agent() -> None:
                             needs_test_verification = False
                             console.print("[bold green]✓ Deterministic stale-cursor fix applied; pytest passed.[/bold green]")
                             break
-                        elif res:
-                            last_failure = res[1]
                     fnode = find_func(src, fn) if fn else None
                     fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
                     diag_msg = (
@@ -3294,7 +3789,9 @@ def run_coding_agent() -> None:
             if files_modified and tests_verified:
                 break
 
-            if same_failure_count == 3 and task_type == "repair" and not rewrite_requested:
+            if repeated_failure_rewrite_due(
+                same_failure_count, task_type, rewrite_requested
+            ):
                 cands = [
                     cand for cand in tb_paths
                     if not is_test_file(Path(cand)) and (Path(target_working_dir) / cand).exists()
