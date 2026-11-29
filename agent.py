@@ -151,7 +151,7 @@ def validate_rewrite(old: str, new: str) -> Optional[str]:
     removed = sorted(s.split(":", 1)[1] for s in (old_names - new_names))
     if removed:
         return f"You removed {removed}. Keep every existing function and import."
-    if old_tree is not None:
+    if old_tree is not None and os.getenv("ENABLE_CALL_SIGNATURE_GUARD", "1") == "1":
         old_calls = _extract_collaborator_calls(old_tree)
         new_calls = _extract_collaborator_calls(new_tree)
         for target, old_sigs in old_calls.items():
@@ -2791,39 +2791,6 @@ def run_coding_agent() -> None:
                 if empty_streak >= 3:
                     console.print(f"[bold red]✗ {provider_cfg['provider']} failed 3 consecutive times; aborting.[/bold red]")
                     break
-                if not rewrite_requested and requires_test_pass and not files_modified:
-                    cands = [
-                        str(p.relative_to(Path(target_working_dir)))
-                        for p in project_python_files(target_working_dir)
-                        if not is_test_file(p)
-                    ]
-                    if cands:
-                        if not last_failure:
-                            baseline_ok, last_failure = run_pytest(target_working_dir)
-                            last_failure_sig, same_failure_count = update_pytest_failure_state(
-                                0 if baseline_ok else 1,
-                                last_failure,
-                                last_failure_sig,
-                                same_failure_count,
-                            )
-                        target, fn = pick_target(last_failure, cands, target_working_dir)
-                        src = str(dispatch_tool("read_file", {"path": str(Path(target_working_dir) / target)}))
-                        rewrite_target = target
-                        rewrite_fn = fn
-                        rewrite_src = src
-                        rewrite_requested = True
-                        fnode = find_func(src, fn) if fn else None
-                        fn_src = (_extract_func_source(src, fn) if local_callee_context(src, fn, target_working_dir) else stub_function(src, fn)) if fnode else src
-                        console.print(f"[bold yellow]⚠ Edit Guard Fallback: requesting rewrite of {fn or target}...[/bold yellow]")
-                        prompt_text = (
-                            build_function_prompt(target, fn, fn_src, failing_test_source(target_working_dir, last_failure), last_failure, imports=module_imports(src), class_context=enclosing_class_context(src, fn), goal=user_goal, callee_context=local_callee_context(src, fn, target_working_dir), trace=(trace_failing_call(target_working_dir, target, fn, src, last_failure) if _trace_prompt_enabled() else ""), repo_context=_build_repo_context(target_working_dir, last_failure, target=target), diagnostic_fn_src=(_extract_func_source(src, fn) if fnode else ""))
-                            if fn
-                            else build_rewrite_prompt(target, src, last_failure, goal=user_goal)
-                        )
-                        messages = [
-                            {"role": "system", "content": "Return ONLY Python code inside a single ```python block. Never output diff format, unified diff syntax, JSON, prose, or tool calls. The first characters of your response MUST be ```python"},
-                            {"role": "user", "content": prompt_text},
-                        ]
                 continue
 
             msg = response.choices[0].message
