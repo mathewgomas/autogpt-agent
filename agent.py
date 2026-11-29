@@ -112,14 +112,36 @@ def top_level_names(src: str) -> Set[str]:
     return names
 
 
+def _extract_collaborator_calls(tree: ast.AST) -> dict[str, list[tuple[int, set[str]]]]:
+    """Collect (positional_arg_count, keyword_names) for self.<collab>.<method>(...) calls."""
+    calls: dict[str, list[tuple[int, set[str]]]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        owner = node.func.value
+        if (
+            isinstance(owner, ast.Attribute)
+            and isinstance(owner.value, ast.Name)
+            and owner.value.id == "self"
+        ):
+            target = f"self.{owner.attr}.{node.func.attr}"
+            pos_count = sum(1 for a in node.args if not isinstance(a, ast.Starred))
+            kw_names = {k.arg for k in node.keywords if k.arg is not None}
+            calls.setdefault(target, []).append((pos_count, kw_names))
+    return calls
+
+
 def validate_rewrite(old: str, new: str) -> Optional[str]:
     try:
+        new_tree = ast.parse(new)
         new_names = top_level_names(new)
     except SyntaxError as e:
         return f"Your code has a syntax error: {e}"
     try:
+        old_tree = ast.parse(old)
         old_names = top_level_names(old)
     except SyntaxError:
+        old_tree = None
         old_names = new_names
     if new.strip() == old.strip():
         return "Your output is identical to the current file. Change the buggy line."
@@ -129,6 +151,26 @@ def validate_rewrite(old: str, new: str) -> Optional[str]:
     removed = sorted(s.split(":", 1)[1] for s in (old_names - new_names))
     if removed:
         return f"You removed {removed}. Keep every existing function and import."
+    if old_tree is not None:
+        old_calls = _extract_collaborator_calls(old_tree)
+        new_calls = _extract_collaborator_calls(new_tree)
+        for target, old_sigs in old_calls.items():
+            if target not in new_calls:
+                continue
+            min_old_pos = min(pos for pos, _ in old_sigs)
+            min_old_kws = min(len(kws) for _, kws in old_sigs)
+            common_old_kws = set.intersection(*(kws for _, kws in old_sigs))
+            for new_pos, new_kws in new_calls[target]:
+                effective_pos = new_pos + len(new_kws - common_old_kws)
+                if effective_pos < min_old_pos:
+                    return (
+                        f"Do not drop required arguments from {target}(...): "
+                        f"expected at least {min_old_pos} positional argument(s), got {new_pos}."
+                    )
+                if min_old_pos == 1 and min_old_kws > 0 and len(new_kws) == 0 and new_pos == 1:
+                    return (
+                        f"Do not drop required keyword arguments from {target}(...)."
+                    )
     return None
 
 
@@ -2033,6 +2075,7 @@ def build_state_model_template() -> str:
         "- Monotonic refill cursor (`last_ts`): `last_ts` tracks the latest applied refill calculation and MUST NEVER decrease (`max(float(now), last_ts)`).\n"
         "- Backward/out-of-order timestamps (`now < last_ts`): clamp `elapsed` to `0.0` and preserve the existing `last_ts` — clamping elapsed time never authorizes rolling `last_ts` backward.\n"
         "- Operation order: compute clamped `elapsed`, apply refill capped at capacity, advance `last_ts = max(float(now), last_ts)` BEFORE checking insufficient balance (so rejected requests cannot double-count the same refill interval), then deduct if sufficient and persist.\n"
+        "- Denied vs. accepted persistence: a rejected request (`tokens < cost`) advances `last_ts` (refill cursor) and persists the refilled tokens, but MUST NOT refresh `updated_at` (do not pass `now=now` to `save(...)` on the denied branch; only accepted requests refresh idle-activity `updated_at`).\n"
         "- Infer the exact idle-TTL boundary operator (`>` vs `>=`) from the tests; do not assume it.\n\n"
     )
 

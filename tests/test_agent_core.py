@@ -1246,6 +1246,7 @@ def test_state_model_template_is_included_when_enabled(monkeypatch):
     assert "BEFORE checking insufficient balance" in prompt
     assert "storage activity/persistence timestamp" in prompt
     assert "idle-TTL boundary operator" in prompt
+    assert "MUST NOT refresh `updated_at`" in prompt
 
 
 def test_compacted_away_state_model_hint_is_not_logged(capsys):
@@ -1292,3 +1293,35 @@ def test_state_model_hint_is_logged_when_present_in_outgoing_messages(capsys):
     ]
     assert agent._log_state_model_hint_presence(messages) is True
     assert marker in capsys.readouterr().out
+
+
+def test_validate_rewrite_rejects_dropped_collaborator_arguments():
+    import agent
+
+    old = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=5.0)\n"
+        "        self.store.save(tenant_id, rec, now=now)\n"
+        "        return True\n"
+    )
+    bad = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id)\n"
+        "        self.store.save(rec)\n"
+        "        return True\n"
+    )
+    good = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=5.0)\n"
+        "        self.store.save(tenant_id, rec)\n"
+        "        return True\n"
+    )
+    bad_save = bad.replace("get_or_create(tenant_id)", "get_or_create(tenant_id, now=now, initial_tokens=5.0)")
+    err_goc = agent.validate_rewrite(old, bad)
+    err_save = agent.validate_rewrite(old, bad_save)
+    assert err_goc is not None and "self.store.get_or_create" in err_goc
+    assert err_save is not None and "self.store.save" in err_save
+    assert agent.validate_rewrite(old, good) is None
