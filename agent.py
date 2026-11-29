@@ -2006,9 +2006,48 @@ def _diagnose_cross_module_callee_persistence(
                         f"so records are evicted prematurely (or retained past TTL depending on boundary comparison).\n"
                         f"- Required fix separation:\n"
                         f"  - In `{rel_mod}::{cls_node.name}.{callee_name}`: when `{ignored_param} is not None`, update `{record_param}.{stale_rec_attr} = float({ignored_param})` before storing `{record_param}` (and verify strict `>` vs `>=` boundary semantics in `{sibling_reader}`).\n"
-                        f"  - Keep activity timestamp (`{stale_rec_attr}`) separate from refill/elapsed cursor (`last_ts`), and clamp negative elapsed time (`max(0.0, ...)`).\n\n"
+                        f"  - Keep `{stale_rec_attr}` as the activity/persistence timestamp governing idle-TTL eviction in `{sibling_reader}` (do NOT switch idle-TTL eviction to `last_ts`).\n"
+                        f"  - Keep `last_ts` as a monotonic refill cursor (`max(float(now), last_ts)`): clamp negative elapsed time to `0.0` without rolling `last_ts` backward, and advance `last_ts` immediately after refill (even when a request is rejected for insufficient tokens).\n\n"
                     )
     return ""
+
+
+STATE_MODEL_HINT_MARKER = "M8_STATE_MODEL_HINT_V1"
+
+
+def _state_model_template_enabled() -> bool:
+    """Return True only when the optional M8 state-model hint is enabled."""
+    return os.environ.get("ENABLE_STATE_MODEL_TEMPLATE", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def build_state_model_template() -> str:
+    """Return a compact, hint-assisted state-transition checklist when enabled."""
+    if not _state_model_template_enabled():
+        return ""
+    return (
+        "STATE MODEL REVIEW (hint-assisted):\n"
+        f"{STATE_MODEL_HINT_MARKER}\n"
+        "- Role separation: `updated_at` is the storage activity/persistence timestamp governing idle-TTL eviction (do NOT replace `updated_at` with `last_ts` in idle-TTL checks).\n"
+        "- Monotonic refill cursor (`last_ts`): `last_ts` tracks the latest applied refill calculation and MUST NEVER decrease (`max(float(now), last_ts)`).\n"
+        "- Backward/out-of-order timestamps (`now < last_ts`): clamp `elapsed` to `0.0` and preserve the existing `last_ts` — clamping elapsed time never authorizes rolling `last_ts` backward.\n"
+        "- Operation order: compute clamped `elapsed`, apply refill capped at capacity, advance `last_ts = max(float(now), last_ts)` BEFORE checking insufficient balance (so rejected requests cannot double-count the same refill interval), then deduct if sufficient and persist.\n"
+        "- Infer the exact idle-TTL boundary operator (`>` vs `>=`) from the tests; do not assume it.\n\n"
+    )
+
+
+def _log_state_model_hint_presence(messages: List[Dict[str, Any]]) -> bool:
+    """Log the M8 marker only when it survives into the messages sent to the model."""
+    if any(
+        STATE_MODEL_HINT_MARKER in str(message.get("content", ""))
+        for message in messages
+    ):
+        console.print(
+            f"[dim]{STATE_MODEL_HINT_MARKER} present in outgoing request[/dim]"
+        )
+        return True
+    return False
 
 
 def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, failure: str, note: str = "", imports: str = "", class_context: str = "", goal: str = "", callee_context: str = "", trace: str = "", repo_context: str = "", diagnostic_fn_src: str = "", cwd: str = "") -> str:
@@ -2028,6 +2067,7 @@ def build_function_prompt(target: str, fn: str, fn_src: str, test_src: str, fail
     msg += build_stateful_diagnosis(
         arithmetic_src, short, failure, cwd=cwd, target_file=target
     )
+    msg += build_state_model_template()
     contracts_src = (Path(cwd) / target).read_text(encoding="utf-8") if (cwd and target and (Path(cwd) / target).exists()) else fn_src
     contracts_block = format_object_contracts(contracts_src, workspace_dir=cwd, fn_name=fn)
     if contracts_block:
@@ -2577,6 +2617,7 @@ def run_coding_agent() -> None:
                 f"READ-ONLY TEST EVIDENCE — NEVER USE AS PATCH TARGETS:\n"
                 f"{test_blob or '(No test source files loaded.)'}\n\n"
                 f"{initial_diagnostic_section}"
+                f"{build_state_model_template()}"
                 f"{plan_section}"
                 f"{repo_context_section}"
                 "Repair rules:\n"
@@ -2672,9 +2713,11 @@ def run_coding_agent() -> None:
                     t for t in TOOL_DEFINITIONS
                     if t["function"]["name"] in ("patch_file", "write_file", "read_file", "run_command")
                 ]
+                compacted_messages = compact_message_history(messages)
+                _log_state_model_hint_presence(compacted_messages)
                 req_kwargs: Dict[str, Any] = {
                     "model": active_model,
-                    "messages": compact_message_history(messages),
+                    "messages": compacted_messages,
                     "temperature": 0.35 if (rejection_streak > 0 or rewrite_rejection_streak > 0) else 0.15,
                     "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "1024")) if task_type == "repair" else 512,
                     "frequency_penalty": 0.2,

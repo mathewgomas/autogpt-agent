@@ -31,8 +31,10 @@
 - [Safety Validation](#safety-validation)
 - [Future Benchmark Goals](#future-benchmark-goals)
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
+  - [M8 State-Model Hint Experiment (`unlocalized_stateful`, `glm-4.7-flash`, Seeds 1 / 3 / 5)](#m8-state-model-hint-experiment-unlocalizedstateful-glm-47-flash-seeds-1--3--5)
 
 ---
+
 
 
 
@@ -156,11 +158,11 @@ M7H implemented no-op patch rejection, repeated rejected-patch signature detecti
 
 **Controlled benchmark configuration:** `unlocalized_stateful`, `glm-4.7-flash` on Z.AI, `--repo-graph 1`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_TRACE_PROMPT=0`. The runner's wall-clock timeout was configured at 600 seconds; all three runs completed without timing out. The archived per-run configuration also records `LLM_TIMEOUT=180`, which is a separate setting.
 
-| Seed | Trajectory | Outcome | Calls | Duration | Post-tests | No-op rejects | Repeat rejects | Dispatch cap | Forced AST rewrite | Rewrite result | Stagnation Guard (5) | Final termination |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | :--- |
-| 1 | `cbd22410` | `FAIL` | 20 | 311.14s | 0/4 | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
-| 3 | `3a0ca829` | `FAIL` | 28 | 329.10s | 2/4 | 0 | 0 | 0 | 1 | Rejected: unknown `rec.idle_ttl` attribute | 0 | Loop Guard: repeated reasoning |
-| 5 | `2eb6d056` | `FAIL` | 25 | 261.35s | 2/4 | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
+| Seed | Trajectory | Outcome | Calls | Duration | Post-tests | Case-fix template | Cross-module diagnosis in first request | No-op rejects | Repeat rejects | Dispatch cap | Forced AST rewrite | Rewrite result | Stagnation Guard (5) | Final termination |
+| :--- | :--- | :--- | ---: | ---: | ---: | :---: | :--- | ---: | ---: | ---: | ---: | :--- | ---: | :--- |
+| 1 | `cbd22410` | `FAIL` | 20 | 311.14s | 0/4 | 0 | Unverified | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
+| 3 | `3a0ca829` | `FAIL` | 28 | 329.10s | 2/4 | 0 | Unverified | 0 | 0 | 0 | 1 | Rejected: unknown `rec.idle_ttl` attribute | 0 | Loop Guard: repeated reasoning |
+| 5 | `2eb6d056` | `FAIL` | 25 | 261.35s | 2/4 | 0 | Unverified | 0 | 0 | 0 | 0 | — | 1 | Stagnation Guard |
 
 **Guard utilization:** No-op rejection, repeated-patch rejection, and the six-dispatch-per-path cap had zero hits in all three runs. Seed 3's one forced AST rewrite was rejected by validation (`Unknown attribute 'rec.idle_ttl' on 'BucketRecord'`). The five-turn Stagnation Guard aborted seeds 1 and 5. Seed 3 ended at Turn 28/30 when the Loop Guard aborted after three repeated-reasoning turns without progress.
 
@@ -475,3 +477,23 @@ The arithmetic-only (`ENABLE_REPAIR_PLAN=0`) evaluation (`5/5` PASS on `multifil
 - **Config C:** `ENABLE_REPAIR_PLAN=0`, Numeric Diagnosis `OFF`
 - **Config D:** `ENABLE_REPAIR_PLAN=1`, Numeric Diagnosis `OFF`
 - Held constant: commit SHA, model (`qwen2.5-coder:3b`), seeds, timeout, and fixtures.
+
+---
+
+### M8 State-Model Hint Experiment (`unlocalized_stateful`, `glm-4.7-flash`, Seeds 1 / 3 / 5)
+
+Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, `LLM_TIMEOUT=180`, comparing Control (`ENABLE_STATE_MODEL_TEMPLATE=0`) vs. Hint-assisted (`ENABLE_STATE_MODEL_TEMPLATE=1`):
+
+| Seed | Arm | Valid Outcome | Tests Passed | Markers | Duration | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | Control (`0`) | *Invalid* (`PROVIDER_ERROR` / `TIMEOUT`) | `2` / `None` | `0` / `0` | `531.28s` / `600.71s` | Primary hit `APIConnectionError`; retry hit 600s wall-clock cap |
+| 1 | Hint-assisted (`1`) | `FAIL` | `0/4` | `21` | `520.43s` | Trajectory `8c67bc40` |
+| 3 | Control (`0`) | `FAIL` | `2/4` | `0` | `247.22s` | Trajectory `37c7a463` |
+| 3 | Hint-assisted (`1`) | *Invalid* (`TIMEOUT` x2) | `None` / `None` | `15` / `8` | `600.42s` / `600.53s` | Slow Z.AI latency (`40–75s/turn`) |
+| 5 | Control (`0`) | `FAIL` | `2/4` | `0` | `503.15s` | Trajectory `34431fbb` |
+| 5 | Hint-assisted (`1`) | `FAIL` | **`3/4`** | `23` | `311.17s` | Trajectory `cfe7a29b`; aborted by Loop Guard at Turn 23 |
+
+**Root-cause classification (`s5-on-retry`, `cfe7a29b`):**
+- **Improved localization:** Immediately patched `storage.py::BucketStore.save` (`record.updated_at = float(now)`) on Turn 2 and clamped `elapsed = max(0.0, now - rec.last_ts)`.
+- **Invariant enforcement failure:** Inverted `updated_at` vs. `last_ts` in `BucketStore.get_or_create` eviction (Turns 7–10) and rolled `rec.last_ts = float(now)` backward on out-of-order `now=8.0 < 10.0` (Turn 18), failing `test_backward_clock_skew_does_not_drain_tokens_or_isolate_tenants`.
+- **M8.1 refinement:** Explicitly encodes `last_ts` monotonicity (`max(float(now), last_ts)`), advancement immediately after refill (before insufficient-balance rejection), and keeping `updated_at` as the idle-TTL timestamp.

@@ -1211,3 +1211,84 @@ def test_try_deterministic_stale_cursor_recovers_from_baseline_after_broken_edit
     final_src = impl.read_text(encoding="utf-8")
     assert "self.last_ts = max(self.last_ts, now)" in final_src
     assert "self.tokens -= amount" in final_src
+
+
+def test_state_model_template_is_disabled_by_default(monkeypatch):
+    import agent
+
+    monkeypatch.delenv("ENABLE_STATE_MODEL_TEMPLATE", raising=False)
+    prompt_args = (
+        "limiter.py",
+        "allow",
+        "def allow(self, cost, now):\n    return True\n",
+        "",
+        "FAILED test_limiter.py::test_allow\n",
+    )
+    disabled_prompt = agent.build_function_prompt(*prompt_args)
+    assert agent.build_state_model_template() == ""
+    assert "M8_STATE_MODEL_HINT_V1" not in disabled_prompt
+    assert "STATE MODEL REVIEW" not in disabled_prompt
+
+
+def test_state_model_template_is_included_when_enabled(monkeypatch):
+    import agent
+
+    monkeypatch.setenv("ENABLE_STATE_MODEL_TEMPLATE", "1")
+    prompt = agent.build_function_prompt(
+        "limiter.py",
+        "allow",
+        "def allow(self, cost, now):\n    return True\n",
+        "",
+        "FAILED test_limiter.py::test_allow\n",
+    )
+    assert prompt.count("M8_STATE_MODEL_HINT_V1") == 1
+    assert "MUST NEVER decrease" in prompt
+    assert "BEFORE checking insufficient balance" in prompt
+    assert "storage activity/persistence timestamp" in prompt
+    assert "idle-TTL boundary operator" in prompt
+
+
+def test_compacted_away_state_model_hint_is_not_logged(capsys):
+    import agent
+
+    marker = agent.STATE_MODEL_HINT_MARKER
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "initial task"},
+        {"role": "assistant", "content": "a" * 300 + marker + "b" * 300},
+        *[
+            {"role": "user", "content": f"recent message {index}"}
+            for index in range(4)
+        ],
+    ]
+    compacted = agent.compact_message_history(messages)
+    assert marker not in "".join(str(m.get("content", "")) for m in compacted)
+    assert agent._log_state_model_hint_presence(compacted) is False
+    assert marker not in capsys.readouterr().out
+
+    # The bootstrap hint is in the first user message, which compaction preserves.
+    bootstrap_messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": f"initial task\n{marker}"},
+        {"role": "assistant", "content": "a" * 600},
+        *[
+            {"role": "user", "content": f"recent message {index}"}
+            for index in range(4)
+        ],
+    ]
+    compacted_bootstrap = agent.compact_message_history(bootstrap_messages)
+    assert marker in compacted_bootstrap[1]["content"]
+    assert agent._log_state_model_hint_presence(compacted_bootstrap) is True
+    assert marker in capsys.readouterr().out
+
+
+def test_state_model_hint_is_logged_when_present_in_outgoing_messages(capsys):
+    import agent
+
+    marker = agent.STATE_MODEL_HINT_MARKER
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": f"task\n{marker}"},
+    ]
+    assert agent._log_state_model_hint_presence(messages) is True
+    assert marker in capsys.readouterr().out
