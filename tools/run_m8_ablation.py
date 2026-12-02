@@ -331,6 +331,92 @@ def record_post_execution_snapshot(
     return snapshot
 
 
+def extract_forensic_telemetry(
+    raw_summary: dict[str, Any],
+    stdout_text: str,
+) -> dict[str, Any]:
+    """Extract self-contained turn, UTC start, and run.json token/latency telemetry."""
+    res = raw_summary.get("result", raw_summary)
+    rec = raw_summary.get("record") or {}
+
+    def _pick(key: str) -> Any:
+        for src in (raw_summary, res, rec):
+            if isinstance(src, dict) and src.get(key) is not None:
+                return src[key]
+        return None
+
+    diag_dir = _pick("diagnostics_dir")
+    run_json_path = _pick("run_json")
+    agent_stdout_path = _pick("agent_stdout")
+    runner_log_path = _pick("runner_log")
+
+    if not diag_dir and run_json_path:
+        diag_dir = str(Path(str(run_json_path)).parent)
+
+    turn_source = stdout_text or ""
+    if agent_stdout_path and Path(str(agent_stdout_path)).exists():
+        turn_source = Path(str(agent_stdout_path)).read_text(encoding="utf-8", errors="replace")
+
+    turn_re = re.compile(r"Turn\s+(\d+)/(\d+)")
+    err_re = re.compile(
+        r"(Error code:\s*429|RateLimitError|APITimeoutError|timed out|failed 3 consecutive times)",
+        re.I,
+    )
+    max_turn = 0
+    first_provider_error_turn: int | None = None
+    cur_turn = 0
+    for line in turn_source.splitlines():
+        mt = turn_re.search(line)
+        if mt:
+            cur_turn = int(mt.group(1))
+            max_turn = max(max_turn, cur_turn)
+        if first_provider_error_turn is None and err_re.search(line):
+            first_provider_error_turn = cur_turn
+
+    utc_started_at: str | None = None
+    for candidate in (diag_dir, run_json_path):
+        if candidate:
+            m_ts = re.search(r"-(\d{8}T\d{6}_\d+Z)-", str(candidate))
+            if m_ts:
+                utc_started_at = m_ts.group(1)
+                break
+
+    rj: dict[str, Any] = {}
+    if run_json_path and Path(str(run_json_path)).exists():
+        try:
+            loaded = json.loads(Path(str(run_json_path)).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                rj = loaded
+        except (OSError, json.JSONDecodeError):
+            rj = {}
+
+    calls_raw = rj.get("calls")
+    llm_calls = len(calls_raw) if isinstance(calls_raw, list) else (int(calls_raw) if calls_raw is not None else None)
+    prompt_tokens = int(rj["prompt_tokens_total"]) if rj.get("prompt_tokens_total") is not None else None
+    completion_tokens = int(rj["completion_tokens_total"]) if rj.get("completion_tokens_total") is not None else None
+    total_tokens = (
+        int(rj["total_tokens"])
+        if rj.get("total_tokens") is not None
+        else ((prompt_tokens + completion_tokens) if (prompt_tokens is not None and completion_tokens is not None) else None)
+    )
+    latency_ms_total = int(rj["latency_ms_total"]) if rj.get("latency_ms_total") is not None else None
+
+    return {
+        "turn_count": max_turn,
+        "first_provider_error_turn": first_provider_error_turn,
+        "utc_started_at": utc_started_at,
+        "llm_calls": llm_calls,
+        "prompt_tokens_total": prompt_tokens,
+        "completion_tokens_total": completion_tokens,
+        "total_tokens": total_tokens,
+        "latency_ms_total": latency_ms_total,
+        "diagnostics_dir": str(diag_dir) if diag_dir else None,
+        "run_json": str(run_json_path) if run_json_path else None,
+        "agent_stdout": str(agent_stdout_path) if agent_stdout_path else None,
+        "runner_log": str(runner_log_path) if runner_log_path else None,
+    }
+
+
 def build_run_record(
     *,
     experiment: str,
@@ -346,6 +432,7 @@ def build_run_record(
     """Normalize m8_runner output into versioned ablation schema v1."""
     res = raw_summary.get("result", raw_summary)
     turns = extract_turn_metrics(stdout_text)
+    telemetry = extract_forensic_telemetry(raw_summary, stdout_text)
     guard_lines = res.get("guard_event_lines") or []
 
     raw_outcome = str(
@@ -384,6 +471,18 @@ def build_run_record(
         "marker_count": int(res.get("marker_count") or 0),
         "marker_before_first_action": bool(res.get("marker_before_first_action", False)),
         "guard_count": len(guard_lines),
+        "turn_count": telemetry["turn_count"],
+        "first_provider_error_turn": telemetry["first_provider_error_turn"],
+        "utc_started_at": telemetry["utc_started_at"],
+        "llm_calls": telemetry["llm_calls"],
+        "prompt_tokens_total": telemetry["prompt_tokens_total"],
+        "completion_tokens_total": telemetry["completion_tokens_total"],
+        "total_tokens": telemetry["total_tokens"],
+        "latency_ms_total": telemetry["latency_ms_total"],
+        "diagnostics_dir": telemetry["diagnostics_dir"],
+        "run_json": telemetry["run_json"],
+        "agent_stdout": telemetry["agent_stdout"],
+        "runner_log": telemetry["runner_log"],
         "first_mutating_action_turn": turns["first_mutating_action_turn"],
         "first_pytest_turn": turns["first_pytest_turn"],
         "trajectory_hash": res.get("trajectory_hash"),

@@ -66,6 +66,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -557,7 +558,8 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 
 #### Isolated Seed 6 Rerun Batch (`results/m8_2_ablation/runs_rerun_provider_cells/`)
 - **Config & Checkpoints:** Archived `config_no_retry.json` (`sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`, `retry_invalid_once=False`, `interleave=True`); `checkpoint_pre_execution_20261202T061702030706Z.json` and `checkpoint_post_execution_20261202T065609749749Z.json` (`exit_code=0`, `git_changed=False`).
-- **Results & Disposition:** `control-s6`, `guidance_only-s6`, `validator_only-s6`, and `combined-s6` all ended in `PROVIDER_ERROR` (`HTTP 429 RateLimitError`, `invalid=True`; `0/4` completed). No arm completed Seed 6 across three separate windows; **cause undetermined** and marked execution-invalid (`uninformative`).
+- **Results & Disposition:** `control-s6`, `guidance_only-s6`, `validator_only-s6`, and `combined-s6` all ended in `PROVIDER_ERROR` (`HTTP 429 RateLimitError`, `invalid=True`; `0/4` completed). No arm completed Seed 6 in three draws; first `429` onset varied widely across turns `2, 3, 10, 10` over normal `13–19` turn trajectories, indicating the available evidence is more consistent with **provider-window instability** than with a seed-specific trajectory property (though a seed-specific effect cannot be ruled out). Marked execution-invalid (`uninformative`).
+- **Token & Latency Forensics (`results/m8_2_ablation/cohort3_and_seed6_forensics.json`, 20 hash-linked runs):** `PROVIDER_ERROR` runs averaged **fewer calls** (`11.3` vs. `11.5`) and **20% fewer total tokens** (`51,868` vs. `64,852`) than `PASS` runs, yet exhibited **2.2× higher LLM latency** (`509.3s` vs. `229.3s`) and **5× slower per-1k-token latency** (`18.06s/1k tok` vs. `3.58s/1k tok`), with `HTTP 429` striking on Turns `1–3` in `8/14` runs—confirming upstream provider congestion/throttling rather than trajectory token bloat.
 
 #### Cohort 3 Set (`results/m8_2_ablation/runs_cohort3/`, Seeds `9, 10, 11, 12` — `16` Primaries, Mostly Provider Noise)
 - **Config & Checkpoints:** Archived `config_no_retry.json` (`sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`, `retry_invalid_once=False`, `interleave=True`); Batch 1 (`s9`, `checkpoint_post_execution_20261202T081044594943Z.json`) and Batch 2 (`s10–s12`, `checkpoint_post_execution_20261202T101955083343Z.json`) both exited `0` with `git_changed=False`. Analyzer summary saved to `results/m8_2_ablation/cohort3_summary.json`.

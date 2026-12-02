@@ -1165,3 +1165,69 @@ def test_provider_error_backoff_and_circuit_breaker_without_retry(
     assert rc == 3
     assert calls == ["control-s9-primary", "control-s10-primary"]
     assert sleeps == [20.0]
+
+
+def test_build_run_record_embeds_self_contained_forensic_telemetry(tmp_path: Path):
+    """build_run_record persists turn_count, first_provider_error_turn, UTC start, and run.json tokens/latency."""
+    import tools.run_m8_ablation as runner
+
+    diag_dir = tmp_path / "diagnostics" / "unlocalized_stateful-20261202T090431_977536Z-s10-e4413e20-c4964177"
+    diag_dir.mkdir(parents=True)
+    run_json_path = diag_dir / "run.json"
+    stdout_path = diag_dir / "agent.stdout.txt"
+
+    run_json_path.write_text(
+        json.dumps(
+            {
+                "calls": 5,
+                "prompt_tokens_total": 7500,
+                "completion_tokens_total": 1562,
+                "total_tokens": 9062,
+                "latency_ms_total": 403400,
+            }
+        ),
+        encoding="utf-8",
+    )
+    stdout_path.write_text(
+        "\n".join(
+            [
+                "── Turn 1/30 Reasoning & Planning... ──",
+                "── Turn 2/30 Reasoning & Planning... ──",
+                "── Turn 3/30 Reasoning & Planning... ──",
+                "Error code: 429 - RateLimitError",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rec = runner.build_run_record(
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        benchmark="unlocalized_stateful",
+        seed=10,
+        arm={"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True},
+        attempt_label="primary",
+        raw_summary={
+            "diagnostics_dir": str(diag_dir),
+            "run_json": str(run_json_path),
+            "agent_stdout": str(stdout_path),
+            "result": {
+                "outcome": "PROVIDER_ERROR",
+                "provider_error": True,
+                "elapsed_s": 413.4,
+                "trajectory_hash": "e4413e20",
+            },
+        },
+        stdout_text="",
+    )
+
+    assert rec["turn_count"] == 3
+    assert rec["first_provider_error_turn"] == 3
+    assert rec["utc_started_at"] == "20261202T090431_977536Z"
+    assert rec["llm_calls"] == 5
+    assert rec["prompt_tokens_total"] == 7500
+    assert rec["completion_tokens_total"] == 1562
+    assert rec["total_tokens"] == 9062
+    assert rec["latency_ms_total"] == 403400
+    assert rec["diagnostics_dir"] == str(diag_dir)
