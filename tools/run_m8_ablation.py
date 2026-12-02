@@ -51,6 +51,97 @@ def extract_turn_metrics(stdout: str) -> dict[str, int | None]:
     }
 
 
+
+TRACKED_ENV_KEYS = (
+    "ENABLE_STATE_MODEL_TEMPLATE",
+    "ENABLE_CALL_SIGNATURE_GUARD",
+    "ENABLE_CASE_FIX_TEMPLATE",
+    "ENABLE_REPAIR_PLAN",
+)
+
+
+def extract_effective_config(
+    raw_summary: dict[str, Any],
+    env_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective config from diagnostics run.json, raw_summary, and launch env."""
+    cfg: dict[str, Any] = {}
+    if isinstance(raw_summary.get("config"), dict):
+        cfg.update(raw_summary["config"])
+    res = raw_summary.get("result") if isinstance(raw_summary.get("result"), dict) else {}
+    if isinstance(res.get("_diagnostics_config"), dict):
+        cfg.update(res["_diagnostics_config"])
+    if isinstance(res.get("config"), dict):
+        cfg.update(res["config"])
+
+    diag_dir = raw_summary.get("diagnostics_dir") or res.get("diagnostics_dir")
+    if diag_dir:
+        run_json = Path(str(diag_dir)) / "run.json"
+        if run_json.exists():
+            try:
+                loaded = json.loads(run_json.read_text(encoding="utf-8"))
+                if isinstance(loaded.get("config"), dict):
+                    cfg.update(loaded["config"])
+            except Exception:
+                pass
+
+    if env_overrides:
+        for k in TRACKED_ENV_KEYS:
+            if k in env_overrides and k not in cfg:
+                cfg[k] = env_overrides[k]
+
+    out: dict[str, Any] = {}
+    for k in TRACKED_ENV_KEYS:
+        out[k] = str(cfg[k]) if k in cfg and cfg[k] is not None else "unrecorded"
+    for k, v in sorted(cfg.items()):
+        if k not in out:
+            out[k] = v
+    if "_diagnostics_config" in res and res["_diagnostics_config"] is not None:
+        out["diagnostics_config"] = res["_diagnostics_config"]
+    return out
+
+
+def verify_triplet_config_parity(records: list[dict[str, Any]], expected_arms: list[dict[str, Any]]) -> None:
+    """Abort if arms on the first seed do not differ strictly on the intended ablation flags."""
+    if len(expected_arms) < 2:
+        return
+    by_arm = {r["arm"]: r for r in records if r["run_id"].endswith("-primary")}
+    if any(a["name"] not in by_arm for a in expected_arms):
+        return
+
+    ablation_keys = {"ENABLE_STATE_MODEL_TEMPLATE", "ENABLE_CALL_SIGNATURE_GUARD"}
+    baseline_cfg: dict[str, Any] | None = None
+    for arm_spec in expected_arms:
+        name = arm_spec["name"]
+        cfg = by_arm[name].get("effective_config") or {}
+        exp_tpl = "1" if arm_spec.get("enable_state_model_template") else "0"
+        exp_grd = "1" if arm_spec.get("enable_call_signature_guard") else "0"
+        if str(cfg.get("ENABLE_STATE_MODEL_TEMPLATE")) != exp_tpl:
+            raise RuntimeError(f"Config parity failed for {name}: expected ENABLE_STATE_MODEL_TEMPLATE={exp_tpl}, got {cfg}")
+        if str(cfg.get("ENABLE_CALL_SIGNATURE_GUARD")) != exp_grd:
+            raise RuntimeError(f"Config parity failed for {name}: expected ENABLE_CALL_SIGNATURE_GUARD={exp_grd}, got {cfg}")
+        diag_cfg = cfg.get("diagnostics_config")
+        if isinstance(diag_cfg, dict):
+            for key, expected_val in (
+                ("ENABLE_STATE_MODEL_TEMPLATE", exp_tpl),
+                ("ENABLE_CALL_SIGNATURE_GUARD", exp_grd),
+            ):
+                if key in diag_cfg and str(diag_cfg[key]) != expected_val:
+                    raise RuntimeError(
+                        f"Nested diagnostics_config mismatch for {name}: {key}={diag_cfg[key]!r} != {expected_val!r}"
+                    )
+        def _strip_ablation(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {k: _strip_ablation(v) for k, v in obj.items() if k not in ablation_keys}
+            return obj
+
+        non_ablation = _strip_ablation(cfg)
+        if baseline_cfg is None:
+            baseline_cfg = non_ablation
+        elif non_ablation != baseline_cfg:
+            raise RuntimeError(f"Non-ablation config drift detected for {name}: {non_ablation} != {baseline_cfg}")
+
+
 def build_run_record(
     *,
     experiment: str,
@@ -61,11 +152,23 @@ def build_run_record(
     attempt_label: str,
     raw_summary: dict[str, Any],
     stdout_text: str,
+    env_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Normalize m8_runner output into versioned ablation schema v1."""
     res = raw_summary.get("result", raw_summary)
     turns = extract_turn_metrics(stdout_text)
     guard_lines = res.get("guard_event_lines") or []
+
+    raw_outcome = str(
+        res.get("outcome")
+        or (raw_summary.get("record") or {}).get("outcome")
+        or ("INVALID" if raw_summary.get("invalid") else "UNKNOWN")
+    )
+    timed_out = bool(res.get("timed_out", False) or raw_outcome == "TIMEOUT")
+    provider_error = bool(
+        res.get("provider_error", False)
+        or raw_outcome == "PROVIDER_ERROR"
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -77,14 +180,14 @@ def build_run_record(
         "state_model_guidance": bool(arm["enable_state_model_template"]),
         "call_signature_guard": bool(arm["enable_call_signature_guard"]),
         "model": model,
-        "outcome": res.get("outcome") or (raw_summary.get("record") or {}).get("outcome"),
+        "outcome": raw_outcome,
         "oracle_passed": bool(res.get("oracle_passed", False)),
         "post_test_passed": bool(res.get("post_test_passed", False)),
         "post_tests_passed_count": int(res.get("post_tests_passed_count") or 0),
         "post_tests_failed_count": int(res.get("post_tests_failed_count") or 0),
         "elapsed_s": float(res.get("elapsed_s") or 0.0),
-        "timed_out": bool(res.get("timed_out", False)),
-        "provider_error": res.get("provider_error"),
+        "timed_out": timed_out,
+        "provider_error": provider_error,
         "rewrite_attempted": bool(res.get("rewrite_attempted", False)),
         "rewrite_validated": bool(res.get("rewrite_validated", False)),
         "rewrite_rejected": bool(res.get("rewrite_rejected", False)),
@@ -95,12 +198,7 @@ def build_run_record(
         "first_mutating_action_turn": turns["first_mutating_action_turn"],
         "first_pytest_turn": turns["first_pytest_turn"],
         "trajectory_hash": res.get("trajectory_hash"),
-        "effective_config": {
-            "ENABLE_STATE_MODEL_TEMPLATE": "1" if arm["enable_state_model_template"] else "0",
-            "ENABLE_CALL_SIGNATURE_GUARD": "1" if arm["enable_call_signature_guard"] else "0",
-            "BENCHMARK_MODEL": model,
-            "diagnostics_config": res.get("_diagnostics_config"),
-        },
+        "effective_config": extract_effective_config(raw_summary, env_overrides),
         "invalid": bool(raw_summary.get("invalid", False) or raw_summary.get("harness_error")),
         "invalid_reasons": list(res.get("invalid_reasons") or ([raw_summary["harness_error"]] if raw_summary.get("harness_error") else [])),
     }
@@ -165,6 +263,10 @@ def execute_single_run(
         attempt_label=attempt_label,
         raw_summary=raw,
         stdout_text=stdout_text,
+        env_overrides={
+            "ENABLE_STATE_MODEL_TEMPLATE": "1" if arm["enable_state_model_template"] else "0",
+            "ENABLE_CALL_SIGNATURE_GUARD": "1" if arm["enable_call_signature_guard"] else "0",
+        },
     )
     harness_error = bool(raw.get("harness_error", False))
     return record, harness_error
@@ -182,10 +284,12 @@ def main() -> int:
     parser.add_argument("--interleave", action="store_true", help="Interleave arms per seed (seed-major order).")
     parser.add_argument("--dry-run", action="store_true", help="Print planned matrix and exit.")
     args = parser.parse_args()
+    if not args.dry_run and not os.environ.get("ZAI_API_KEY", "").strip():
+        raise SystemExit("ZAI_API_KEY not set; aborting before any run")
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
     arms = [a for a in config["arms"] if not args.arms or a["name"] in args.arms]
-    seeds = [s for s in config["seeds"] if not args.seeds or s in args.seeds]
+    seeds = list(dict.fromkeys(args.seeds)) if args.seeds else list(config["seeds"])
     retry_policy = config.get("retry_policy", {})
     retry_invalid_once = bool(retry_policy.get("retry_invalid_once", True))
     max_harness_errs = int(retry_policy.get("stop_after_consecutive_harness_errors", 2))
@@ -203,7 +307,13 @@ def main() -> int:
         print(f"Total planned primary runs: {len(plan)}")
         return 0
 
+    if not os.environ.get("ZAI_API_KEY", "").strip():
+        print("Aborting: ZAI_API_KEY is unset or empty in this shell.", file=sys.stderr)
+        return 2
+
     consecutive_harness_errors = 0
+    first_seed_records: list[dict[str, Any]] = []
+    parity_checked = False
     for benchmark, arm, seed in plan:
         primary_path = args.out_dir / f"{arm['name']}-s{seed}-primary.json"
         if args.skip_existing and primary_path.exists():
@@ -221,6 +331,11 @@ def main() -> int:
             attempt_label="primary",
         )
         atomic_write_json(args.out_dir / f"{record['run_id']}.json", record)
+        if not parity_checked and seed == seeds[0]:
+            first_seed_records.append(record)
+            if len(first_seed_records) == len(arms):
+                verify_triplet_config_parity(first_seed_records, arms)
+                parity_checked = True
         print(
             f"[primary] {record['run_id']}: outcome={record['outcome']} "
             f"oracle={record['oracle_passed']} invalid={record['invalid']} "
@@ -228,6 +343,9 @@ def main() -> int:
             file=sys.stderr,
         )
 
+        if record.get("outcome") == "INVALID_ENV":
+            print("Aborting immediately: INVALID_ENV encountered.", file=sys.stderr)
+            return 2
         if harness_err:
             consecutive_harness_errors += 1
             if consecutive_harness_errors >= max_harness_errs:

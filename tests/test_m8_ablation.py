@@ -1,9 +1,17 @@
 """Tests for the M8.2 ablation runner and analysis pipeline."""
 import json
+import sys
 from pathlib import Path
 
-from tools.analyze_m8_ablation import analyze_directory, format_table
-from tools.run_m8_ablation import build_run_record, extract_turn_metrics
+import pytest
+
+from tools.analyze_m8_ablation import analyze_directory, format_table, select_effective_seed_runs
+from tools.run_m8_ablation import (
+    build_run_record,
+    extract_effective_config,
+    extract_turn_metrics,
+    verify_triplet_config_parity,
+)
 
 
 def test_extract_turn_metrics_finds_first_edit_and_pytest():
@@ -145,3 +153,632 @@ def test_provider_exception_handler_does_not_trigger_edit_guard_fallback():
     handler_slice = agent_src[idx : idx + 600]
     assert "Edit Guard Fallback" not in handler_slice
     assert "rewrite_requested = True" not in handler_slice
+
+
+def test_extract_effective_config_and_verify_triplet_parity(tmp_path: Path):
+    """effective_config captures env/run.json flags and verify_triplet_config_parity catches drift."""
+    arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "guidance_only", "enable_state_model_template": True, "enable_call_signature_guard": False},
+        {"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True},
+    ]
+
+    recs = []
+    for arm in arms:
+        env = {
+            "ENABLE_STATE_MODEL_TEMPLATE": "1" if arm["enable_state_model_template"] else "0",
+            "ENABLE_CALL_SIGNATURE_GUARD": "1" if arm["enable_call_signature_guard"] else "0",
+            "ENABLE_CASE_FIX_TEMPLATE": "0",
+            "ENABLE_REPAIR_PLAN": "0",
+        }
+        diagnostics_dir = tmp_path / arm["name"]
+        diagnostics_dir.mkdir()
+        (diagnostics_dir / "run.json").write_text(
+            json.dumps(
+                {
+                    "config": {
+                        "ENABLE_STATE_MODEL_TEMPLATE": env["ENABLE_STATE_MODEL_TEMPLATE"],
+                        "ENABLE_CALL_SIGNATURE_GUARD": env["ENABLE_CALL_SIGNATURE_GUARD"],
+                        "ENABLE_CASE_FIX_TEMPLATE": "0",
+                        "ENABLE_REPAIR_PLAN": "0",
+                        "BENCHMARK_MODEL": "glm-4.7-flash",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        raw_summary = {
+            "diagnostics_dir": str(diagnostics_dir),
+            "invalid": False,
+            "result": {"outcome": "FAIL", "elapsed_s": 100.0},
+        }
+        recs.append(
+            build_run_record(
+                experiment="m8_2_ablation",
+                model="glm-4.7-flash",
+                benchmark="unlocalized_stateful",
+                seed=2,
+                arm=arm,
+                attempt_label="primary",
+                raw_summary=raw_summary,
+                stdout_text="",
+                env_overrides=env,
+            )
+        )
+        assert set(
+            (
+                "ENABLE_STATE_MODEL_TEMPLATE",
+                "ENABLE_CALL_SIGNATURE_GUARD",
+                "ENABLE_CASE_FIX_TEMPLATE",
+                "ENABLE_REPAIR_PLAN",
+                "BENCHMARK_MODEL",
+            )
+        ).issubset(recs[-1]["effective_config"])
+        assert recs[-1]["effective_config"] == extract_effective_config(raw_summary, env)
+
+    # Matching non-ablation flags + expected ablation flags passes cleanly
+    verify_triplet_config_parity(recs, arms)
+
+    # Drift in non-ablation flag raises RuntimeError
+    recs[2]["effective_config"]["ENABLE_REPAIR_PLAN"] = "1"
+    with pytest.raises(RuntimeError, match="Non-ablation config drift"):
+        verify_triplet_config_parity(recs, arms)
+
+
+def test_extract_effective_config_precedence(tmp_path: Path):
+    """Diagnostics run.json has highest precedence, followed by result, summary, and environment fallback."""
+    diagnostics_dir = tmp_path / "diagnostics"
+    diagnostics_dir.mkdir()
+    (diagnostics_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "ENABLE_STATE_MODEL_TEMPLATE": "run_json_template",
+                    "ENABLE_CALL_SIGNATURE_GUARD": "run_json_guard",
+                    "ENABLE_CASE_FIX_TEMPLATE": "run_json_case_fix",
+                    "ENABLE_REPAIR_PLAN": "run_json_repair_plan",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    raw_summary = {
+        "diagnostics_dir": str(diagnostics_dir),
+        "config": {
+            "ENABLE_STATE_MODEL_TEMPLATE": "raw_template",
+            "ENABLE_CALL_SIGNATURE_GUARD": "raw_guard",
+            "ENABLE_CASE_FIX_TEMPLATE": "raw_case_fix",
+        },
+        "result": {
+            "_diagnostics_config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "_diagnostics_template",
+                "ENABLE_CALL_SIGNATURE_GUARD": "_diagnostics_guard",
+                "ENABLE_CASE_FIX_TEMPLATE": "_diagnostics_case_fix",
+            },
+            "config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "result_template",
+                "ENABLE_CALL_SIGNATURE_GUARD": "result_guard",
+                "ENABLE_CASE_FIX_TEMPLATE": "result_case_fix",
+                "ENABLE_REPAIR_PLAN": "result_repair_plan",
+            },
+        },
+    }
+    env_overrides = {
+        "ENABLE_STATE_MODEL_TEMPLATE": "env_template",
+        "ENABLE_CALL_SIGNATURE_GUARD": "env_guard",
+        "ENABLE_CASE_FIX_TEMPLATE": "env_case_fix",
+        "ENABLE_REPAIR_PLAN": "env_repair_plan",
+    }
+
+    effective = extract_effective_config(raw_summary, env_overrides)
+    assert effective["ENABLE_STATE_MODEL_TEMPLATE"] == "run_json_template"
+    assert effective["ENABLE_CALL_SIGNATURE_GUARD"] == "run_json_guard"
+    assert effective["ENABLE_CASE_FIX_TEMPLATE"] == "run_json_case_fix"
+    assert effective["ENABLE_REPAIR_PLAN"] == "run_json_repair_plan"
+
+    second_raw = {
+        "config": {
+            "ENABLE_STATE_MODEL_TEMPLATE": "raw_template",
+            "ENABLE_CALL_SIGNATURE_GUARD": "raw_guard",
+            "ENABLE_CASE_FIX_TEMPLATE": "raw_case_fix",
+            "ENABLE_REPAIR_PLAN": "raw_repair_plan",
+        },
+        "result": {
+            "_diagnostics_config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "_diagnostics_template",
+                "ENABLE_CALL_SIGNATURE_GUARD": "_diagnostics_guard",
+                "ENABLE_CASE_FIX_TEMPLATE": "_diagnostics_case_fix",
+                "ENABLE_REPAIR_PLAN": "_diagnostics_repair_plan",
+            },
+            "config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "result_template",
+                "ENABLE_CALL_SIGNATURE_GUARD": "result_guard",
+                "ENABLE_CASE_FIX_TEMPLATE": "result_case_fix",
+                "ENABLE_REPAIR_PLAN": "result_repair_plan",
+            },
+        },
+    }
+    effective = extract_effective_config(second_raw, env_overrides)
+    assert effective["ENABLE_STATE_MODEL_TEMPLATE"] == "result_template"
+    assert effective["ENABLE_CALL_SIGNATURE_GUARD"] == "result_guard"
+    assert effective["ENABLE_CASE_FIX_TEMPLATE"] == "result_case_fix"
+    assert effective["ENABLE_REPAIR_PLAN"] == "result_repair_plan"
+
+    third_raw = {
+        "config": {
+            "ENABLE_STATE_MODEL_TEMPLATE": "raw_template",
+            "ENABLE_CALL_SIGNATURE_GUARD": "raw_guard",
+            "ENABLE_CASE_FIX_TEMPLATE": "raw_case_fix",
+            "ENABLE_REPAIR_PLAN": "raw_repair_plan",
+        },
+        "result": {
+            "_diagnostics_config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "_diagnostics_template",
+                "ENABLE_CALL_SIGNATURE_GUARD": "_diagnostics_guard",
+                "ENABLE_CASE_FIX_TEMPLATE": "_diagnostics_case_fix",
+                "ENABLE_REPAIR_PLAN": "_diagnostics_repair_plan",
+            },
+        },
+    }
+    effective = extract_effective_config(third_raw, env_overrides)
+    assert effective["ENABLE_STATE_MODEL_TEMPLATE"] == "_diagnostics_template"
+    assert effective["ENABLE_CALL_SIGNATURE_GUARD"] == "_diagnostics_guard"
+    assert effective["ENABLE_CASE_FIX_TEMPLATE"] == "_diagnostics_case_fix"
+    assert effective["ENABLE_REPAIR_PLAN"] == "_diagnostics_repair_plan"
+
+    fourth_raw = {
+        "config": {
+            "ENABLE_STATE_MODEL_TEMPLATE": "raw_template",
+            "ENABLE_CALL_SIGNATURE_GUARD": "raw_guard",
+            "ENABLE_CASE_FIX_TEMPLATE": "raw_case_fix",
+            "ENABLE_REPAIR_PLAN": "raw_repair_plan",
+        },
+    }
+    effective = extract_effective_config(fourth_raw, env_overrides)
+    assert effective["ENABLE_STATE_MODEL_TEMPLATE"] == "raw_template"
+    assert effective["ENABLE_CALL_SIGNATURE_GUARD"] == "raw_guard"
+    assert effective["ENABLE_CASE_FIX_TEMPLATE"] == "raw_case_fix"
+    assert effective["ENABLE_REPAIR_PLAN"] == "raw_repair_plan"
+
+    effective = extract_effective_config({}, env_overrides)
+    assert effective["ENABLE_STATE_MODEL_TEMPLATE"] == "env_template"
+    assert effective["ENABLE_CALL_SIGNATURE_GUARD"] == "env_guard"
+    assert effective["ENABLE_CASE_FIX_TEMPLATE"] == "env_case_fix"
+    assert effective["ENABLE_REPAIR_PLAN"] == "env_repair_plan"
+
+    effective = extract_effective_config({}, {})
+    assert effective["ENABLE_STATE_MODEL_TEMPLATE"] == "unrecorded"
+    assert effective["ENABLE_CALL_SIGNATURE_GUARD"] == "unrecorded"
+    assert effective["ENABLE_CASE_FIX_TEMPLATE"] == "unrecorded"
+    assert effective["ENABLE_REPAIR_PLAN"] == "unrecorded"
+
+
+@pytest.mark.parametrize("interleave", [False, True])
+def test_main_runs_config_parity_for_first_seed_in_all_execution_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interleave: bool,
+):
+    """Default arm-major and interleaved modes both verify the complete first-seed arm set before later runs."""
+    import tools.run_m8_ablation as runner
+
+    config_path = tmp_path / "m8_2_ablation.json"
+    out_dir = tmp_path / "runs"
+    arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "guidance_only", "enable_state_model_template": True, "enable_call_signature_guard": False},
+        {"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True},
+    ]
+    config_path.write_text(
+        json.dumps(
+            {
+                "experiment": "m8_2_ablation",
+                "model": "glm-4.7-flash",
+                "benchmarks": ["unlocalized_stateful"],
+                "seeds": [1, 2],
+                "arms": arms,
+                "retry_policy": {
+                    "retry_invalid_once": False,
+                    "stop_after_consecutive_harness_errors": 2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+
+    execution_order: list[tuple[str, int]] = []
+
+    def fake_execute_single_run(*, config, benchmark, arm, seed, attempt_label):
+        execution_order.append((arm["name"], seed))
+        record = {
+            "run_id": f"{arm['name']}-s{seed}-{attempt_label}",
+            "arm": arm["name"],
+            "seed": seed,
+            "outcome": "FAIL",
+            "oracle_passed": False,
+            "invalid": False,
+            "elapsed_s": 1.0,
+            "provider_error": False,
+            "effective_config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "1" if arm["enable_state_model_template"] else "0",
+                "ENABLE_CALL_SIGNATURE_GUARD": "1" if arm["enable_call_signature_guard"] else "0",
+            },
+        }
+        return record, False
+
+    parity_calls: list[list[dict]] = []
+
+    def fake_verify(records, expected_arms):
+        parity_calls.append(records)
+        assert len(records) == len(expected_arms)
+        assert all(record["seed"] == 1 for record in records)
+        arm_counts = {
+            arm["name"]: sum(record["arm"] == arm["name"] for record in records)
+            for arm in expected_arms
+        }
+        assert arm_counts == {arm["name"]: 1 for arm in expected_arms}
+        if interleave:
+            assert not any(seed != 1 for _, seed in execution_order)
+            assert execution_order[-1] == ("combined", 1)
+        else:
+            assert execution_order == [
+                ("control", 1),
+                ("control", 2),
+                ("guidance_only", 1),
+                ("guidance_only", 2),
+                ("combined", 1),
+            ]
+
+    monkeypatch.setattr(runner, "execute_single_run", fake_execute_single_run)
+    monkeypatch.setattr(runner, "verify_triplet_config_parity", fake_verify)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_m8_ablation.py",
+            "--config",
+            str(config_path),
+            "--out-dir",
+            str(out_dir),
+            "--cooldown-s",
+            "0",
+            *(["--interleave"] if interleave else []),
+        ],
+    )
+
+    assert runner.main() == 0
+    assert len(parity_calls) == 1
+    if interleave:
+        assert execution_order == [
+            ("control", 1),
+            ("guidance_only", 1),
+            ("combined", 1),
+            ("control", 2),
+            ("guidance_only", 2),
+            ("combined", 2),
+        ]
+    else:
+        assert execution_order == [
+            ("control", 1),
+            ("control", 2),
+            ("guidance_only", 1),
+            ("guidance_only", 2),
+            ("combined", 1),
+            ("combined", 2),
+        ]
+
+
+def test_build_run_record_does_not_silently_accept_malformed_diagnostics_config():
+    """Malformed diagnostics must not populate effective keys or erase valid source values."""
+    arm = {
+        "name": "guidance_only",
+        "enable_state_model_template": True,
+        "enable_call_signature_guard": False,
+    }
+    env_overrides = {
+        "ENABLE_STATE_MODEL_TEMPLATE": "1",
+        "ENABLE_CALL_SIGNATURE_GUARD": "0",
+        "ENABLE_CASE_FIX_TEMPLATE": "0",
+        "ENABLE_REPAIR_PLAN": "0",
+    }
+    raw_summary = {
+        "invalid": False,
+        "result": {
+            "outcome": "FAIL",
+            "elapsed_s": 100.0,
+            "_diagnostics_config": ["malformed_diagnostics_marker"],
+            "config": {
+                "ENABLE_CASE_FIX_TEMPLATE": "0",
+                "ENABLE_REPAIR_PLAN": "1",
+            },
+        },
+    }
+
+    effective = extract_effective_config(raw_summary, env_overrides)
+    record = build_run_record(
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        benchmark="unlocalized_stateful",
+        seed=1,
+        arm=arm,
+        attempt_label="primary",
+        raw_summary=raw_summary,
+        stdout_text="",
+        env_overrides=env_overrides,
+    )
+
+    record_config = record["effective_config"]
+    assert record_config["ENABLE_STATE_MODEL_TEMPLATE"] == "1"
+    assert record_config["ENABLE_CALL_SIGNATURE_GUARD"] == "0"
+    assert record_config["ENABLE_CASE_FIX_TEMPLATE"] == "0"
+    assert record_config["ENABLE_REPAIR_PLAN"] == "1"
+    assert "malformed_diagnostics_marker" not in record_config.values()
+    # The existing record schema preserves diagnostics provenance in diagnostics_config.
+    assert record_config.get("diagnostics_config") == ["malformed_diagnostics_marker"]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "timed_out", "provider_error"),
+    [
+        ("TIMEOUT", True, False),
+        ("PROVIDER_ERROR", False, True),
+        ("PROVIDER_ERROR", True, True),
+    ],
+)
+def test_build_run_record_preserves_independent_failure_signals(
+    outcome: str,
+    timed_out: bool,
+    provider_error: bool,
+):
+    arm = {
+        "name": "guidance_only",
+        "enable_state_model_template": True,
+        "enable_call_signature_guard": False,
+    }
+    provider_error_detail = "RateLimitError: Error code: 429"
+    invalid_reasons = [
+        f"outcome={outcome}",
+        *(["diagnostics timed_out=true"] if timed_out else []),
+        *([f"provider_error={provider_error_detail}"] if provider_error else []),
+    ]
+    raw_summary = {
+        "invalid": True,
+        "result": {
+            "outcome": outcome,
+            "timed_out": timed_out,
+            "provider_error": provider_error_detail if provider_error else None,
+            "invalid_reasons": invalid_reasons,
+        },
+    }
+    record = build_run_record(
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        benchmark="unlocalized_stateful",
+        seed=1,
+        arm=arm,
+        attempt_label="primary",
+        raw_summary=raw_summary,
+        stdout_text="",
+    )
+    assert record["outcome"] == outcome
+    assert record["timed_out"] is timed_out
+    assert record["provider_error"] is provider_error
+    assert record["invalid"] is True
+    assert record["invalid_reasons"] == invalid_reasons
+
+
+def test_retry_record_preserves_independent_effective_config():
+    """Primary and retry records retain separate attempt provenance."""
+    arm = {
+        "name": "guidance_only",
+        "enable_state_model_template": True,
+        "enable_call_signature_guard": False,
+    }
+    primary_raw = {
+        "invalid": True,
+        "result": {
+            "outcome": "INVALID",
+            "elapsed_s": 100.0,
+            "invalid_reasons": ["missing_marker"],
+            "_diagnostics_config": {
+                "ENABLE_CASE_FIX_TEMPLATE": "0",
+                "ENABLE_REPAIR_PLAN": "0",
+            },
+        },
+    }
+    retry_raw = {
+        "invalid": False,
+        "result": {
+            "outcome": "PASS",
+            "oracle_passed": True,
+            "post_test_passed": True,
+            "elapsed_s": 200.0,
+            "_diagnostics_config": {
+                "ENABLE_CASE_FIX_TEMPLATE": "1",
+                "ENABLE_REPAIR_PLAN": "1",
+            },
+        },
+    }
+
+    primary = build_run_record(
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        benchmark="unlocalized_stateful",
+        seed=1,
+        arm=arm,
+        attempt_label="primary",
+        raw_summary=primary_raw,
+        stdout_text="",
+    )
+    retry = build_run_record(
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        benchmark="unlocalized_stateful",
+        seed=1,
+        arm=arm,
+        attempt_label="retry1",
+        raw_summary=retry_raw,
+        stdout_text="",
+    )
+
+    assert primary["effective_config"] == extract_effective_config(primary_raw)
+    assert retry["effective_config"] == extract_effective_config(retry_raw)
+    assert primary["effective_config"] != retry["effective_config"]
+    primary_before = json.loads(json.dumps(primary))
+    retry_before = json.loads(json.dumps(retry))
+    effective = select_effective_seed_runs([primary, retry])
+    assert len(effective) == 1
+    assert effective[0]["run_id"] == "guidance_only-s1-retry1"
+    assert primary == primary_before
+    assert retry == retry_before
+
+    valid_primary = build_run_record(
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        benchmark="unlocalized_stateful",
+        seed=2,
+        arm=arm,
+        attempt_label="primary",
+        raw_summary={
+            "invalid": False,
+            "result": {
+                "outcome": "FAIL",
+                "elapsed_s": 150.0,
+            },
+        },
+        stdout_text="",
+    )
+    valid_primary_before = json.loads(json.dumps(valid_primary))
+    passing_retry = build_run_record(
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        benchmark="unlocalized_stateful",
+        seed=2,
+        arm=arm,
+        attempt_label="retry1",
+        raw_summary={
+            "invalid": False,
+            "result": {
+                "outcome": "PASS",
+                "oracle_passed": True,
+                "elapsed_s": 175.0,
+            },
+        },
+        stdout_text="",
+    )
+    passing_retry_before = json.loads(json.dumps(passing_retry))
+    effective = select_effective_seed_runs([valid_primary, passing_retry])
+    assert len(effective) == 1
+    assert effective[0]["run_id"] == "guidance_only-s2-primary"
+    assert valid_primary == valid_primary_before
+    assert passing_retry == passing_retry_before
+
+
+def test_verify_triplet_config_parity_ignores_nested_diagnostics_ablation_flags():
+    """Nested diagnostics_config containing treatment flags must not trigger false-positive drift."""
+    import pytest
+
+    arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "guidance_only", "enable_state_model_template": True, "enable_call_signature_guard": False},
+        {"name": "validator_only", "enable_state_model_template": False, "enable_call_signature_guard": True},
+        {"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True},
+    ]
+
+    recs = []
+    for arm in arms:
+        tpl = "1" if arm["enable_state_model_template"] else "0"
+        grd = "1" if arm["enable_call_signature_guard"] else "0"
+        recs.append(
+            {
+                "arm": arm["name"],
+                "run_id": f"{arm['name']}-s2-primary",
+                "effective_config": {
+                    "BENCHMARK_MODEL": "glm-4.7-flash",
+                    "ENABLE_STATE_MODEL_TEMPLATE": tpl,
+                    "ENABLE_CALL_SIGNATURE_GUARD": grd,
+                    "diagnostics_config": {
+                        "BENCHMARK_MODEL": "glm-4.7-flash",
+                        "ENABLE_STATE_MODEL_TEMPLATE": tpl,
+                        "ENABLE_CALL_SIGNATURE_GUARD": grd,
+                        "ENABLE_CASE_FIX_TEMPLATE": "0",
+                        "ENABLE_REPAIR_PLAN": "0",
+                        "ENABLE_TRACE_PROMPT": "0",
+                        "LLM_TIMEOUT": "180",
+                    },
+                },
+            }
+        )
+
+    verify_triplet_config_parity(recs, arms)
+
+    # True non-ablation drift inside nested diagnostics_config still raises RuntimeError
+    recs[1]["effective_config"]["diagnostics_config"]["LLM_TIMEOUT"] = "300"
+    with pytest.raises(RuntimeError, match="Non-ablation config drift"):
+        verify_triplet_config_parity(recs, arms)
+
+
+def test_verify_triplet_config_parity_catches_nested_vs_flat_ablation_mismatch():
+    """Nested diagnostics_config disagreeing with top-level ablation flag raises RuntimeError."""
+    arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "guidance_only", "enable_state_model_template": True, "enable_call_signature_guard": False},
+    ]
+    recs = [
+        {
+            "arm": "control",
+            "run_id": "control-s2-primary",
+            "effective_config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "0",
+                "ENABLE_CALL_SIGNATURE_GUARD": "0",
+                "diagnostics_config": {
+                    "ENABLE_STATE_MODEL_TEMPLATE": "0",
+                    "ENABLE_CALL_SIGNATURE_GUARD": "0",
+                },
+            },
+        },
+        {
+            "arm": "guidance_only",
+            "run_id": "guidance_only-s2-primary",
+            "effective_config": {
+                "ENABLE_STATE_MODEL_TEMPLATE": "1",
+                "ENABLE_CALL_SIGNATURE_GUARD": "0",
+                "diagnostics_config": {
+                    "ENABLE_STATE_MODEL_TEMPLATE": "0",
+                    "ENABLE_CALL_SIGNATURE_GUARD": "0",
+                },
+            },
+        },
+    ]
+    with pytest.raises(RuntimeError, match="Nested diagnostics_config mismatch"):
+        verify_triplet_config_parity(recs, arms)
+
+
+def test_verify_triplet_config_parity_catches_nested_non_ablation_drift():
+    """Nested diagnostics_config differing on a non-ablation flag raises RuntimeError."""
+    arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "guidance_only", "enable_state_model_template": True, "enable_call_signature_guard": False},
+    ]
+    recs = []
+    for arm in arms:
+        tpl = "1" if arm["enable_state_model_template"] else "0"
+        recs.append(
+            {
+                "arm": arm["name"],
+                "run_id": f"{arm['name']}-s2-primary",
+                "effective_config": {
+                    "BENCHMARK_MODEL": "glm-4.7-flash",
+                    "ENABLE_STATE_MODEL_TEMPLATE": tpl,
+                    "ENABLE_CALL_SIGNATURE_GUARD": "0",
+                    "diagnostics_config": {
+                        "ENABLE_STATE_MODEL_TEMPLATE": tpl,
+                        "ENABLE_CALL_SIGNATURE_GUARD": "0",
+                        "LLM_TIMEOUT": "300" if arm["name"] == "guidance_only" else "180",
+                    },
+                },
+            }
+        )
+    with pytest.raises(RuntimeError, match="Non-ablation config drift"):
+        verify_triplet_config_parity(recs, arms)
