@@ -33,8 +33,15 @@
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
   - [M8 State-Model Hint Experiment (`unlocalized_stateful`, `glm-4.7-flash`, Seeds 1 / 3 / 5)](#m8-state-model-hint-experiment-unlocalizedstateful-glm-47-flash-seeds-1--3--5)
     - [M8.2 State-Model Guard Validation (`glm-4.7-flash`, `unlocalized_stateful`)](#m82-state-model-guard-validation-glm-47-flash-unlocalizedstateful)
+  - [M8.2 Ablation Study (`glm-4.7-flash` on `unlocalized_stateful`)](#m82-ablation-study-glm-47-flash-on-unlocalizedstateful)
+    - [Provenance & Outcome Definitions](#provenance--outcome-definitions)
+    - [Cohort 2 Primary Evidence Set (`results/m8_2_ablation/runs/`, Seeds `2, 4, 6, 7, 8`)](#cohort-2-primary-evidence-set-resultsm82ablationruns-seeds-2-4-6-7-8)
+    - [Isolated Seed 6 Rerun Batch (`results/m8_2_ablation/runs_rerun_provider_cells/`)](#isolated-seed-6-rerun-batch-resultsm82ablationrunsrerunprovidercells)
+    - [Cohort 3 Batch 1 (`results/m8_2_ablation/runs_cohort3/`, Seed `9`)](#cohort-3-batch-1-resultsm82ablationrunscohort3-seed-9)
+    - [Current Evidentiary Synthesis](#current-evidentiary-synthesis)
 
 ---
+
 
 
 
@@ -518,3 +525,39 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 - Preserves `updated_at` as the storage activity/persistence timestamp (`if now is not None: record.updated_at = float(now)` in `BucketStore.save()`) and uses the strict TTL boundary (`(now - rec.updated_at) > self.idle_ttl`) without drifting into `last_ts`-based eviction.
 - Enforces `last_ts` as a monotonic refill cursor (`max(float(now), rec.last_ts)`) advanced before insufficient-balance rejection, with clamped elapsed time (`max(0.0, now - rec.last_ts)`), capacity capping, and `save(tenant_id, rec, now=None)` on denied requests.
 - Adding explicit state-model guardrails prevented the recurring `last_ts` cursor reinterpretation error observed in earlier M8 trajectories and yielded repeatable oracle-matching repairs across all validation seeds.
+
+### M8.2 Ablation Study (`glm-4.7-flash` on `unlocalized_stateful`)
+
+**Status:** Execution paused (provider-window instability; stop rule triggered on Cohort 3 Seed 9)  
+**Runner Commits:** `da8c384c` (outcome/provider-error semantics & recursive config parity) · `51a3f0eb` (`--execute` gate & non-clobbering provenance checkpoints) · `8e96d8a0` (`config_sha256` & `retry_policy` checkpoint provenance + orphaned-retry test coverage; 22/22 unit tests passing)  
+**Ambient Environment:** `LLM_TIMEOUT=180`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, wall-clock cap `timeout_s=600`
+
+#### Provenance & Outcome Definitions
+- **Pilot (`seeds = [1, 3, 5]`):** Hint on/off, validator uncontrolled (`ENABLE_CALL_SIGNATURE_GUARD` was not recorded in pilot `run.json` and defaulted to `"1"` in `agent.py`). Do not draw validator-isolation claims from Cohort 1 alone.
+- **`PASS` / `FAIL` (Completed Benchmark Outcomes, `invalid=False`):** Agent reached terminal completion or explicit task-loop exit without upstream provider/transport failures. `FAIL` is reserved strictly for completed benchmark runs that did not pass the post-test oracle.
+- **`PROVIDER_ERROR` / `TIMEOUT` (Execution-Invalid Outcomes, `invalid=True`):** Upstream Z.AI API failures (`HTTP 429 RateLimitError`, `APITimeoutError`, or `401 AuthenticationError`) or 600s wall-clock cap exhaustion. Excluded from `FAIL` counts and never silently replaced by retries or reruns.
+- **Primary-Only View (`*-primary.json`):** Reports strictly first-attempt primary outcomes per `(arm, seed)`.
+- **Effective-Seed View (`select_effective_seed_runs()`):** Substitutes a valid `retry1` (`invalid=False`) when `primary` is `invalid=True`, while retaining valid primaries over any orphaned invalid retries (`guidance_only-s7-retry1`, `combined-s7-retry1`, `control-s8-retry1`).
+
+#### Cohort 2 Primary Evidence Set (`results/m8_2_ablation/runs/`, Seeds `2, 4, 6, 7, 8`)
+
+| Arm | Treatment Flags (`TEMPLATE`, `GUARD`) | Primary-Only `PASS` | Effective-Seed `PASS` | Sensitivity: Excluding Seed 6 (`PASS / 4`) |
+| :--- | :--- | ---: | ---: | ---: |
+| `control` | `0`, `0` | `0/5` | `0/5` | `0/4` |
+| `guidance_only` | `1`, `0` | `1/5` (`s7`) | `1/5` (`s7`) | `1/4` |
+| `validator_only` | `0`, `1` | `0/5` | `0/5` | `0/4` |
+| `combined` | `1`, `1` | `3/5` (`s4, s7, s8`) | `4/5` (`s2-retry1, s4, s7, s8`) | `3/4` (Primary) · `4/4` (Effective) |
+
+*Note: Under Effective-Seed rules, `combined-s2-retry1` (`PASS`) and `control-s7-retry1` (`FAIL`) replace their invalid primaries. Original 20 Cohort 2 primaries remain unmodified (`sha256sum` verified).*
+
+#### Isolated Seed 6 Rerun Batch (`results/m8_2_ablation/runs_rerun_provider_cells/`)
+- **Config & Checkpoints:** Archived `config_no_retry.json` (`sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`, `retry_invalid_once=False`, `interleave=True`); `checkpoint_pre_execution_20261202T061702030706Z.json` and `checkpoint_post_execution_20261202T065609749749Z.json` (`exit_code=0`, `git_changed=False`).
+- **Results & Disposition:** `control-s6`, `guidance_only-s6`, `validator_only-s6`, and `combined-s6` all ended in `PROVIDER_ERROR` (`HTTP 429 RateLimitError`, `invalid=True`; `0/4` completed), halting remaining single-cell reruns (`guidance_only-s2`, `control-s7`). No arm completed Seed 6 across three separate windows; **cause undetermined** (separating upstream overload from trajectory duration requires per-turn timestamps and first-error latency). Marked execution-invalid for treatment comparison.
+
+#### Cohort 3 Batch 1 (`results/m8_2_ablation/runs_cohort3/`, Seed `9`)
+- **Config & Checkpoints:** Archived `config_no_retry.json` (`sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`, `retry_invalid_once=False`, `interleave=True`); `checkpoint_pre_execution_20261202T074050085819Z.json` and `checkpoint_post_execution_20261202T081044594943Z.json` (`exit_code=0`, `git_changed=False`).
+- **Results & Disposition:** `combined-s9-primary` completed `PASS` (`213.2s`, `oracle_passed=True`, `invalid=False`), while `control-s9-primary` (`490.5s`, `oracle_passed=False`), `guidance_only-s9-primary` (`430.4s`, `oracle_passed=True` [4/4 post-tests passed before `429` loop abort]), and `validator_only-s9-primary` (`600.4s`, `timed_out=True`) all ended in `PROVIDER_ERROR` (`HTTP 429`, `invalid=True`). At `3/4` `PROVIDER_ERROR`, the pre-registered stop rule halted Seeds `10–12`.
+
+#### Current Evidentiary Synthesis
+- `combined` remains the strongest observed arm in completed runs (`3/5` Primary-Only, `4/5` Effective-Seed in Cohort 2, plus `1/1` on Seed 9), `guidance_only` shows positive signal (`1/5` completed `PASS` on Seed 7 plus oracle-passing code before `429` abort on Seed 9), and `validator_only` has not produced a completed `PASS`.
+- Because upstream `HTTP 429` overload dominates recent windows (`4/4` Seed 6 reruns, `3/4` Seed 9), no stronger causal effect-size estimate is justified until provider stability returns.
