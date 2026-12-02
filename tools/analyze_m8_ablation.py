@@ -23,7 +23,8 @@ def summarize_attempt_slice(records: list[dict[str, Any]]) -> dict[str, Any]:
     valid = [r for r in records if not r.get("invalid")]
     n_valid = len(valid)
 
-    oracle_passes = sum(1 for r in records if r.get("oracle_passed"))
+    oracle_passes = sum(1 for r in records if not r.get("invalid") and r.get("oracle_passed"))
+    raw_oracle_passes = sum(1 for r in records if r.get("oracle_passed"))
     post_test_passes = sum(1 for r in records if r.get("post_test_passed"))
     rewrite_attempts = sum(1 for r in records if r.get("rewrite_attempted"))
     rewrite_validations = sum(1 for r in records if r.get("rewrite_validated"))
@@ -39,6 +40,7 @@ def summarize_attempt_slice(records: list[dict[str, Any]]) -> dict[str, Any]:
         "attempts": n_total,
         "valid_runs": n_valid,
         "oracle_passes": oracle_passes,
+        "raw_oracle_passes": raw_oracle_passes,
         "oracle_pass_rate_total": _rate(oracle_passes, n_total),
         "oracle_pass_rate_valid": _rate(oracle_passes, n_valid),
         "post_test_pass_rate_total": _rate(post_test_passes, n_total),
@@ -209,7 +211,8 @@ def format_table(summary: dict[str, Any]) -> str:
         cohort_data = summary.get("cohorts", {}).get(key)
         if cohort_data:
             sections.extend(["", label, *_format_arms_block(cohort_data)])
-        sections.append("Note: Pilot (seeds 1, 3, 5) validator state is unknown (ENABLE_CALL_SIGNATURE_GUARD defaulted to 1 and was unrecorded); treat pilot as hint on/off, validator uncontrolled.")
+            if key == "pilot_1_3_5":
+                sections.append("Note: Pilot (seeds 1, 3, 5) validator state is unknown (ENABLE_CALL_SIGNATURE_GUARD defaulted to 1 and was unrecorded); treat pilot as hint on/off, validator uncontrolled.")
     return "\n".join(sections)
 
 
