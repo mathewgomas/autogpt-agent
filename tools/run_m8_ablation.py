@@ -7,7 +7,9 @@ import json
 import os
 import re
 import sys
+import hashlib
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +60,73 @@ TRACKED_ENV_KEYS = (
     "ENABLE_CASE_FIX_TEMPLATE",
     "ENABLE_REPAIR_PLAN",
 )
+
+AMBIENT_CHECKPOINT_KEYS = (
+    "LLM_TIMEOUT",
+    "ENABLE_CASE_FIX_TEMPLATE",
+    "ENABLE_REPAIR_PLAN",
+    "ENABLE_TRACE_PROMPT",
+    "BENCHMARK_MODEL",
+)
+
+
+def resolve_arm_ablation_env(arm: dict[str, Any]) -> dict[str, str]:
+    """Validate explicit bool ablation flags on an arm spec and map to env string values."""
+    arm_name = arm.get("name", "<unnamed>")
+    resolved: dict[str, str] = {}
+    for spec_key, env_key in (
+        ("enable_state_model_template", "ENABLE_STATE_MODEL_TEMPLATE"),
+        ("enable_call_signature_guard", "ENABLE_CALL_SIGNATURE_GUARD"),
+    ):
+        if spec_key not in arm:
+            raise ValueError(f"Arm {arm_name!r} missing required explicit boolean flag {spec_key!r}.")
+        val = arm[spec_key]
+        if type(val) is not bool:
+            raise ValueError(
+                f"Arm {arm_name!r} flag {spec_key!r} must be an explicit bool, got {type(val).__name__} ({val!r})."
+            )
+        resolved[env_key] = "1" if val else "0"
+    return resolved
+
+
+def validate_arm_specs(arms: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate non-empty arms, explicit bool flags, and unique treatment pairs."""
+    if not arms:
+        raise RuntimeError("Arm validation failed: no arms selected.")
+    seen_pairs: dict[tuple[str, str], str] = {}
+    resolved_arms: list[dict[str, Any]] = []
+    for arm in arms:
+        arm_env = resolve_arm_ablation_env(arm)
+        pair = (
+            arm_env["ENABLE_STATE_MODEL_TEMPLATE"],
+            arm_env["ENABLE_CALL_SIGNATURE_GUARD"],
+        )
+        if pair in seen_pairs:
+            raise RuntimeError(
+                f"Arm validation failed: duplicate treatment flags {pair} "
+                f"between {seen_pairs[pair]!r} and {arm['name']!r}."
+            )
+        seen_pairs[pair] = arm["name"]
+        resolved_arms.append(
+            {
+                "name": arm["name"],
+                "enable_state_model_template": arm["enable_state_model_template"],
+                "enable_call_signature_guard": arm["enable_call_signature_guard"],
+                "resolved_env": arm_env,
+            }
+        )
+    return resolved_arms
+
+
+def write_new_json_exclusive(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON exclusively to a brand-new file; fail with FileExistsError if it already exists."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(encoded)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def extract_effective_config(
@@ -114,8 +183,9 @@ def verify_triplet_config_parity(records: list[dict[str, Any]], expected_arms: l
     for arm_spec in expected_arms:
         name = arm_spec["name"]
         cfg = by_arm[name].get("effective_config") or {}
-        exp_tpl = "1" if arm_spec.get("enable_state_model_template") else "0"
-        exp_grd = "1" if arm_spec.get("enable_call_signature_guard") else "0"
+        arm_env = resolve_arm_ablation_env(arm_spec)
+        exp_tpl = arm_env["ENABLE_STATE_MODEL_TEMPLATE"]
+        exp_grd = arm_env["ENABLE_CALL_SIGNATURE_GUARD"]
         if str(cfg.get("ENABLE_STATE_MODEL_TEMPLATE")) != exp_tpl:
             raise RuntimeError(f"Config parity failed for {name}: expected ENABLE_STATE_MODEL_TEMPLATE={exp_tpl}, got {cfg}")
         if str(cfg.get("ENABLE_CALL_SIGNATURE_GUARD")) != exp_grd:
@@ -140,6 +210,118 @@ def verify_triplet_config_parity(records: list[dict[str, Any]], expected_arms: l
             baseline_cfg = non_ablation
         elif non_ablation != baseline_cfg:
             raise RuntimeError(f"Non-ablation config drift detected for {name}: {non_ablation} != {baseline_cfg}")
+
+
+def capture_git_state(repo_dir: Path | None = None) -> dict[str, Any]:
+    """Capture tracked-tree Git HEAD, branch, porcelain status (no untracked), and diff SHA-256."""
+    cwd = str(repo_dir if repo_dir is not None else REPO_ROOT)
+    try:
+        head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=cwd, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=cwd,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        diff_bytes = subprocess.check_output(
+            ["git", "diff", "HEAD"], cwd=cwd, stderr=subprocess.DEVNULL
+        )
+        dirty_files = [line for line in status.splitlines() if line.strip()]
+        return {
+            "available": True,
+            "head_commit": head,
+            "branch": branch,
+            "dirty": bool(dirty_files),
+            "dirty_files": dirty_files,
+            "diff_sha256": hashlib.sha256(diff_bytes).hexdigest(),
+        }
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+
+
+def capture_ambient_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Record ambient runtime environment settings, using 'unset' when absent or empty."""
+    source = os.environ if env is None else env
+    out: dict[str, str] = {}
+    for key in AMBIENT_CHECKPOINT_KEYS:
+        val = source.get(key)
+        out[key] = val if val is not None and str(val).strip() != "" else "unset"
+    return out
+
+
+def run_pre_execution_checkpoint(
+    *,
+    out_dir: Path,
+    config_path: Path,
+    experiment: str,
+    model: str,
+    arms: list[dict[str, Any]],
+    seeds: list[int],
+    plan: list[tuple[str, dict[str, Any], int]],
+    interleave: bool,
+) -> dict[str, Any]:
+    """Validate explicit arm treatment flags and persist a non-clobbering pre-run checkpoint."""
+    resolved_arms = validate_arm_specs(arms)
+    now_utc = datetime.now(timezone.utc)
+    stamp = now_utc.strftime("%Y%m%dT%H%M%S%fZ")
+    checkpoint_path = out_dir / f"checkpoint_pre_execution_{stamp}.json"
+    git_before = capture_git_state(REPO_ROOT)
+    checkpoint = {
+        "checkpoint_type": "pre_execution",
+        "checkpoint_file": checkpoint_path.name,
+        "recorded_at_utc": now_utc.isoformat(),
+        "experiment": experiment,
+        "model": model,
+        "config_path": str(config_path),
+        "interleave": interleave,
+        "ambient_config": capture_ambient_env(),
+        "arms": resolved_arms,
+        "seeds": list(seeds),
+        "planned_primary_count": len(plan),
+        "git_before": git_before,
+    }
+    write_new_json_exclusive(checkpoint_path, checkpoint)
+    return checkpoint
+
+
+def record_post_execution_snapshot(
+    *,
+    out_dir: Path,
+    pre_checkpoint: dict[str, Any],
+    exit_code: int,
+    completed_primaries: int,
+    skipped_primaries: int = 0,
+) -> dict[str, Any]:
+    """Persist non-clobbering post-execution Git provenance snapshot."""
+    now_utc = datetime.now(timezone.utc)
+    stamp = now_utc.strftime("%Y%m%dT%H%M%S%fZ")
+    snapshot_path = out_dir / f"checkpoint_post_execution_{stamp}.json"
+    git_before = pre_checkpoint.get("git_before") or {}
+    git_after = capture_git_state(REPO_ROOT)
+    git_changed = (
+        git_before.get("head_commit") != git_after.get("head_commit")
+        or git_before.get("diff_sha256") != git_after.get("diff_sha256")
+        or git_before.get("dirty_files") != git_after.get("dirty_files")
+    )
+    snapshot = {
+        "checkpoint_type": "post_execution",
+        "checkpoint_file": snapshot_path.name,
+        "pre_checkpoint_file": pre_checkpoint.get("checkpoint_file"),
+        "recorded_at_utc": now_utc.isoformat(),
+        "exit_code": exit_code,
+        "completed_primaries": completed_primaries,
+        "skipped_primaries": skipped_primaries,
+        "git_before": git_before,
+        "git_after": git_after,
+        "git_changed": git_changed,
+    }
+    write_new_json_exclusive(snapshot_path, snapshot)
+    return snapshot
 
 
 def build_run_record(
@@ -263,126 +445,159 @@ def execute_single_run(
         attempt_label=attempt_label,
         raw_summary=raw,
         stdout_text=stdout_text,
-        env_overrides={
-            "ENABLE_STATE_MODEL_TEMPLATE": "1" if arm["enable_state_model_template"] else "0",
-            "ENABLE_CALL_SIGNATURE_GUARD": "1" if arm["enable_call_signature_guard"] else "0",
-        },
+        env_overrides=resolve_arm_ablation_env(arm),
     )
     harness_error = bool(raw.get("harness_error", False))
     return record, harness_error
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run M8.2 configuration-driven ablation.")
+    parser = argparse.ArgumentParser(description="Run controlled M8.2 ablation experiment.")
     parser.add_argument("--config", type=Path, default=Path("experiments/m8_2_ablation.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("results/m8_2_ablation/runs"))
     parser.add_argument("--arms", nargs="*", help="Optional subset of arm names to run.")
-    parser.add_argument("--seeds", nargs="*", type=int, help="Optional subset of seeds to run.")
-    parser.add_argument("--skip-existing", action="store_true", help="Skip runs whose output JSON already exists.")
-    parser.add_argument("--rerun-invalid", action="store_true", help="Re-run existing records marked invalid=True.")
-    parser.add_argument("--cooldown-s", type=float, default=15.0, help="Seconds to sleep between runs (4x on provider_error).")
+    parser.add_argument("--seeds", type=int, nargs="*", help="Optional subset of seeds to run.")
+    parser.add_argument("--cooldown-s", type=float, default=15.0, help="Cooldown between runs in seconds.")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip runs whose primary JSON already exists.")
     parser.add_argument("--interleave", action="store_true", help="Interleave arms per seed (seed-major order).")
     parser.add_argument("--dry-run", action="store_true", help="Print planned matrix and exit.")
+    parser.add_argument("--execute", action="store_true", help="Authorize live execution of planned benchmark runs.")
     args = parser.parse_args()
-    if not args.dry_run and not os.environ.get("ZAI_API_KEY", "").strip():
-        raise SystemExit("ZAI_API_KEY not set; aborting before any run")
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
     arms = [a for a in config["arms"] if not args.arms or a["name"] in args.arms]
+    validate_arm_specs(arms)
     seeds = list(dict.fromkeys(args.seeds)) if args.seeds else list(config["seeds"])
     retry_policy = config.get("retry_policy", {})
     retry_invalid_once = bool(retry_policy.get("retry_invalid_once", True))
     max_harness_errs = int(retry_policy.get("stop_after_consecutive_harness_errors", 2))
+    benchmarks = list(config["benchmarks"])
 
     if args.interleave:
-        plan = [(b, arm, seed) for b in config["benchmarks"] for seed in seeds for arm in arms]
+        plan = [(b, a, s) for b in benchmarks for s in seeds for a in arms]
     else:
-        plan = [(b, arm, seed) for b in config["benchmarks"] for arm in arms for seed in seeds]
-    if args.dry_run:
-        for b, arm, seed in plan:
-            print(
-                f"{arm['name']}-s{seed}-primary | benchmark={b} "
-                f"guidance={arm['enable_state_model_template']} guard={arm['enable_call_signature_guard']}"
-            )
+        plan = [(b, a, s) for b in benchmarks for a in arms for s in seeds]
+
+    if args.dry_run or not args.execute:
+        for b, a, s in plan:
+            print(f"DRY-RUN: {a['name']}-s{s} ({b})")
         print(f"Total planned primary runs: {len(plan)}")
+        if not args.dry_run and not args.execute:
+            print("Execution gated: pass --execute to authorize live benchmark runs.")
         return 0
 
     if not os.environ.get("ZAI_API_KEY", "").strip():
         print("Aborting: ZAI_API_KEY is unset or empty in this shell.", file=sys.stderr)
         return 2
 
+    pre_checkpoint = run_pre_execution_checkpoint(
+        out_dir=args.out_dir,
+        config_path=args.config,
+        experiment=config["experiment"],
+        model=config["model"],
+        arms=arms,
+        seeds=seeds,
+        plan=plan,
+        interleave=args.interleave,
+    )
+
     consecutive_harness_errors = 0
     first_seed_records: list[dict[str, Any]] = []
     parity_checked = False
-    for benchmark, arm, seed in plan:
-        primary_path = args.out_dir / f"{arm['name']}-s{seed}-primary.json"
-        if args.skip_existing and primary_path.exists():
-            existing = json.loads(primary_path.read_text(encoding="utf-8"))
-            retry_path = args.out_dir / f"{arm['name']}-s{seed}-retry1.json"
-            has_valid_retry = retry_path.exists() and not json.loads(retry_path.read_text(encoding="utf-8")).get("invalid", False)
-            if not args.rerun_invalid or not existing.get("invalid", False) or has_valid_retry:
-                print(f"[skip]    {primary_path.stem} already exists", file=sys.stderr)
+    completed_primaries = 0
+    skipped_primaries = 0
+    exit_code = 0
+    try:
+        for benchmark, arm, seed in plan:
+            primary_path = args.out_dir / f"{arm['name']}-s{seed}-primary.json"
+            if args.skip_existing and primary_path.exists():
+                skipped_primaries += 1
+                print(f"[skip] {primary_path.name}", file=sys.stderr)
                 continue
-        record, harness_err = execute_single_run(
-            config=config,
-            benchmark=benchmark,
-            arm=arm,
-            seed=seed,
-            attempt_label="primary",
-        )
-        atomic_write_json(args.out_dir / f"{record['run_id']}.json", record)
-        if not parity_checked and seed == seeds[0]:
-            first_seed_records.append(record)
-            if len(first_seed_records) == len(arms):
+
+            if not parity_checked and seed != seeds[0] and len(first_seed_records) == len(arms):
                 verify_triplet_config_parity(first_seed_records, arms)
                 parity_checked = True
-        print(
-            f"[primary] {record['run_id']}: outcome={record['outcome']} "
-            f"oracle={record['oracle_passed']} invalid={record['invalid']} "
-            f"elapsed={record['elapsed_s']:.1f}s",
-            file=sys.stderr,
-        )
 
-        if record.get("outcome") == "INVALID_ENV":
-            print("Aborting immediately: INVALID_ENV encountered.", file=sys.stderr)
-            return 2
-        if harness_err:
-            consecutive_harness_errors += 1
-            if consecutive_harness_errors >= max_harness_errs:
-                print(
-                    f"Aborting: {consecutive_harness_errors} consecutive harness errors.",
-                    file=sys.stderr,
-                )
-                return 2
-        else:
-            consecutive_harness_errors = 0
-        if args.cooldown_s > 0:
-            time.sleep(args.cooldown_s * (4.0 if record.get("provider_error") else 1.0))
-
-        if record["invalid"] and retry_invalid_once:
-            wait_s = args.cooldown_s * (4.0 if record.get("provider_error") else 1.0)
-            if wait_s > 0:
-                time.sleep(wait_s)
-            retry_rec, retry_herr = execute_single_run(
+            record, harness_err = execute_single_run(
                 config=config,
                 benchmark=benchmark,
                 arm=arm,
                 seed=seed,
-                attempt_label="retry1",
+                attempt_label="primary",
             )
-            atomic_write_json(args.out_dir / f"{retry_rec['run_id']}.json", retry_rec)
+            atomic_write_json(args.out_dir / f"{record['run_id']}.json", record)
+            completed_primaries += 1
+            if not parity_checked and seed == seeds[0]:
+                first_seed_records.append(record)
+                if len(first_seed_records) == len(arms):
+                    verify_triplet_config_parity(first_seed_records, arms)
+                    parity_checked = True
             print(
-                f"[retry1]  {retry_rec['run_id']}: outcome={retry_rec['outcome']} "
-                f"oracle={retry_rec['oracle_passed']} invalid={retry_rec['invalid']} "
-                f"elapsed={retry_rec['elapsed_s']:.1f}s",
+                f"[primary] {record['run_id']}: outcome={record['outcome']} "
+                f"oracle={record['oracle_passed']} invalid={record['invalid']} "
+                f"elapsed={record['elapsed_s']:.1f}s",
                 file=sys.stderr,
             )
-            if retry_herr:
+
+            if record.get("outcome") == "INVALID_ENV":
+                print("Aborting immediately: INVALID_ENV encountered.", file=sys.stderr)
+                exit_code = 2
+                break
+            if harness_err:
                 consecutive_harness_errors += 1
                 if consecutive_harness_errors >= max_harness_errs:
-                    return 2
+                    print(f"Aborting: {consecutive_harness_errors} consecutive harness errors.", file=sys.stderr)
+                    exit_code = 2
+                    break
+            else:
+                consecutive_harness_errors = 0
 
-    return 0
+            if record["invalid"] and retry_invalid_once:
+                cooldown = args.cooldown_s * 4 if record.get("provider_error") else args.cooldown_s
+                if cooldown > 0:
+                    time.sleep(cooldown)
+                retry_rec, retry_harness_err = execute_single_run(
+                    config=config,
+                    benchmark=benchmark,
+                    arm=arm,
+                    seed=seed,
+                    attempt_label="retry1",
+                )
+                atomic_write_json(args.out_dir / f"{retry_rec['run_id']}.json", retry_rec)
+                print(
+                    f"[retry1] {retry_rec['run_id']}: outcome={retry_rec['outcome']} "
+                    f"oracle={retry_rec['oracle_passed']} invalid={retry_rec['invalid']} "
+                    f"elapsed={retry_rec['elapsed_s']:.1f}s",
+                    file=sys.stderr,
+                )
+                if retry_rec.get("outcome") == "INVALID_ENV":
+                    print("Aborting immediately: INVALID_ENV encountered on retry.", file=sys.stderr)
+                    exit_code = 2
+                    break
+                if retry_harness_err:
+                    consecutive_harness_errors += 1
+                    if consecutive_harness_errors >= max_harness_errs:
+                        print(f"Aborting: {consecutive_harness_errors} consecutive harness errors.", file=sys.stderr)
+                        exit_code = 2
+                        break
+            if args.cooldown_s > 0:
+                time.sleep(args.cooldown_s)
+    except KeyboardInterrupt:
+        exit_code = 130
+        raise
+    except BaseException:
+        exit_code = 1
+        raise
+    finally:
+        record_post_execution_snapshot(
+            out_dir=args.out_dir,
+            pre_checkpoint=pre_checkpoint,
+            exit_code=exit_code,
+            completed_primaries=completed_primaries,
+            skipped_primaries=skipped_primaries,
+        )
+    return exit_code
 
 
 if __name__ == "__main__":

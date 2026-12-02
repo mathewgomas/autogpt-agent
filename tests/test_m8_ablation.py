@@ -8,9 +8,14 @@ import pytest
 from tools.analyze_m8_ablation import analyze_directory, format_table, select_effective_seed_runs
 from tools.run_m8_ablation import (
     build_run_record,
+    capture_ambient_env,
     extract_effective_config,
     extract_turn_metrics,
+    record_post_execution_snapshot,
+    resolve_arm_ablation_env,
+    run_pre_execution_checkpoint,
     verify_triplet_config_parity,
+    write_new_json_exclusive,
 )
 
 
@@ -433,6 +438,18 @@ def test_main_runs_config_parity_for_first_seed_in_all_execution_modes(
     monkeypatch.setattr(runner, "execute_single_run", fake_execute_single_run)
     monkeypatch.setattr(runner, "verify_triplet_config_parity", fake_verify)
     monkeypatch.setattr(
+        runner,
+        "capture_git_state",
+        lambda repo_dir=None: {
+            "available": True,
+            "head_commit": "abc111",
+            "branch": "milestone-v4",
+            "dirty": False,
+            "dirty_files": [],
+            "diff_sha256": "0" * 64,
+        },
+    )
+    monkeypatch.setattr(
         sys,
         "argv",
         [
@@ -443,6 +460,7 @@ def test_main_runs_config_parity_for_first_seed_in_all_execution_modes(
             str(out_dir),
             "--cooldown-s",
             "0",
+            "--execute",
             *(["--interleave"] if interleave else []),
         ],
     )
@@ -782,3 +800,270 @@ def test_verify_triplet_config_parity_catches_nested_non_ablation_drift():
         )
     with pytest.raises(RuntimeError, match="Non-ablation config drift"):
         verify_triplet_config_parity(recs, arms)
+
+
+def test_resolve_arm_ablation_env_requires_explicit_booleans():
+    """Arm ablation flags must be explicitly present as bools, never defaulted or coerced."""
+    assert resolve_arm_ablation_env(
+        {"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True}
+    ) == {
+        "ENABLE_STATE_MODEL_TEMPLATE": "1",
+        "ENABLE_CALL_SIGNATURE_GUARD": "1",
+    }
+
+    with pytest.raises(ValueError, match="missing required explicit boolean flag"):
+        resolve_arm_ablation_env({"name": "partial", "enable_state_model_template": False})
+
+    with pytest.raises(ValueError, match="must be an explicit bool"):
+        resolve_arm_ablation_env(
+            {"name": "string_flag", "enable_state_model_template": "0", "enable_call_signature_guard": False}
+        )
+
+
+def test_capture_ambient_env_records_values_and_unset(monkeypatch: pytest.MonkeyPatch):
+    """Ambient checkpoint helper captures tracked keys and marks absent/empty keys as 'unset'."""
+    monkeypatch.setenv("LLM_TIMEOUT", "180")
+    monkeypatch.setenv("ENABLE_CASE_FIX_TEMPLATE", "0")
+    monkeypatch.delenv("ENABLE_REPAIR_PLAN", raising=False)
+    monkeypatch.setenv("ENABLE_TRACE_PROMPT", "")
+    monkeypatch.setenv("BENCHMARK_MODEL", "glm-4.7-flash")
+
+    assert capture_ambient_env() == {
+        "LLM_TIMEOUT": "180",
+        "ENABLE_CASE_FIX_TEMPLATE": "0",
+        "ENABLE_REPAIR_PLAN": "unset",
+        "ENABLE_TRACE_PROMPT": "unset",
+        "BENCHMARK_MODEL": "glm-4.7-flash",
+    }
+
+
+def test_main_gates_execution_without_execute_flag_and_checks_key_once_with_execute(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """Without --execute, main() exits 0 without credentials; with --execute and no key, main() returns 2 cleanly."""
+    import tools.run_m8_ablation as runner
+
+    config_path = tmp_path / "m8_2_ablation.json"
+    out_dir = tmp_path / "runs"
+    config_path.write_text(
+        json.dumps(
+            {
+                "experiment": "m8_2_ablation",
+                "model": "glm-4.7-flash",
+                "benchmarks": ["unlocalized_stateful"],
+                "seeds": [2],
+                "arms": [
+                    {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ZAI_API_KEY", raising=False)
+
+    called = False
+
+    def fake_execute(**kwargs):
+        nonlocal called
+        called = True
+        return {}, False
+
+    monkeypatch.setattr(runner, "execute_single_run", fake_execute)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_m8_ablation.py", "--config", str(config_path), "--out-dir", str(out_dir)],
+    )
+    assert runner.main() == 0
+    assert called is False
+    assert not out_dir.exists()
+    assert "Execution gated: pass --execute" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_m8_ablation.py", "--config", str(config_path), "--out-dir", str(out_dir), "--execute"],
+    )
+    assert runner.main() == 2
+    assert called is False
+    assert not out_dir.exists()
+    assert "ZAI_API_KEY is unset or empty" in capsys.readouterr().err
+
+
+def test_pre_and_post_execution_checkpoints_non_clobbering_and_git_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Checkpoints validate arm distinctiveness, never overwrite files, and detect tracked diff_sha256 drift."""
+    import tools.run_m8_ablation as runner
+
+    out_dir = tmp_path / "runs"
+
+    existing = out_dir / "checkpoint_existing.json"
+    write_new_json_exclusive(existing, {"v": 1})
+    with pytest.raises(FileExistsError):
+        write_new_json_exclusive(existing, {"v": 2})
+
+    dup_arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "control_dup", "enable_state_model_template": False, "enable_call_signature_guard": False},
+    ]
+    with pytest.raises(RuntimeError, match="duplicate treatment flags"):
+        run_pre_execution_checkpoint(
+            out_dir=out_dir,
+            config_path=tmp_path / "cfg.json",
+            experiment="m8_2_ablation",
+            model="glm-4.7-flash",
+            arms=dup_arms,
+            seeds=[2],
+            plan=[("unlocalized_stateful", dup_arms[0], 2)],
+            interleave=True,
+        )
+
+    valid_arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True},
+    ]
+    git_states = iter(
+        [
+            {
+                "available": True,
+                "head_commit": "abc111",
+                "branch": "milestone-v4",
+                "dirty": False,
+                "dirty_files": [],
+                "diff_sha256": "1" * 64,
+            },
+            {
+                "available": True,
+                "head_commit": "abc111",
+                "branch": "milestone-v4",
+                "dirty": True,
+                "dirty_files": [" M agent.py"],
+                "diff_sha256": "2" * 64,
+            },
+        ]
+    )
+    monkeypatch.setattr(runner, "capture_git_state", lambda repo_dir=None: next(git_states))
+
+    pre = run_pre_execution_checkpoint(
+        out_dir=out_dir,
+        config_path=tmp_path / "cfg.json",
+        experiment="m8_2_ablation",
+        model="glm-4.7-flash",
+        arms=valid_arms,
+        seeds=[2],
+        plan=[("unlocalized_stateful", a, 2) for a in valid_arms],
+        interleave=True,
+    )
+    assert (out_dir / pre["checkpoint_file"]).is_file()
+    assert set(pre["ambient_config"]) == {
+        "LLM_TIMEOUT",
+        "ENABLE_CASE_FIX_TEMPLATE",
+        "ENABLE_REPAIR_PLAN",
+        "ENABLE_TRACE_PROMPT",
+        "BENCHMARK_MODEL",
+    }
+
+    post = record_post_execution_snapshot(
+        out_dir=out_dir,
+        pre_checkpoint=pre,
+        exit_code=0,
+        completed_primaries=1,
+        skipped_primaries=1,
+    )
+    assert (out_dir / post["checkpoint_file"]).is_file()
+    assert post["pre_checkpoint_file"] == pre["checkpoint_file"]
+    assert post["git_changed"] is True
+    assert post["completed_primaries"] == 1
+    assert post["skipped_primaries"] == 1
+
+
+@pytest.mark.parametrize("abort_mode", ["retry_invalid_env", "parity_runtime_error"])
+def test_post_checkpoint_written_on_retry_abort_and_parity_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    abort_mode: str,
+):
+    """Post-execution checkpoint is always persisted even on retry abort or parity RuntimeError."""
+    import tools.run_m8_ablation as runner
+
+    config_path = tmp_path / "m8_2_ablation.json"
+    out_dir = tmp_path / "runs"
+    arms = [
+        {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+        {"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True},
+    ]
+    config_path.write_text(
+        json.dumps(
+            {
+                "experiment": "m8_2_ablation",
+                "model": "glm-4.7-flash",
+                "benchmarks": ["unlocalized_stateful"],
+                "seeds": [2],
+                "arms": arms,
+                "retry_policy": {"retry_invalid_once": True, "stop_after_consecutive_harness_errors": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        runner,
+        "capture_git_state",
+        lambda repo_dir=None: {
+            "available": True,
+            "head_commit": "abc111",
+            "branch": "milestone-v4",
+            "dirty": False,
+            "dirty_files": [],
+            "diff_sha256": "0" * 64,
+        },
+    )
+
+    def fake_execute_single_run(*, config, benchmark, arm, seed, attempt_label):
+        outcome = "INVALID_ENV" if (abort_mode == "retry_invalid_env" and attempt_label == "retry1") else "FAIL"
+        return (
+            {
+                "run_id": f"{arm['name']}-s{seed}-{attempt_label}",
+                "arm": arm["name"],
+                "seed": seed,
+                "outcome": outcome,
+                "oracle_passed": False,
+                "invalid": abort_mode == "retry_invalid_env",
+                "elapsed_s": 1.0,
+                "provider_error": False,
+                "effective_config": resolve_arm_ablation_env(arm),
+            },
+            False,
+        )
+
+    monkeypatch.setattr(runner, "execute_single_run", fake_execute_single_run)
+    if abort_mode == "parity_runtime_error":
+        monkeypatch.setattr(
+            runner,
+            "verify_triplet_config_parity",
+            lambda recs, expected: (_ for _ in ()).throw(RuntimeError("drift")),
+        )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_m8_ablation.py", "--config", str(config_path), "--out-dir", str(out_dir), "--cooldown-s", "0", "--execute"],
+    )
+
+    if abort_mode == "parity_runtime_error":
+        with pytest.raises(RuntimeError, match="drift"):
+            runner.main()
+        expected_exit = 1
+    else:
+        assert runner.main() == 2
+        expected_exit = 2
+
+    post_files = sorted(out_dir.glob("checkpoint_post_execution_*.json"))
+    assert len(post_files) == 1
+    post_data = json.loads(post_files[0].read_text(encoding="utf-8"))
+    assert post_data["exit_code"] == expected_exit
