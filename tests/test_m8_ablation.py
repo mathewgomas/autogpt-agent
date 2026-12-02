@@ -1092,3 +1092,76 @@ def test_select_effective_seed_runs_ignores_orphaned_invalid_retry_after_valid_p
     }
     selected = select_effective_seed_runs([valid_primary, orphaned_invalid_retry])
     assert [r["run_id"] for r in selected] == ["guidance_only-s7-primary"]
+
+
+def test_provider_error_backoff_and_circuit_breaker_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Runner applies exponential backoff on PROVIDER_ERROR even when retry_invalid_once=False and aborts at threshold."""
+    import tools.run_m8_ablation as runner
+
+    cfg_path = tmp_path / "cfg_no_retry.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "experiment": "m8_2_ablation",
+                "model": "glm-4.7-flash",
+                "benchmarks": ["unlocalized_stateful"],
+                "seeds": [9, 10],
+                "arms": [
+                    {"name": "control", "enable_state_model_template": False, "enable_call_signature_guard": False},
+                    {"name": "combined", "enable_state_model_template": True, "enable_call_signature_guard": True},
+                ],
+                "retry_policy": {
+                    "retry_invalid_once": False,
+                    "stop_after_consecutive_harness_errors": 2,
+                    "stop_after_consecutive_provider_errors": 2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sleeps: list[float] = []
+    calls: list[str] = []
+
+    def fake_exec(*, config, benchmark, arm, seed, attempt_label):
+        run_id = f"{arm['name']}-s{seed}-{attempt_label}"
+        calls.append(run_id)
+        return (
+            {
+                "run_id": run_id,
+                "experiment": "m8_2_ablation",
+                "benchmark": benchmark,
+                "arm": arm["name"],
+                "seed": seed,
+                "attempt": attempt_label,
+                "outcome": "PROVIDER_ERROR",
+                "provider_error": "RateLimitError: 429",
+                "oracle_passed": False,
+                "invalid": True,
+                "elapsed_s": 10.0,
+            },
+            False,
+        )
+
+    monkeypatch.setenv("ZAI_API_KEY", "test-zai-key")
+    monkeypatch.setattr(runner, "execute_single_run", fake_exec)
+    monkeypatch.setattr(runner.time, "sleep", lambda s: sleeps.append(float(s)))
+
+    out_dir = tmp_path / "runs"
+    rc = runner.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--out-dir",
+            str(out_dir),
+            "--cooldown-s",
+            "10",
+            "--execute",
+        ]
+    )
+    assert rc == 3
+    assert calls == ["control-s9-primary", "control-s10-primary"]
+    assert sleeps == [20.0]

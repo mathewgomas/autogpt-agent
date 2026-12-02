@@ -203,7 +203,7 @@ def _format_arms_block(arms_dict: dict[str, Any]) -> list[str]:
 
 
 def format_table(summary: dict[str, Any]) -> str:
-    sections: list[str] = ["=== ALL SEEDS (UNION) ===", *_format_arms_block(summary["arms"])]
+    sections: list[str] = ["=== DIRECTORY SUMMARY (ALL INCLUDED SEEDS) ===", *_format_arms_block(summary["arms"])]
     for label, key in (
         ("=== COHORT 1: PILOT (SEEDS 1, 3, 5) ===", "pilot_1_3_5"),
         ("=== COHORT 2: FOLLOW-UP (SEEDS 2, 4, 6, 7, 8) ===", "followup_2_4_6_7_8"),

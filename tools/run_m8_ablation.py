@@ -458,18 +458,24 @@ def execute_single_run(
     return record, harness_error
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run controlled M8.2 ablation experiment.")
     parser.add_argument("--config", type=Path, default=Path("experiments/m8_2_ablation.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("results/m8_2_ablation/runs"))
     parser.add_argument("--arms", nargs="*", help="Optional subset of arm names to run.")
     parser.add_argument("--seeds", type=int, nargs="*", help="Optional subset of seeds to run.")
     parser.add_argument("--cooldown-s", type=float, default=15.0, help="Cooldown between runs in seconds.")
+    parser.add_argument(
+        "--max-consecutive-provider-errors",
+        type=int,
+        default=None,
+        help="Abort batch after N consecutive PROVIDER_ERROR runs (defaults to retry_policy or 3).",
+    )
     parser.add_argument("--skip-existing", action="store_true", help="Skip runs whose primary JSON already exists.")
     parser.add_argument("--interleave", action="store_true", help="Interleave arms per seed (seed-major order).")
     parser.add_argument("--dry-run", action="store_true", help="Print planned matrix and exit.")
     parser.add_argument("--execute", action="store_true", help="Authorize live execution of planned benchmark runs.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
     arms = [a for a in config["arms"] if not args.arms or a["name"] in args.arms]
@@ -478,6 +484,11 @@ def main() -> int:
     retry_policy = config.get("retry_policy", {})
     retry_invalid_once = bool(retry_policy.get("retry_invalid_once", True))
     max_harness_errs = int(retry_policy.get("stop_after_consecutive_harness_errors", 2))
+    max_provider_errs = int(
+        args.max_consecutive_provider_errors
+        if args.max_consecutive_provider_errors is not None
+        else retry_policy.get("stop_after_consecutive_provider_errors", 3)
+    )
     benchmarks = list(config["benchmarks"])
 
     if args.interleave:
@@ -513,6 +524,7 @@ def main() -> int:
     )
 
     consecutive_harness_errors = 0
+    consecutive_provider_errors = 0
     first_seed_records: list[dict[str, Any]] = []
     parity_checked = False
     completed_primaries = 0
@@ -564,8 +576,23 @@ def main() -> int:
             else:
                 consecutive_harness_errors = 0
 
+            latest_rec = record
+            if record.get("provider_error"):
+                consecutive_provider_errors += 1
+            else:
+                consecutive_provider_errors = 0
+
+            if max_provider_errs > 0 and consecutive_provider_errors >= max_provider_errs:
+                print(
+                    f"Aborting: {consecutive_provider_errors} consecutive provider errors.",
+                    file=sys.stderr,
+                )
+                exit_code = 3
+                break
+
             if record["invalid"] and retry_invalid_once:
-                cooldown = args.cooldown_s * 4 if record.get("provider_error") else args.cooldown_s
+                backoff_mult = min(2 ** consecutive_provider_errors, 8) if record.get("provider_error") else 1
+                cooldown = args.cooldown_s * backoff_mult
                 if cooldown > 0:
                     time.sleep(cooldown)
                 retry_rec, retry_harness_err = execute_single_run(
@@ -582,6 +609,7 @@ def main() -> int:
                     f"elapsed={retry_rec['elapsed_s']:.1f}s",
                     file=sys.stderr,
                 )
+                latest_rec = retry_rec
                 if retry_rec.get("outcome") == "INVALID_ENV":
                     print("Aborting immediately: INVALID_ENV encountered on retry.", file=sys.stderr)
                     exit_code = 2
@@ -592,8 +620,21 @@ def main() -> int:
                         print(f"Aborting: {consecutive_harness_errors} consecutive harness errors.", file=sys.stderr)
                         exit_code = 2
                         break
+                if retry_rec.get("provider_error"):
+                    consecutive_provider_errors += 1
+                else:
+                    consecutive_provider_errors = 0
+                if max_provider_errs > 0 and consecutive_provider_errors >= max_provider_errs:
+                    print(
+                        f"Aborting: {consecutive_provider_errors} consecutive provider errors.",
+                        file=sys.stderr,
+                    )
+                    exit_code = 3
+                    break
+
             if args.cooldown_s > 0:
-                time.sleep(args.cooldown_s)
+                backoff_mult = min(2 ** consecutive_provider_errors, 8) if latest_rec.get("provider_error") else 1
+                time.sleep(args.cooldown_s * backoff_mult)
     except KeyboardInterrupt:
         exit_code = 130
         raise
