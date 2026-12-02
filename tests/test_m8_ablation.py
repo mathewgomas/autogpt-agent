@@ -949,17 +949,22 @@ def test_pre_and_post_execution_checkpoints_non_clobbering_and_git_digest(
     )
     monkeypatch.setattr(runner, "capture_git_state", lambda repo_dir=None: next(git_states))
 
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text('{"retry_policy": {"retry_invalid_once": false}}\n', encoding="utf-8")
     pre = run_pre_execution_checkpoint(
         out_dir=out_dir,
-        config_path=tmp_path / "cfg.json",
+        config_path=cfg_file,
         experiment="m8_2_ablation",
         model="glm-4.7-flash",
         arms=valid_arms,
         seeds=[2],
         plan=[("unlocalized_stateful", a, 2) for a in valid_arms],
         interleave=True,
+        retry_policy={"retry_invalid_once": False},
     )
     assert (out_dir / pre["checkpoint_file"]).is_file()
+    assert pre["config_sha256"] is not None and len(pre["config_sha256"]) == 64
+    assert pre["retry_invalid_once"] is False
     assert set(pre["ambient_config"]) == {
         "LLM_TIMEOUT",
         "ENABLE_CASE_FIX_TEMPLATE",
@@ -1067,3 +1072,23 @@ def test_post_checkpoint_written_on_retry_abort_and_parity_exception(
     assert len(post_files) == 1
     post_data = json.loads(post_files[0].read_text(encoding="utf-8"))
     assert post_data["exit_code"] == expected_exit
+
+
+def test_select_effective_seed_runs_ignores_orphaned_invalid_retry_after_valid_primary():
+    """Valid primary is retained when an orphaned invalid retry exists for the same (arm, seed)."""
+    valid_primary = {
+        "run_id": "guidance_only-s7-primary",
+        "arm": "guidance_only",
+        "seed": 7,
+        "outcome": "PASS",
+        "invalid": False,
+    }
+    orphaned_invalid_retry = {
+        "run_id": "guidance_only-s7-retry1",
+        "arm": "guidance_only",
+        "seed": 7,
+        "outcome": "PROVIDER_ERROR",
+        "invalid": True,
+    }
+    selected = select_effective_seed_runs([valid_primary, orphaned_invalid_retry])
+    assert [r["run_id"] for r in selected] == ["guidance_only-s7-primary"]

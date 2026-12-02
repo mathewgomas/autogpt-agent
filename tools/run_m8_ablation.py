@@ -264,6 +264,7 @@ def run_pre_execution_checkpoint(
     seeds: list[int],
     plan: list[tuple[str, dict[str, Any], int]],
     interleave: bool,
+    retry_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate explicit arm treatment flags and persist a non-clobbering pre-run checkpoint."""
     resolved_arms = validate_arm_specs(arms)
@@ -271,6 +272,8 @@ def run_pre_execution_checkpoint(
     stamp = now_utc.strftime("%Y%m%dT%H%M%S%fZ")
     checkpoint_path = out_dir / f"checkpoint_pre_execution_{stamp}.json"
     git_before = capture_git_state(REPO_ROOT)
+    cfg_bytes = config_path.read_bytes() if config_path.exists() else b""
+    policy = dict(retry_policy or {})
     checkpoint = {
         "checkpoint_type": "pre_execution",
         "checkpoint_file": checkpoint_path.name,
@@ -278,7 +281,11 @@ def run_pre_execution_checkpoint(
         "experiment": experiment,
         "model": model,
         "config_path": str(config_path),
+        "config_sha256": hashlib.sha256(cfg_bytes).hexdigest() if cfg_bytes else None,
+        "out_dir": str(out_dir),
         "interleave": interleave,
+        "retry_policy": policy,
+        "retry_invalid_once": bool(policy.get("retry_invalid_once", True)),
         "ambient_config": capture_ambient_env(),
         "arms": resolved_arms,
         "seeds": list(seeds),
@@ -479,6 +486,9 @@ def main() -> int:
         plan = [(b, a, s) for b in benchmarks for a in arms for s in seeds]
 
     if args.dry_run or not args.execute:
+        cfg_sha = hashlib.sha256(args.config.read_bytes()).hexdigest()
+        print(f"Config: {args.config} (sha256={cfg_sha}, retry_invalid_once={retry_invalid_once})")
+        print(f"Out-dir: {args.out_dir} (interleave={args.interleave})")
         for b, a, s in plan:
             print(f"DRY-RUN: {a['name']}-s{s} ({b})")
         print(f"Total planned primary runs: {len(plan)}")
@@ -499,6 +509,7 @@ def main() -> int:
         seeds=seeds,
         plan=plan,
         interleave=args.interleave,
+        retry_policy=retry_policy,
     )
 
     consecutive_harness_errors = 0
