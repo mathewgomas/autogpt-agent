@@ -1,0 +1,81 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: autogpt-repair-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-autogpt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-autogpt_local}
+      POSTGRES_DB: ${POSTGRES_DB:-autogpt_repair}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./service/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-autogpt} -d ${POSTGRES_DB:-autogpt_repair}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: autogpt-repair-redis
+    ports:
+      - "127.0.0.1:16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+    container_name: autogpt-repair-api
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-autogpt}:${POSTGRES_PASSWORD:-autogpt_local}@postgres:5432/${POSTGRES_DB:-autogpt_repair}
+      REDIS_URL: redis://redis:6379/0
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+    container_name: autogpt-repair-worker
+    command: ["celery", "-A", "service.worker.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-autogpt}:${POSTGRES_PASSWORD:-autogpt_local}@postgres:5432/${POSTGRES_DB:-autogpt_repair}
+      REDIS_URL: redis://redis:6379/0
+      OLLAMA_BASE_URL: http://host.docker.internal:11434/v1
+      OPENAI_BASE_URL: http://host.docker.internal:11434/v1
+      OPENAI_API_KEY: ollama
+      REPAIR_MODEL: ${REPAIR_MODEL:-qwen2.5-coder:7b}
+      REPAIR_EXECUTE: ${REPAIR_EXECUTE:-0}
+      AUTO_OPEN_PR: ${AUTO_OPEN_PR:-0}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./results:/app/results
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:

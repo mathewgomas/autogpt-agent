@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+
+from tools.run_github_repair import RepairRunRecord
+
+
+def get_dsn() -> str:
+    dsn = os.environ.get("DATABASE_URL", "").strip()
+    if not dsn:
+        raise RuntimeError("DATABASE_URL is not configured")
+    return dsn
+
+
+def init_schema(dsn: str | None = None) -> None:
+    schema_sql = (Path(__file__).with_name("schema.sql")).read_text(encoding="utf-8")
+    with psycopg.connect(dsn or get_dsn(), autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(schema_sql)
+
+
+def enqueue_job(
+    *,
+    job_id: str,
+    repo_full_name: str,
+    head_sha: str,
+    trigger_event: str,
+    pr_number: int | None = None,
+    base_branch: str = "main",
+    workflow_run_id: int | None = None,
+    dsn: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Insert QUEUED repair job idempotently. Returns (row, created)."""
+    sql = """
+    INSERT INTO repair_jobs (
+        job_id, repo_full_name, pr_number, head_sha, base_branch,
+        workflow_run_id, trigger_event, status
+    )
+    VALUES (%s, %s, %s, %s, %s, %s, %s, 'QUEUED')
+    ON CONFLICT (repo_full_name, head_sha, workflow_run_id) DO NOTHING
+    RETURNING *;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                sql,
+                (job_id, repo_full_name, pr_number, head_sha, base_branch, workflow_run_id, trigger_event),
+            )
+            inserted = cur.fetchone()
+            if inserted:
+                return dict(inserted), True
+
+            cur.execute(
+                """
+                SELECT * FROM repair_jobs
+                WHERE repo_full_name = %s AND head_sha = %s
+                  AND workflow_run_id IS NOT DISTINCT FROM %s
+                LIMIT 1;
+                """,
+                (repo_full_name, head_sha, workflow_run_id),
+            )
+            existing = cur.fetchone()
+            return dict(existing or {}), False
+
+
+def mark_job_running(job_id: str, dsn: str | None = None) -> dict[str, Any]:
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE repair_jobs
+                SET status = 'RUNNING', started_at = NOW()
+                WHERE job_id = %s
+                RETURNING *;
+                """,
+                (job_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise KeyError(f"Unknown repair job: {job_id}")
+            return dict(row)
+
+
+def record_job_completion(
+    job_id: str,
+    record: RepairRunRecord,
+    *,
+    pr_url: str | None = None,
+    dsn: str | None = None,
+) -> None:
+    fr = record.failure_report or {}
+    telem = record.telemetry or {}
+    patch_text = ""
+    if record.patch_file and Path(record.patch_file).exists():
+        patch_text = Path(record.patch_file).read_text(encoding="utf-8", errors="replace")
+
+    with psycopg.connect(dsn or get_dsn(), autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE repair_jobs
+                SET status = %s,
+                    invalid = %s,
+                    config_sha256 = %s,
+                    diff_sha256 = %s,
+                    trajectory_hash = %s,
+                    failure_signature_hash = %s,
+                    pr_url = COALESCE(%s, pr_url),
+                    finished_at = NOW()
+                WHERE job_id = %s;
+                """,
+                (
+                    record.outcome,
+                    record.invalid,
+                    record.config_sha256,
+                    record.diff_sha256,
+                    record.trajectory_hash,
+                    fr.get("failure_signature_hash"),
+                    pr_url,
+                    job_id,
+                ),
+            )
+
+            cur.execute(
+                """
+                INSERT INTO repair_telemetry (
+                    job_id, runner, failing_files, failing_nodes, error_types,
+                    turn_count, first_provider_error_turn, llm_calls, attempts_total,
+                    prompt_tokens_total, completion_tokens_total, total_tokens,
+                    latency_ms_total, elapsed_s, provider_error, diagnostics_dir,
+                    verified_patch, raw_record
+                )
+                VALUES (
+                    %s, %s, %s::jsonb, %s::jsonb, %s::jsonb,
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb
+                )
+                ON CONFLICT (job_id) DO UPDATE SET
+                    turn_count = EXCLUDED.turn_count,
+                    llm_calls = EXCLUDED.llm_calls,
+                    total_tokens = EXCLUDED.total_tokens,
+                    latency_ms_total = EXCLUDED.latency_ms_total,
+                    elapsed_s = EXCLUDED.elapsed_s,
+                    provider_error = EXCLUDED.provider_error,
+                    verified_patch = EXCLUDED.verified_patch,
+                    raw_record = EXCLUDED.raw_record;
+                """,
+                (
+                    job_id,
+                    fr.get("runner"),
+                    json.dumps(fr.get("failing_files", [])),
+                    json.dumps(fr.get("failing_nodes", [])),
+                    json.dumps(fr.get("error_types", [])),
+                    int(telem.get("turn_count") or 0),
+                    telem.get("first_provider_error_turn"),
+                    int(telem.get("llm_calls") or 0),
+                    int(telem.get("attempts_total") or 0),
+                    int(telem.get("prompt_tokens_total") or 0),
+                    int(telem.get("completion_tokens_total") or 0),
+                    int(telem.get("total_tokens") or 0),
+                    int(telem.get("latency_ms_total") or 0),
+                    float(record.elapsed_s),
+                    telem.get("provider_error"),
+                    (record.artifacts or {}).get("diagnostics_dir"),
+                    patch_text,
+                    json.dumps(asdict(record)),
+                ),
+            )
+
+            if record.outcome == "PASS" and record.diff_sha256 and fr.get("failure_signature_hash"):
+                cur.execute(
+                    """
+                    INSERT INTO repair_memory (
+                        failure_signature_hash, repo_full_name, runner,
+                        error_types, diff_sha256, verified_patch, job_id
+                    )
+                    VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s);
+                    """,
+                    (
+                        fr["failure_signature_hash"],
+                        record.repo,
+                        fr.get("runner") or "unknown",
+                        json.dumps(fr.get("error_types", [])),
+                        record.diff_sha256,
+                        patch_text,
+                        job_id,
+                    ),
+                )
+
+
+def get_job_with_telemetry(job_id: str, dsn: str | None = None) -> dict[str, Any] | None:
+    """Fetch a repair_jobs row joined with its repair_telemetry record if available."""
+    sql = """
+    SELECT
+        j.job_id,
+        j.repo_full_name,
+        j.pr_number,
+        j.head_sha,
+        j.base_branch,
+        j.workflow_run_id,
+        j.trigger_event,
+        j.status,
+        j.invalid,
+        j.config_sha256,
+        j.diff_sha256,
+        j.trajectory_hash,
+        j.failure_signature_hash,
+        j.pr_url,
+        j.created_at,
+        j.started_at,
+        j.finished_at,
+        t.runner,
+        t.failing_files,
+        t.failing_nodes,
+        t.error_types,
+        t.turn_count,
+        t.first_provider_error_turn,
+        t.llm_calls,
+        t.attempts_total,
+        t.prompt_tokens_total,
+        t.completion_tokens_total,
+        t.total_tokens,
+        t.latency_ms_total,
+        t.elapsed_s,
+        t.provider_error,
+        t.diagnostics_dir,
+        t.verified_patch
+    FROM repair_jobs j
+    LEFT JOIN repair_telemetry t ON t.job_id = j.job_id
+    WHERE j.job_id = %s
+    LIMIT 1;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, (job_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def mark_job_invalid_env(job_id: str, reason: str, dsn: str | None = None) -> None:
+    """Transition a RUNNING job to INVALID_ENV when workspace setup or checkout fails."""
+    with psycopg.connect(dsn or get_dsn(), autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE repair_jobs
+                SET status = 'INVALID_ENV',
+                    invalid = TRUE,
+                    finished_at = NOW()
+                WHERE job_id = %s;
+                """,
+                (job_id,),
+            )
+            cur.execute(
+                """
+                INSERT INTO repair_telemetry (job_id, provider_error, raw_record)
+                VALUES (%s, %s, %s::jsonb)
+                ON CONFLICT (job_id) DO UPDATE SET
+                    provider_error = EXCLUDED.provider_error,
+                    raw_record = EXCLUDED.raw_record;
+                """,
+                (job_id, reason[:2000], json.dumps({"outcome": "INVALID_ENV", "invalid": True, "reason": reason[:2000]})),
+            )
