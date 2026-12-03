@@ -157,3 +157,26 @@
 **Decisions:**
 - **Quarantine `PROVIDER_ERROR` from task `FAIL`:** Transient API rate limits/auth failures are classified as `PROVIDER_ERROR` and excluded from `valid_runs` in `benchmarks/report.py`, keeping pass-rate metrics pure.
 - **Maintain `qwen2.5-coder:3b` as the local regression/discrimination model and `glm-4.7-flash` as the frontier ceiling check:** `glm-4.7-flash` saturated all four benchmarks at `100.0%` (including `stateful` in ~13s/episode), proving the agent scaffold imposes zero ceiling on capable models while `3b` retains discriminating headroom (`9.2%–71.1%`) for local prompt/tool ablations.
+
+## 2026-12-02 — Pause M8.2 Cohort 3 Expansion (Defer Seeds 10–12) Due to Provider-Window Instability
+
+**Status:** Accepted (`runs/`, `runs_rerun_provider_cells/`, and `runs_cohort3/` isolated; `retry_invalid_once=False`)
+
+**Context:** Following runner provenance hardening (`da8c384c`, `51a3f0eb`, `8e96d8a0`), an isolated no-retry rerun of Seed 6 (`results/m8_2_ablation/runs_rerun_provider_cells/`, `config_no_retry.json` `sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`) returned `4/4` `PROVIDER_ERROR` (`HTTP 429 RateLimitError`), and Batch 1 of Cohort 3 on fresh interleaved Seed 9 (`results/m8_2_ablation/runs_cohort3/`) returned `3/4` `PROVIDER_ERROR` (`HTTP 429 RateLimitError`).
+
+**Decisions:**
+- **Halt Cohort 3 after Seed 9 and intentionally defer Seeds 10–12:** Enforces the pre-registered stop rule (`>= 3/4` arms returning `PROVIDER_ERROR`). Deferral is attributed strictly to upstream Z.AI `glm-4.7-flash` `HTTP 429` overload instability, not poor treatment performance.
+- **Preserve strict directory isolation and dual reporting views:** Keep `runs/`, `runs_rerun_provider_cells/`, and `runs_cohort3/` segregated without pooling or silent substitution, and report Primary-Only (`*-primary.json`) separately from Effective-Seed (`select_effective_seed_runs()`) outcomes.
+- **Re-entry gate:** Resume Seeds 10–12 only after verifying a healthy provider window, using `config_no_retry.json` (`sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`) in `--interleave` mode.
+
+## 2026-12-02 — Separate Provider Failures from Repair Outcomes & Gate Expansion on Z.AI Quota Investigation
+
+**Status:** Accepted (`da8c384c`, `23be0645`, `5f934d4b`; `23/23` unit tests passing)
+
+**Context:** Across `36` controlled primaries (`Cohort 2 [2,4,6,7,8]` and `Cohort 3 [9–12]`) plus the isolated Seed 6 rerun, Z.AI `glm-4.7-flash` exhibited frequent `HTTP 429 RateLimitError` and `APITimeoutError` failures—including `4/4` arm failures on Seeds 6 and 11, an oracle-passing edit on `guidance_only-s9-primary` aborted by `HTTP 429` (`430.4s`), and a flat `15s` inter-run sleep when `retry_invalid_once=False`.
+
+**Decisions:**
+- **Analyze provider-side failures separately from repair outcomes:** As of commits `da8c384c` and `5f934d4b`, `PASS`, `FAIL`, `PROVIDER_ERROR`, and `TIMEOUT` are treated as distinct outcome classes. Provider failures are preserved rather than normalized away into `FAIL`, and execution-invalid runs (`invalid=True`) are excluded from `oracle_passes` in `tools/analyze_m8_ablation.py`.
+- **Keep raw counts primary and treat exclusions strictly as sensitivity analyses:** Primary reports always include raw `N=9` counts (`combined 4/9`, `guidance_only 2/9`, `validator_only 0/9`, `control 0/9`) alongside execution-invalid counts, because provider failure rates vary across arms. Sensitivity analyses may report provider-excluded denominators and symmetric all-arm exclusions (`Seeds 6 and 11`), while reporting `guidance_only-s9-primary` (`oracle_passed=True`, `outcome=PROVIDER_ERROR`) strictly as a non-`PASS` sensitivity note.
+- **Enforce runner backoff and consecutive provider-error circuit breaker (`5f934d4b`):** Apply exponential cooldown backoff on `PROVIDER_ERROR` even when `retry_invalid_once=False` and abort the batch with `exit_code=3` after `N` consecutive `PROVIDER_ERROR` runs (default `3`).
+- **Gate further benchmark collection on provider diagnostics:** Halt additional seed spending until Z.AI rate-limit behavior, concurrent request limits, RPM ceilings, timeout policies, and time-of-day availability for `glm-4.7-flash` are verified.

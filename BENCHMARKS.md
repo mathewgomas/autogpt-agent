@@ -33,8 +33,19 @@
   - [Attribution Caveat (`ENABLE_REPAIR_PLAN` vs. Numeric Diagnosis)](#attribution-caveat-enablerepairplan-vs-numeric-diagnosis)
   - [M8 State-Model Hint Experiment (`unlocalized_stateful`, `glm-4.7-flash`, Seeds 1 / 3 / 5)](#m8-state-model-hint-experiment-unlocalizedstateful-glm-47-flash-seeds-1--3--5)
     - [M8.2 State-Model Guard Validation (`glm-4.7-flash`, `unlocalized_stateful`)](#m82-state-model-guard-validation-glm-47-flash-unlocalizedstateful)
+  - [M8.2 Ablation Study (`glm-4.7-flash` on `unlocalized_stateful`)](#m82-ablation-study-glm-47-flash-on-unlocalizedstateful)
+    - [Provenance & Outcome Class Definitions](#provenance--outcome-class-definitions)
+    - [Cohort 2 Controlled Set (`results/m8_2_ablation/runs/`, Seeds `2, 4, 6, 7, 8`)](#cohort-2-controlled-set-resultsm82ablationruns-seeds-2-4-6-7-8)
+    - [Isolated Seed 6 Rerun Batch (`results/m8_2_ablation/runs_rerun_provider_cells/`)](#isolated-seed-6-rerun-batch-resultsm82ablationrunsrerunprovidercells)
+    - [Cohort 3 Set (`results/m8_2_ablation/runs_cohort3/`, Seeds `9, 10, 11, 12` — `16` Primaries, Mostly Provider Noise)](#cohort-3-set-resultsm82ablationrunscohort3-seeds-9-10-11-12--16-primaries-mostly-provider-noise)
+    - [Pooled Controlled Summary (`Cohort 2 [2,4,6,7,8]` + `Cohort 3 [9,10,11,12]`, `N=9` Seeds, Pilot Excluded)](#pooled-controlled-summary-cohort-2-24678--cohort-3-9101112-n9-seeds-pilot-excluded)
+    - [Evidentiary Synthesis & Statistical Power](#evidentiary-synthesis--statistical-power)
 
 ---
+
+
+
+
 
 
 
@@ -518,3 +529,60 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 - Preserves `updated_at` as the storage activity/persistence timestamp (`if now is not None: record.updated_at = float(now)` in `BucketStore.save()`) and uses the strict TTL boundary (`(now - rec.updated_at) > self.idle_ttl`) without drifting into `last_ts`-based eviction.
 - Enforces `last_ts` as a monotonic refill cursor (`max(float(now), rec.last_ts)`) advanced before insufficient-balance rejection, with clamped elapsed time (`max(0.0, now - rec.last_ts)`), capacity capping, and `save(tenant_id, rec, now=None)` on denied requests.
 - Adding explicit state-model guardrails prevented the recurring `last_ts` cursor reinterpretation error observed in earlier M8 trajectories and yielded repeatable oracle-matching repairs across all validation seeds.
+
+### M8.2 Ablation Study (`glm-4.7-flash` on `unlocalized_stateful`)
+
+**Status:** Execution paused pending Z.AI quota/concurrency investigation (`9` controlled seeds collected across Cohort 2 [`2,4,6,7,8`] and Cohort 3 [`9–12`]; `36` primaries total, `26` execution-invalid)  
+**Harness & Analyzer Commits:** `da8c384c` (outcome/provider-error preservation & recursive config parity) · `51a3f0eb` (`--execute` gate & non-clobbering provenance checkpoints) · `8e96d8a0` (`config_sha256` & `retry_policy` checkpoint provenance + orphaned-retry test) · `23be0645` (exclude invalid runs from `oracle_passes`) · `5f934d4b` (`main(argv)`, provider-error exponential backoff without retry, and consecutive provider-error circuit breaker `exit_code=3`; `23/23` unit tests passing)  
+**Ambient Environment:** `LLM_TIMEOUT=180`, `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, wall-clock cap `timeout_s=600`
+
+#### Provenance & Outcome Class Definitions
+- **Pilot (`seeds = [1, 3, 5]`):** Hint on/off, validator uncontrolled (`ENABLE_CALL_SIGNATURE_GUARD` was unrecorded in pilot `run.json` and defaulted to `"1"` in `agent.py`). Excluded from controlled multi-arm comparisons.
+- **`PASS` / `FAIL` (Completed Benchmark Outcomes, `invalid=False`):** Agent reached terminal completion or explicit task-loop exit without upstream provider/transport failures. `FAIL` is reserved strictly for completed benchmark runs that did not pass the post-test oracle.
+- **`PROVIDER_ERROR` / `TIMEOUT` (Execution-Invalid Outcomes, `invalid=True`):** Upstream Z.AI API failures (`HTTP 429 RateLimitError`, `APITimeoutError`, `401 AuthenticationError`) or 600s wall-clock cap exhaustion. Preserved as distinct outcome classes rather than normalized away into `FAIL`.
+- **Outcome vs. `oracle_passed` Edge Case (`guidance_only-s9-primary`):** Across all `79` JSON run records in `runs/`, `runs_rerun_provider_cells/`, and `runs_cohort3/`, `runs_cohort3/guidance_only-s9-primary.json` (`elapsed=430.4s`) is the sole run with `oracle_passed=True` and `outcome != "PASS"` (`outcome=PROVIDER_ERROR`, `invalid=True` after hitting `HTTP 429` post-edit). It is documented as **repair evidence observed, execution outcome invalid**—excluded from strict `PASS` primary counts and reported separately in oracle-endpoint sensitivity notes.
+- **Reporting Views:**
+  - **Raw Primary-Only (`*-primary.json`, primary report):** Reports strictly first-attempt outcomes across all planned seeds (`N=5` Cohort 2; `N=4` Cohort 3; `N=9` pooled).
+  - **Effective-Seed (`select_effective_seed_runs()`):** Substitutes a valid `retry1` (`invalid=False`) when `primary` is `invalid=True` (Cohort 2 only; Cohort 3 ran with `retry_invalid_once=False`).
+  - **Provider-Excluded & Symmetric All-Arm Exclusion (sensitivity views):** Because provider failures differ across arms (longer trajectories draw more API calls and `429` exposure), excluding provider-failed cells conditions on a post-treatment variable and is reported strictly as sensitivity alongside raw counts. Seeds `6` and `11` (`4/4` arms provider-failed) are treated symmetrically as uninformative.
+
+#### Cohort 2 Controlled Set (`results/m8_2_ablation/runs/`, Seeds `2, 4, 6, 7, 8`)
+
+| Arm | Flags (`TEMPLATE`, `GUARD`) | Raw Primary-Only `PASS` | Effective-Seed `PASS` | Sensitivity: Excl. Seed 6 (`PASS / 4`) | Execution-Invalid Primaries (`5` runs) |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `control` | `0`, `0` | `0/5` | `0/5` | `0/4` | `4/5` (`s2, s4, s6, s7`; `s8` `FAIL`) |
+| `guidance_only` | `1`, `0` | `1/5` (`s7`) | `1/5` (`s7`) | `1/4` | `3/5` (`s2, s4, s6`; `s7` `PASS`, `s8` `FAIL`) |
+| `validator_only` | `0`, `1` | `0/5` | `0/5` | `0/4` | `4/5` (`s4, s6, s7, s8`; `s2` `FAIL`) |
+| `combined` | `1`, `1` | `3/5` (`s4, s7, s8`) | `4/5` (`s2-retry1, s4, s7, s8`) | `3/4` (Primary) · `4/4` (Effective) | `2/5` (`s2, s6`; `s4, s7, s8` `PASS`) |
+
+*Note: Under Effective-Seed rules, `combined-s2-retry1` (`PASS`) and `control-s7-retry1` (`FAIL`) replace their invalid primaries. Original 20 Cohort 2 primaries remain unmodified (`sha256sum` verified).*
+
+#### Isolated Seed 6 Rerun Batch (`results/m8_2_ablation/runs_rerun_provider_cells/`)
+- **Config & Checkpoints:** Archived `config_no_retry.json` (`sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`, `retry_invalid_once=False`, `interleave=True`); `checkpoint_pre_execution_20261202T061702030706Z.json` and `checkpoint_post_execution_20261202T065609749749Z.json` (`exit_code=0`, `git_changed=False`).
+- **Results & Disposition:** `control-s6`, `guidance_only-s6`, `validator_only-s6`, and `combined-s6` all ended in `PROVIDER_ERROR` (`HTTP 429 RateLimitError`, `invalid=True`; `0/4` completed). No arm completed Seed 6 in three draws; first `429` onset varied widely across turns `2, 3, 10, 10` over normal `13–19` turn trajectories, indicating the available evidence is more consistent with **provider-window instability** than with a seed-specific trajectory property (though a seed-specific effect cannot be ruled out). Marked execution-invalid (`uninformative`).
+- **Token & Latency Forensics (`results/m8_2_ablation/cohort3_and_seed6_forensics.json`, 20 hash-linked runs):** `PROVIDER_ERROR` runs averaged **fewer calls** (`11.3` vs. `11.5`) and **20% fewer total tokens** (`51,868` vs. `64,852`) than `PASS` runs, yet exhibited **2.2× higher LLM latency** (`509.3s` vs. `229.3s`) and **5× slower per-1k-token latency** (`18.06s/1k tok` vs. `3.58s/1k tok`), with `HTTP 429` striking on Turns `1–3` in `8/14` runs—confirming upstream provider congestion/throttling rather than trajectory token bloat.
+
+#### Cohort 3 Set (`results/m8_2_ablation/runs_cohort3/`, Seeds `9, 10, 11, 12` — `16` Primaries, Mostly Provider Noise)
+- **Config & Checkpoints:** Archived `config_no_retry.json` (`sha256=a82eef74dbb3822d179637a59634ea1db5fed1c87ff80d5f9333b851b15c9e8e`, `retry_invalid_once=False`, `interleave=True`); Batch 1 (`s9`, `checkpoint_post_execution_20261202T081044594943Z.json`) and Batch 2 (`s10–s12`, `checkpoint_post_execution_20261202T101955083343Z.json`) both exited `0` with `git_changed=False`. Analyzer summary saved to `results/m8_2_ablation/cohort3_summary.json`.
+- **Outcome Breakdown (`16` primaries: `10` `PROVIDER_ERROR`, `3` plain `TIMEOUT`, `3` completed runs):**
+  - `control`: `0/4` `PASS` (`s12` `FAIL` [513.0s, 2/4 tests]; `s9, s10, s11` `PROVIDER_ERROR` [429])
+  - `guidance_only`: `1/4` strict `PASS` (`s12` `PASS` [285.9s]; `s9` `PROVIDER_ERROR` [429, `oracle_passed=True` before loop abort, kept `invalid=True` — `2/4` under oracle-endpoint sensitivity]; `s10` plain `TIMEOUT` [600.6s]; `s11` `PROVIDER_ERROR` [429])
+  - `validator_only`: `0/4` `PASS` (`s10` plain `TIMEOUT` [600.5s]; `s9, s11, s12` `PROVIDER_ERROR` [429])
+  - `combined`: `1/4` `PASS` (`s9` `PASS` [213.2s]; `s10, s11` `PROVIDER_ERROR` [429]; `s12` plain `TIMEOUT` [600.5s])
+- **Disposition:** Seed 11 failed across all four arms (`4/4` `PROVIDER_ERROR`) and is treated symmetrically with Seed 6 as uninformative.
+
+#### Pooled Controlled Summary (`Cohort 2 [2,4,6,7,8]` + `Cohort 3 [9,10,11,12]`, `N=9` Seeds, Pilot Excluded)
+
+| Arm | Raw Primary `PASS` (`N=9`) | Sensitivity: Recorded `PROVIDER_ERROR` Excl. | Sensitivity: Excl. Uninformative Seeds `6 & 11` (`N=7`) | Execution-Invalid Primaries (`N=9`) |
+| :--- | ---: | ---: | ---: | :--- |
+| `control` | `0/9` | `0/6` | `0/7` | `7/9` (`3` recorded `PROVIDER_ERROR`, `4` `TIMEOUT`; `2` `FAIL`) |
+| `guidance_only` | `2/9` (`s7, s12`) | `2/7` | `2/7` | `6/9` (`2` recorded `PROVIDER_ERROR` [incl. `s9` `oracle=True`], `4` `TIMEOUT`; `1` `FAIL`) |
+| `validator_only` | `0/9` | `0/6` | `0/7` | `8/9` (`3` recorded `PROVIDER_ERROR`, `5` `TIMEOUT`; `1` `FAIL`) |
+| `combined` | `4/9` (`s4, s7, s8, s9`) | `4/7` | `4/7` | `5/9` (`2` recorded `PROVIDER_ERROR`, `3` `TIMEOUT`; `0` `FAIL`) |
+
+*Note on Cohort 2 legacy labels: In pre-`da8c384c` Cohort 2 records (`runs/`), Seed 6 cells were logged as `outcome=TIMEOUT` before the isolated Seed 6 rerun confirmed `4/4` `HTTP 429` (`PROVIDER_ERROR`). Under the symmetric all-arm exclusion rule (`Seeds 6 & 11` excluded), `combined` is `4/7` vs. `control` `0/7`.*
+
+#### Evidentiary Synthesis & Statistical Power
+- **Directional signal, not conclusive:** Comparing `combined` (`4/9`) vs. `control` (`0/9`) yields two-sided Fisher exact $p pprox 0.082$ (one-sided $p pprox 0.041$), and `4/7` vs. `0/7` excluding uninformative Seeds 6 and 11 yields two-sided Fisher $p pprox 0.070$ (one-sided $p pprox 0.035$). Comparing `combined` (`4/9`) vs. `guidance_only` (`2/9`) yields two-sided Fisher $p pprox 0.62$ (no statistical separation at `N=9`).
+- **Direct Endpoint Probe (`2026-12-03T05:08:25Z`, `https://api.z.ai/api/paas/v4/chat/completions`):** An isolated single-request `max_tokens=16` probe immediately returned `HTTP 429` (`8.29s`) with `{"code": "1305", "message": "The service may be temporarily overloaded, please try again later"}` and no `X-RateLimit-*` or `Retry-After` headers—confirming upstream `glm-4.7-flash` capacity saturation rather than client-side RPM or context exhaustion.
+- **Next prerequisite:** Keep M8.2 cloud execution paused until `api.z.ai` passes a 3-call pre-flight probe (`200 OK`, `<5s` latency, zero `code: 1305` responses) or evaluate on an alternative model/endpoint.
