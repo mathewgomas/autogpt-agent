@@ -67,6 +67,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -583,4 +584,5 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 
 #### Evidentiary Synthesis & Statistical Power
 - **Directional signal, not conclusive:** Comparing `combined` (`4/9`) vs. `control` (`0/9`) yields two-sided Fisher exact $p pprox 0.082$ (one-sided $p pprox 0.041$), and `4/7` vs. `0/7` excluding uninformative Seeds 6 and 11 yields two-sided Fisher $p pprox 0.070$ (one-sided $p pprox 0.035$). Comparing `combined` (`4/9`) vs. `guidance_only` (`2/9`) yields two-sided Fisher $p pprox 0.62$ (no statistical separation at `N=9`).
-- **Next prerequisite:** Do not spend additional API credits on new seeds until Z.AI `glm-4.7-flash` quota, concurrency limits, RPM ceilings, and time-of-day availability are investigated.
+- **Direct Endpoint Probe (`2026-12-03T05:08:25Z`, `https://api.z.ai/api/paas/v4/chat/completions`):** An isolated single-request `max_tokens=16` probe immediately returned `HTTP 429` (`8.29s`) with `{"code": "1305", "message": "The service may be temporarily overloaded, please try again later"}` and no `X-RateLimit-*` or `Retry-After` headers—confirming upstream `glm-4.7-flash` capacity saturation rather than client-side RPM or context exhaustion.
+- **Next prerequisite:** Keep M8.2 cloud execution paused until `api.z.ai` passes a 3-call pre-flight probe (`200 OK`, `<5s` latency, zero `code: 1305` responses) or evaluate on an alternative model/endpoint.
