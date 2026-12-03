@@ -54,3 +54,30 @@ CREATE TABLE IF NOT EXISTS repair_memory (
 
 CREATE INDEX IF NOT EXISTS idx_repair_jobs_status ON repair_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_repair_memory_sig ON repair_memory(failure_signature_hash);
+
+CREATE TABLE IF NOT EXISTS repair_attempts (
+    id BIGSERIAL PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES repair_jobs(job_id) ON DELETE CASCADE,
+    attempt_number INTEGER NOT NULL DEFAULT 1,
+    model TEXT NOT NULL,
+    provider TEXT,
+    outcome TEXT NOT NULL,
+    invalid BOOLEAN NOT NULL DEFAULT FALSE,
+    config_sha256 TEXT,
+    diff_sha256 TEXT,
+    trajectory_hash TEXT,
+    elapsed_s DOUBLE PRECISION NOT NULL DEFAULT 0,
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS repair_artifacts (
+    job_id TEXT PRIMARY KEY REFERENCES repair_jobs(job_id) ON DELETE CASCADE,
+    verified_patch TEXT,
+    failure_report JSONB NOT NULL DEFAULT '{}'::jsonb,
+    agent_telemetry JSONB NOT NULL DEFAULT '{}'::jsonb,
+    raw_record JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_repair_attempts_job_id ON repair_attempts(job_id);

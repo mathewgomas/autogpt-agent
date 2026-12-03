@@ -88,10 +88,46 @@ def mark_job_running(job_id: str, dsn: str | None = None) -> dict[str, Any]:
             return dict(row)
 
 
+def mark_job_invalid_env(job_id: str, reason: str, dsn: str | None = None) -> None:
+    """Transition a RUNNING job to INVALID_ENV when workspace setup or checkout fails."""
+    with psycopg.connect(dsn or get_dsn(), autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE repair_jobs
+                SET status = 'INVALID_ENV',
+                    invalid = TRUE,
+                    finished_at = NOW()
+                WHERE job_id = %s;
+                """,
+                (job_id,),
+            )
+            cur.execute(
+                """
+                INSERT INTO repair_telemetry (job_id, provider_error, raw_record)
+                VALUES (%s, %s, %s::jsonb)
+                ON CONFLICT (job_id) DO UPDATE SET
+                    provider_error = EXCLUDED.provider_error,
+                    raw_record = EXCLUDED.raw_record;
+                """,
+                (job_id, reason[:2000], json.dumps({"outcome": "INVALID_ENV", "invalid": True, "reason": reason[:2000]})),
+            )
+
+
+def _read_optional_json(path: Path) -> dict[str, Any]:
+    if path.exists() and path.stat().st_size > 0:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
 def record_job_completion(
     job_id: str,
     record: RepairRunRecord,
     *,
+    model: str = "unknown",
     pr_url: str | None = None,
     dsn: str | None = None,
 ) -> None:
@@ -100,6 +136,11 @@ def record_job_completion(
     patch_text = ""
     if record.patch_file and Path(record.patch_file).exists():
         patch_text = Path(record.patch_file).read_text(encoding="utf-8", errors="replace")
+
+    diag_dir = Path((record.artifacts or {}).get("diagnostics_dir", ""))
+    failure_report_json = _read_optional_json(diag_dir / "failure_report.json") if diag_dir else fr
+    agent_telemetry_json = _read_optional_json(diag_dir / "agent_telemetry.json") if diag_dir else telem
+    raw_record_json = asdict(record)
 
     with psycopg.connect(dsn or get_dsn(), autocommit=True) as conn:
         with conn.cursor() as cur:
@@ -125,6 +166,54 @@ def record_job_completion(
                     fr.get("failure_signature_hash"),
                     pr_url,
                     job_id,
+                ),
+            )
+
+            cur.execute(
+                """
+                INSERT INTO repair_attempts (
+                    job_id, attempt_number, model, provider, outcome, invalid,
+                    config_sha256, diff_sha256, trajectory_hash, elapsed_s, started_at
+                )
+                VALUES (
+                    %s,
+                    COALESCE((SELECT MAX(attempt_number) + 1 FROM repair_attempts WHERE job_id = %s), 1),
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s
+                );
+                """,
+                (
+                    job_id,
+                    job_id,
+                    model,
+                    agent_telemetry_json.get("provider"),
+                    record.outcome,
+                    record.invalid,
+                    record.config_sha256,
+                    record.diff_sha256,
+                    record.trajectory_hash,
+                    float(record.elapsed_s),
+                    record.utc_started_at,
+                ),
+            )
+
+            cur.execute(
+                """
+                INSERT INTO repair_artifacts (
+                    job_id, verified_patch, failure_report, agent_telemetry, raw_record
+                )
+                VALUES (%s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
+                ON CONFLICT (job_id) DO UPDATE SET
+                    verified_patch = EXCLUDED.verified_patch,
+                    failure_report = EXCLUDED.failure_report,
+                    agent_telemetry = EXCLUDED.agent_telemetry,
+                    raw_record = EXCLUDED.raw_record;
+                """,
+                (
+                    job_id,
+                    patch_text,
+                    json.dumps(failure_report_json or fr),
+                    json.dumps(agent_telemetry_json or telem),
+                    json.dumps(raw_record_json),
                 ),
             )
 
@@ -169,7 +258,7 @@ def record_job_completion(
                     telem.get("provider_error"),
                     (record.artifacts or {}).get("diagnostics_dir"),
                     patch_text,
-                    json.dumps(asdict(record)),
+                    json.dumps(raw_record_json),
                 ),
             )
 
@@ -195,7 +284,7 @@ def record_job_completion(
 
 
 def get_job_with_telemetry(job_id: str, dsn: str | None = None) -> dict[str, Any] | None:
-    """Fetch a repair_jobs row joined with its repair_telemetry record if available."""
+    """Fetch a repair_jobs row joined with telemetry and persisted artifacts."""
     sql = """
     SELECT
         j.job_id,
@@ -230,9 +319,12 @@ def get_job_with_telemetry(job_id: str, dsn: str | None = None) -> dict[str, Any
         t.elapsed_s,
         t.provider_error,
         t.diagnostics_dir,
-        t.verified_patch
+        COALESCE(a.verified_patch, t.verified_patch) AS verified_patch,
+        a.failure_report,
+        a.agent_telemetry
     FROM repair_jobs j
     LEFT JOIN repair_telemetry t ON t.job_id = j.job_id
+    LEFT JOIN repair_artifacts a ON a.job_id = j.job_id
     WHERE j.job_id = %s
     LIMIT 1;
     """
@@ -241,29 +333,3 @@ def get_job_with_telemetry(job_id: str, dsn: str | None = None) -> dict[str, Any
             cur.execute(sql, (job_id,))
             row = cur.fetchone()
             return dict(row) if row else None
-
-
-def mark_job_invalid_env(job_id: str, reason: str, dsn: str | None = None) -> None:
-    """Transition a RUNNING job to INVALID_ENV when workspace setup or checkout fails."""
-    with psycopg.connect(dsn or get_dsn(), autocommit=True) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE repair_jobs
-                SET status = 'INVALID_ENV',
-                    invalid = TRUE,
-                    finished_at = NOW()
-                WHERE job_id = %s;
-                """,
-                (job_id,),
-            )
-            cur.execute(
-                """
-                INSERT INTO repair_telemetry (job_id, provider_error, raw_record)
-                VALUES (%s, %s, %s::jsonb)
-                ON CONFLICT (job_id) DO UPDATE SET
-                    provider_error = EXCLUDED.provider_error,
-                    raw_record = EXCLUDED.raw_record;
-                """,
-                (job_id, reason[:2000], json.dumps({"outcome": "INVALID_ENV", "invalid": True, "reason": reason[:2000]})),
-            )

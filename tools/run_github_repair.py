@@ -199,7 +199,13 @@ def clone_at_commit(repo: str, head_sha: str, workspace: Path, pr_number: int | 
         else:
             clone_url = f"https://github.com/{repo}.git"
 
-    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    sys_cfg = workspace.parent / "gitconfig_safe"
+    sys_cfg.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
+    git_env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_SYSTEM": str(sys_cfg),
+    }
     rc, out, _ = run_subprocess(["git", "clone", "--no-checkout", clone_url, str(workspace)], cwd=REPO_ROOT, env=git_env, timeout_s=180)
     if rc != 0:
         raise RuntimeError(f"git clone failed ({rc}): {out}")

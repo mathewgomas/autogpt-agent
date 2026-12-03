@@ -35,7 +35,7 @@ services:
     container_name: autogpt-repair-api
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-autogpt}:${POSTGRES_PASSWORD:-autogpt_local}@postgres:5432/${POSTGRES_DB:-autogpt_repair}
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://127.0.0.1:16379/0
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     ports:
@@ -52,18 +52,21 @@ services:
       retries: 5
 
   worker:
+    network_mode: host
     build:
       context: .
       dockerfile: Dockerfile.service
     container_name: autogpt-repair-worker
     command: ["celery", "-A", "service.worker.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-autogpt}:${POSTGRES_PASSWORD:-autogpt_local}@postgres:5432/${POSTGRES_DB:-autogpt_repair}
-      REDIS_URL: redis://redis:6379/0
-      OLLAMA_BASE_URL: http://host.docker.internal:11434/v1
-      OPENAI_BASE_URL: http://host.docker.internal:11434/v1
+      DATABASE_URL: postgresql://${POSTGRES_USER:-autogpt}:${POSTGRES_PASSWORD:-autogpt_local}@127.0.0.1:15432/${POSTGRES_DB:-autogpt_repair}
+      REDIS_URL: redis://127.0.0.1:16379/0
+      OLLAMA_HOST: http://127.0.0.1:11434
+      OLLAMA_BASE_URL: http://127.0.0.1:11434/v1
+      OPENAI_BASE_URL: http://127.0.0.1:11434/v1
       OPENAI_API_KEY: ollama
-      REPAIR_MODEL: ${REPAIR_MODEL:-qwen2.5-coder:7b}
+      REPAIR_MODEL: ${REPAIR_MODEL:-qwen2.5-coder:1.5b}
+      REPAIR_TIMEOUT_S: ${REPAIR_TIMEOUT_S:-180}
       REPAIR_EXECUTE: ${REPAIR_EXECUTE:-0}
       AUTO_OPEN_PR: ${AUTO_OPEN_PR:-0}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
@@ -71,6 +74,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./results:/app/results
+      - /tmp:/tmp
     depends_on:
       postgres:
         condition: service_healthy

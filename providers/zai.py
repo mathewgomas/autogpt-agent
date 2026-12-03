@@ -34,10 +34,15 @@ def resolve_provider_config(
             "endpoint": endpoint,
             "api_key": api_key,
         }
+    ollama_endpoint = (
+        os.getenv("OLLAMA_BASE_URL")
+        or os.getenv("OPENAI_BASE_URL")
+        or default_base_url
+    ).strip()
     return {
         "provider": "ollama",
         "model": resolved_model,
-        "endpoint": default_base_url,
+        "endpoint": ollama_endpoint,
         "api_key": default_api_key,
     }
 

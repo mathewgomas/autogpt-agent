@@ -13,7 +13,8 @@ from tools.run_github_repair import parse_args, run_github_repair
 def execute_repair_job(job_id: str) -> dict[str, Any]:
     job = mark_job_running(job_id)
 
-    model = os.environ.get("REPAIR_MODEL", "qwen2.5-coder:7b")
+    model = os.environ.get("REPAIR_MODEL", "qwen2.5-coder:1.5b")
+    timeout_s = os.environ.get("REPAIR_TIMEOUT_S", "180")
     execute_flag = os.environ.get("REPAIR_EXECUTE", "0") == "1"
     auto_open_pr = os.environ.get("AUTO_OPEN_PR", "0") == "1"
 
@@ -24,6 +25,8 @@ def execute_repair_job(job_id: str) -> dict[str, Any]:
         job["head_sha"],
         "--model",
         model,
+        "--timeout-s",
+        timeout_s,
     ]
     if job.get("pr_number") is not None:
         argv.extend(["--pr", str(job["pr_number"])])
@@ -49,5 +52,5 @@ def execute_repair_job(job_id: str) -> dict[str, Any]:
         except Exception as exc:
             record.telemetry["pr_creation_error"] = f"{type(exc).__name__}: {exc}"
 
-    record_job_completion(job_id, record, pr_url=pr_url)
+    record_job_completion(job_id, record, model=model, pr_url=pr_url)
     return {"job_id": job_id, "outcome": record.outcome, "invalid": record.invalid, "pr_url": pr_url}
