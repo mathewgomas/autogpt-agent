@@ -34,6 +34,7 @@ class RepairRequest:
     enable_state_model_template: bool = True
     enable_call_signature_guard: bool = True
     enable_repair_memory: bool = True
+    enable_state_graph: bool = False
     output_dir: str = "results/github_repair"
     keep_workspace: bool = False
     execute: bool = False

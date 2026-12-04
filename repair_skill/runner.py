@@ -22,6 +22,7 @@ from repair_skill.classify_failure import (
 )
 from repair_skill.contracts import FailureReport, RepairRequest, RepairResult
 from repair_skill.memory_lookup import lookup_repair_memory
+from repair_skill.state_graph import run_repair_state_graph
 from repair_skill.verify_patch import get_workspace_diff, verify_workspace_patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -191,6 +192,9 @@ def run_repair(request: RepairRequest) -> RepairResult:
         "enable_call_signature_guard": request.enable_call_signature_guard,
         "enable_repair_memory": request.enable_repair_memory,
     }
+    use_state_graph = bool(request.enable_state_graph or os.environ.get("ENABLE_REPAIR_STATE_GRAPH") == "1")
+    if use_state_graph:
+        run_config["enable_state_graph"] = True
     config_sha256 = compute_config_sha256(run_config)
 
     output_root = Path(request.output_dir).resolve()
@@ -244,60 +248,130 @@ def run_repair(request: RepairRequest) -> RepairResult:
                         report=failure_report,
                     )
 
-                task_prompt = build_single_line_task_prompt(
-                    request.repo, request.head_sha, failure_report, memory_hint=memory_hint
-                )
-                stdin_payload = f"{task_prompt}\n{workspace}\nn\n"
-                telem_path = diag_dir / "agent_telemetry.json"
+                sg_calls = 0
+                sg_prompt_tokens = 0
+                sg_completion_tokens = 0
+                sg_total_tokens = 0
+                sg_latency_ms = 0
+                sg_stage = "DISABLED"
+                sg_rejections: list[str] = []
+                sg_solved = False
 
-                agent_env = os.environ.copy()
-                agent_env["MODEL"] = request.model
-                agent_env["CODER_MODEL"] = request.model
-                agent_env["LLM_MODEL"] = request.model
-                agent_env["LLM_PROVIDER"] = resolved_provider
-                agent_env["SEED"] = str(request.seed)
-                agent_env["ENABLE_REPO_GRAPH"] = "1" if request.enable_repo_graph else "0"
-                agent_env["ENABLE_STATE_MODEL_TEMPLATE"] = "1" if request.enable_state_model_template else "0"
-                agent_env["ENABLE_CALL_SIGNATURE_GUARD"] = "1" if request.enable_call_signature_guard else "0"
-                agent_env["AGENT_TELEMETRY_PATH"] = str(telem_path)
-
-                agent_rc, agent_out, agent_elapsed = run_subprocess(
-                    [sys.executable, str(REPO_ROOT / "agent.py")],
-                    cwd=REPO_ROOT,
-                    env=agent_env,
-                    stdin_text=stdin_payload,
-                    timeout_s=request.timeout_s,
-                )
-                agent_stdout_path = diag_dir / "agent.stdout.txt"
-                agent_stdout_path.write_text(agent_out, encoding="utf-8")
-
-                diff_text = get_workspace_diff(workspace)
-                telemetry, trajectory_hash = parse_agent_forensics(agent_out, telem_path, diff_text)
-                telemetry["agent_exit_code"] = agent_rc
-                telemetry["repair_memory_hits"] = len(memory_matches)
-                telemetry["agent_elapsed_s"] = round(agent_elapsed, 3)
-
-                if diff_text.strip():
-                    diff_sha256 = sha256_text(diff_text)
-                    p_path = artifact_dir / "verified.patch"
-                    p_path.write_text(diff_text, encoding="utf-8")
-                    patch_file_path = str(p_path)
-
-                if agent_rc == 124:
-                    outcome = "TIMEOUT"
-                elif telemetry.get("provider_error_detected"):
-                    outcome = "PROVIDER_ERROR"
-                elif not diff_text.strip():
-                    outcome = "FAIL"
-                    telemetry["reason"] = "empty_workspace_diff"
-                else:
-                    passed, post_rc, post_out, post_elapsed = verify_workspace_patch(
-                        workspace, test_cmd, timeout_s=180
+                if use_state_graph:
+                    t_sg = time.perf_counter()
+                    llm_timeout_s = float(os.environ.get("LLM_TIMEOUT", "120"))
+                    graph_state = run_repair_state_graph(
+                        workspace=workspace,
+                        report=failure_report,
+                        model=request.model,
+                        seed=request.seed,
+                        memory_hint=memory_hint,
+                        max_attempts=3,
+                        llm_timeout_s=llm_timeout_s,
                     )
-                    (diag_dir / "post_patch_test.log").write_text(post_out, encoding="utf-8")
-                    telemetry["post_test_exit_code"] = post_rc
-                    telemetry["post_test_elapsed_s"] = round(post_elapsed, 3)
-                    outcome = "PASS" if passed else "FAIL"
+                    sg_elapsed = time.perf_counter() - t_sg
+                    sg_calls = graph_state.llm_calls
+                    sg_prompt_tokens = graph_state.prompt_tokens_total
+                    sg_completion_tokens = graph_state.completion_tokens_total
+                    sg_total_tokens = graph_state.total_tokens
+                    sg_latency_ms = graph_state.latency_ms_total
+                    sg_stage = graph_state.stage
+                    sg_rejections = [f"{r.category}:{r.detail}" for r in graph_state.rejections]
+
+                    if graph_state.outcome == "PASS" and graph_state.verified_patch.strip():
+                        sg_solved = True
+                        diff_text = graph_state.verified_patch
+                        diff_sha256 = sha256_text(diff_text)
+                        p_path = artifact_dir / "verified.patch"
+                        p_path.write_text(diff_text, encoding="utf-8")
+                        patch_file_path = str(p_path)
+                        trajectory_hash = sha256_text(
+                            json.dumps(
+                                {"stage": sg_stage, "calls": sg_calls, "diff_sha256": diff_sha256},
+                                sort_keys=True,
+                            )
+                        )[:16]
+                        outcome = "PASS"
+                        telemetry = {
+                            "mode": "state_graph",
+                            "state_graph_stage": sg_stage,
+                            "state_graph_rejections": sg_rejections,
+                            "llm_calls": sg_calls,
+                            "attempts_total": sg_calls,
+                            "prompt_tokens_total": sg_prompt_tokens,
+                            "completion_tokens_total": sg_completion_tokens,
+                            "total_tokens": sg_total_tokens,
+                            "latency_ms_total": sg_latency_ms,
+                            "repair_memory_hits": len(memory_matches),
+                            "agent_elapsed_s": round(sg_elapsed, 3),
+                        }
+
+                if not sg_solved:
+                    task_prompt = build_single_line_task_prompt(
+                        request.repo, request.head_sha, failure_report, memory_hint=memory_hint
+                    )
+                    stdin_payload = f"{task_prompt}\n{workspace}\nn\n"
+                    telem_path = diag_dir / "agent_telemetry.json"
+
+                    agent_env = os.environ.copy()
+                    agent_env["MODEL"] = request.model
+                    agent_env["CODER_MODEL"] = request.model
+                    agent_env["LLM_MODEL"] = request.model
+                    agent_env["LLM_PROVIDER"] = resolved_provider
+                    agent_env["SEED"] = str(request.seed)
+                    agent_env["ENABLE_REPO_GRAPH"] = "1" if request.enable_repo_graph else "0"
+                    agent_env["ENABLE_STATE_MODEL_TEMPLATE"] = "1" if request.enable_state_model_template else "0"
+                    agent_env["ENABLE_CALL_SIGNATURE_GUARD"] = "1" if request.enable_call_signature_guard else "0"
+                    agent_env["AGENT_TELEMETRY_PATH"] = str(telem_path)
+                    agent_env["PYTHONUNBUFFERED"] = "1"
+
+                    agent_rc, agent_out, agent_elapsed = run_subprocess(
+                        [sys.executable, str(REPO_ROOT / "agent.py")],
+                        cwd=REPO_ROOT,
+                        env=agent_env,
+                        stdin_text=stdin_payload,
+                        timeout_s=request.timeout_s,
+                    )
+                    agent_stdout_path = diag_dir / "agent.stdout.txt"
+                    agent_stdout_path.write_text(agent_out, encoding="utf-8")
+
+                    diff_text = get_workspace_diff(workspace)
+                    telemetry, trajectory_hash = parse_agent_forensics(agent_out, telem_path, diff_text)
+                    telemetry["agent_exit_code"] = agent_rc
+                    telemetry["repair_memory_hits"] = len(memory_matches)
+                    telemetry["agent_elapsed_s"] = round(agent_elapsed, 3)
+
+                    if diff_text.strip():
+                        diff_sha256 = sha256_text(diff_text)
+                        p_path = artifact_dir / "verified.patch"
+                        p_path.write_text(diff_text, encoding="utf-8")
+                        patch_file_path = str(p_path)
+
+                    if agent_rc == 124:
+                        outcome = "TIMEOUT"
+                    elif telemetry.get("provider_error_detected"):
+                        outcome = "PROVIDER_ERROR"
+                    elif not diff_text.strip():
+                        outcome = "FAIL"
+                        telemetry["reason"] = "empty_workspace_diff"
+                    else:
+                        passed, post_rc, post_out, post_elapsed = verify_workspace_patch(
+                            workspace, test_cmd, timeout_s=180
+                        )
+                        (diag_dir / "post_patch_test.log").write_text(post_out, encoding="utf-8")
+                        telemetry["post_test_exit_code"] = post_rc
+                        telemetry["post_test_elapsed_s"] = round(post_elapsed, 3)
+                        outcome = "PASS" if passed else "FAIL"
+                    if use_state_graph:
+                        telemetry["mode"] = "state_graph_fallback"
+                        telemetry["state_graph_stage"] = sg_stage
+                        telemetry["state_graph_rejections"] = sg_rejections
+                        telemetry["llm_calls"] = int(telemetry.get("llm_calls") or 0) + sg_calls
+                        telemetry["attempts_total"] = int(telemetry.get("attempts_total") or 0) + sg_calls
+                        telemetry["prompt_tokens_total"] = int(telemetry.get("prompt_tokens_total") or 0) + sg_prompt_tokens
+                        telemetry["completion_tokens_total"] = int(telemetry.get("completion_tokens_total") or 0) + sg_completion_tokens
+                        telemetry["total_tokens"] = int(telemetry.get("total_tokens") or 0) + sg_total_tokens
+                        telemetry["latency_ms_total"] = int(telemetry.get("latency_ms_total") or 0) + sg_latency_ms
     finally:
         if not request.keep_workspace:
             shutil.rmtree(ws_parent, ignore_errors=True)
