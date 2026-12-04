@@ -35,7 +35,7 @@ services:
     container_name: autogpt-repair-api
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-autogpt}:${POSTGRES_PASSWORD:-autogpt_local}@postgres:5432/${POSTGRES_DB:-autogpt_repair}
-      REDIS_URL: redis://127.0.0.1:16379/0
+      REDIS_URL: redis://redis:6379/0
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     ports:

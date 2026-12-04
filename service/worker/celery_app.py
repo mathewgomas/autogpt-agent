@@ -13,6 +13,8 @@ celery_app = Celery(
 )
 celery_app.conf.update(
     task_acks_late=True,
+    task_ignore_result=True,
+    broker_connection_retry_on_startup=True,
     worker_prefetch_multiplier=1,
     task_serializer="json",
     result_serializer="json",
