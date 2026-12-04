@@ -76,6 +76,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -622,3 +623,9 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 - **V4.10 Live GitHub Repository PR Trial (`job_id=gh-8099908fcb-c543639a`, `2026-12-04`):**
   - **Scope & Provenance:** `repo=mathewgomas/autogpt-repair-sandbox`, `head_sha=8099908fcbb66d020091e6dd26dfad6ae79443b8`, `config_sha256=a2b9e26168a060408e820923d90abd933aced409a389fde0fcb7da915bd31dab`, `diff_sha256=1a385376d447f60406f7c8723c920c647911349344cfbe3a0472d5131ad0e401`, `trajectory_hash=eb928e863f199297`.
   - **Measured Result:** `status=PASS` (`invalid=false`), `model=qwen2.5-coder:1.5b`, `llm_calls=2`, `total_tokens=3370`, `elapsed_s=58.471`, branch `fix/repair-gh-8099908fcb-c543639a` pushed and PR `#1` opened at `https://github.com/mathewgomas/autogpt-repair-sandbox/pull/1`.
+- **V9 Stability & Memory Pilot (`batch_id=20261204T083254Z`, `2026-12-04`):**
+  - **Config & Runtime Environment:** `config_sha256=ce628aa03ecee0eebb456af66641345d186bdfcae18d6d8bacbd8fcc17f84b24`, `model=qwen2.5-coder:1.5b`, `LLAMA_ARG_CACHE_RAM=512` (`512 MiB` prompt cache cap), `OLLAMA_KEEP_ALIVE=24h`, `LLM_TIMEOUT=120`, `fixtures=[wrong_operator, off_by_one, missing_return, attribute_typo]`, `seed=1` (`8` total runs: `8` valid, `0` invalid).
+  - **Measured Results:**
+    - `unassisted` (`4/4` valid, `0` invalid): `2 PASS / 2 FAIL` (`valid_pass_rate=0.50`, `raw_pass_rate=0.50`), `memory_hits=0`, `avg_llm_calls_valid=5.75`, `avg_total_tokens_valid=12292.8`, `avg_elapsed_s_valid=120.611`.
+    - `memory_assisted` (`4/4` valid, `0` invalid): `1 PASS / 3 FAIL` (`valid_pass_rate=0.25`, `raw_pass_rate=0.25`), `memory_hits=1`, `avg_llm_calls_valid=7.50`, `avg_total_tokens_valid=18311.8`, `avg_elapsed_s_valid=174.073`.
+  - **Interpretation:** Capping `llama-server` prompt cache at `512 MiB` eliminated host swap stalls (`0` invalid runs vs. `4.44 GiB` RSS / `1.3 GiB` swap prior). Only `1/4` memory-assisted runs triggered a `repair_memory` hit (`3/4` misses), so this batch validates runtime stability rather than causal memory effectiveness.
