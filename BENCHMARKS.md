@@ -78,6 +78,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -636,3 +637,9 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
     - `unassisted` (`12/12` valid, `0` invalid): `6 PASS / 6 FAIL` (`valid_pass_rate=0.5000`, `raw_pass_rate=0.5000`), `memory_hits=0`, `avg_llm_calls_valid=5.42`, `avg_total_tokens_valid=11495.1`, `avg_elapsed_s_valid=107.378`.
     - `memory_assisted` (`12/12` valid, `0` invalid): `7 PASS / 5 FAIL` (`valid_pass_rate=0.5833`, `raw_pass_rate=0.5833`), `memory_hits=3`, `avg_llm_calls_valid=5.17`, `avg_total_tokens_valid=10823.4`, `avg_elapsed_s_valid=101.279`.
   - **Interpretation:** With `LLAMA_ARG_CACHE_RAM=512`, all `24` runs completed without swap stalls (`invalid_runs=0`). `memory_assisted` achieved a `+8.33 pp` higher pass rate (`58.33%` vs. `50.00%`) and lower average calls (`-4.6%`), tokens (`-5.8%`), and runtime (`-5.7%`), driven by the `3` Tier-1 hits (`9/12` runs were unseeded misses).
+- **V10 3-Stage Repair State Graph Ablation (`batch_id=20261204T095154Z`, `2026-12-04`):**
+  - **Config & Runtime Environment:** `config_sha256=88b9e20721489077bbe1f603d1005291a542cdc3fdee2a3f30d06a2c29317b94` (`ENABLE_REPAIR_STATE_GRAPH=1`, `repair_skill/state_graph.py` 3-stage `localize -> generate -> verify` with fallback), `model=qwen2.5-coder:1.5b`, `LLAMA_ARG_CACHE_RAM=512`, `OLLAMA_KEEP_ALIVE=24h`, `LLM_TIMEOUT=120`, `fixtures=[off_by_one, missing_return]`, `seeds=[1, 2, 3]` (`12` total runs: `12` valid, `0` invalid).
+  - **Measured Results:**
+    - `unassisted` (`6/6` valid, `0` invalid): `5 PASS / 1 FAIL` (`valid_pass_rate=0.8333`, `raw_pass_rate=0.8333`), `memory_hits=0`, `avg_llm_calls_valid=5.33`, `avg_total_tokens_valid=7884.5`, `avg_elapsed_s_valid=71.004`.
+    - `memory_assisted` (`6/6` valid, `0` invalid): `5 PASS / 1 FAIL` (`valid_pass_rate=0.8333`, `raw_pass_rate=0.8333`), `memory_hits=0`, `avg_llm_calls_valid=4.50`, `avg_total_tokens_valid=6036.3`, `avg_elapsed_s_valid=51.395`.
+  - **Interpretation:** Separating deterministic AST fault localization from bounded single-function patch generation and verification lifted combined pass rate on `off_by_one` and `missing_return` from `8.33%` (`1/12` in `20261204T085736Z`) to `83.33%` (`10/12`) with zero invalid runs.
