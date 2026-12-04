@@ -73,6 +73,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -605,3 +606,8 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 - **End-to-End Webhook -> Worker -> `repair_skill` -> `repair_memory` Run (`job_id=gh-4b661e72bd-909beb9b`, `2026-12-04`):**
   - **Target & Model:** `/tmp/demo_failing_repo` (`head_sha=4b661e72bde3785d9adbb15d818aeb3df8e33ce6`, `workflow_run_id=200013`, `failure_signature_hash=079ed7b94c207862`) dispatched via signed `POST /webhooks/github` to Celery worker (`repair_skill.run_repair`) against host Ollama (`qwen2.5-coder:1.5b`).
   - **Measured Outcome:** `status=PASS`, `invalid=false`, `repair_memory_hits=1`, `turn_count=7`, `llm_calls=7`, `total_tokens=12236` (`11845` prompt / `391` completion), `latency_ms_total=143083`, `elapsed_s=168.812`, `diff_sha256=96fb3d6026f825c3550f5531b919a5c2c5d5f637b4b1006ade848c30d5428c0c`.
+- **V6 Controlled Repair-Memory A/B Pilot (`batch_id=20261204T022222Z`, `2026-12-04`):**
+  - **Config & Scope:** `config_sha256=faba2023e2dccc10448aa9db6ef655b6b1b259baaf24bd03c310cb5a31c6ee3f`, `model=qwen2.5-coder:1.5b`, `fixtures=[wrong_operator, attribute_typo]`, `seeds=[1, 2]` (`8` total runs, `8` valid runs, `0` invalid runs).
+  - **Measured Results:**
+    - `unassisted` (`n=4` valid): `2 PASS / 2 FAIL` (`valid_pass_rate=0.50`), `memory_hits=0`, `avg_llm_calls=3.50`, `avg_total_tokens=5696.0`, `avg_elapsed_s=59.379` (`attribute_typo`: `2/2 PASS` in `2` calls / `~2916` tokens; `wrong_operator`: `0/2 PASS` in `4–6` calls).
+    - `memory_assisted` (`n=4` valid): `2 PASS / 2 FAIL` (`valid_pass_rate=0.50`), `memory_hits=2`, `avg_llm_calls=3.00`, `avg_total_tokens=4329.0`, `avg_elapsed_s=35.002` (`attribute_typo`: `2/2 PASS` with `hits=0`; `wrong_operator`: `0/2 PASS` with `hits=1`, reducing `s=1` calls from `6` to `4` and tokens from `11652` to `5724`).
