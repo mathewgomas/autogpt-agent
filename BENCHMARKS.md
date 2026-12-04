@@ -77,6 +77,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -629,3 +630,9 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
     - `unassisted` (`4/4` valid, `0` invalid): `2 PASS / 2 FAIL` (`valid_pass_rate=0.50`, `raw_pass_rate=0.50`), `memory_hits=0`, `avg_llm_calls_valid=5.75`, `avg_total_tokens_valid=12292.8`, `avg_elapsed_s_valid=120.611`.
     - `memory_assisted` (`4/4` valid, `0` invalid): `1 PASS / 3 FAIL` (`valid_pass_rate=0.25`, `raw_pass_rate=0.25`), `memory_hits=1`, `avg_llm_calls_valid=7.50`, `avg_total_tokens_valid=18311.8`, `avg_elapsed_s_valid=174.073`.
   - **Interpretation:** Capping `llama-server` prompt cache at `512 MiB` eliminated host swap stalls (`0` invalid runs vs. `4.44 GiB` RSS / `1.3 GiB` swap prior). Only `1/4` memory-assisted runs triggered a `repair_memory` hit (`3/4` misses), so this batch validates runtime stability rather than causal memory effectiveness.
+- **V9 24-Run 3-Seed Stability & Memory Ablation (`batch_id=20261204T085736Z`, `2026-12-04`):**
+  - **Config & Runtime Environment:** `config_sha256=f2536a3f71bc24a7c1baa1352a63f706eeba98d832791500a0e02a4d3039a016`, `model=qwen2.5-coder:1.5b`, `LLAMA_ARG_CACHE_RAM=512` (`512 MiB` prompt cache cap; `llama-server` RSS `1.70 GiB`, `4.6 GiB` host RAM available), `OLLAMA_KEEP_ALIVE=24h`, `LLM_TIMEOUT=120`, `fixtures=[wrong_operator, off_by_one, missing_return, attribute_typo]`, `seeds=[1, 2, 3]` (`24` total runs: `24` valid, `0` invalid).
+  - **Measured Results:**
+    - `unassisted` (`12/12` valid, `0` invalid): `6 PASS / 6 FAIL` (`valid_pass_rate=0.5000`, `raw_pass_rate=0.5000`), `memory_hits=0`, `avg_llm_calls_valid=5.42`, `avg_total_tokens_valid=11495.1`, `avg_elapsed_s_valid=107.378`.
+    - `memory_assisted` (`12/12` valid, `0` invalid): `7 PASS / 5 FAIL` (`valid_pass_rate=0.5833`, `raw_pass_rate=0.5833`), `memory_hits=3`, `avg_llm_calls_valid=5.17`, `avg_total_tokens_valid=10823.4`, `avg_elapsed_s_valid=101.279`.
+  - **Interpretation:** With `LLAMA_ARG_CACHE_RAM=512`, all `24` runs completed without swap stalls (`invalid_runs=0`). `memory_assisted` achieved a `+8.33 pp` higher pass rate (`58.33%` vs. `50.00%`) and lower average calls (`-4.6%`), tokens (`-5.8%`), and runtime (`-5.7%`), driven by the `3` Tier-1 hits (`9/12` runs were unseeded misses).
