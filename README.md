@@ -10,3 +10,8 @@ The agent harness isolates rewrites at the AST function level (`apply_function_r
 | `make benchmark-auto` | Single-file TDD bug repair (`/tmp/benchmark_project`) | `qwen2.5-coder:1.5b` | Repairs `calculator.py::multiply` via stubbed function rewrite and passes `pytest`. |
 | `make ci-local` | Fast local CI gate (`test` + `benchmark-auto`) | `qwen2.5-coder:1.5b` | Runs unit tests followed by the single-file autonomous repair benchmark. |
 | `make benchmark-multifile` | Multi-module dependency & arithmetic repair (`/tmp/benchmark_multifile`) | `qwen2.5-coder:3b` (local ceiling) | Passes intermittently on `qwen2.5-coder:3b` (`price * (1 - discount_pct / 100)` and `discounted * (1 + tax_rate)`). `qwen2.5-coder:7b` (`5.1 GB`) runs 100% on CPU (~12 min/response on this WSL2 host) and is reserved only for optional offline diff review (`ENABLE_DEEP_REVIEW=1`), not iterative loops. Override model/seed via `SEED=1 make benchmark-multifile MODEL=qwen2.5-coder:3b`. |
+
+## V4.12 Repair Pipeline & Observability
+
+- **3-Stage State Graph (`ENABLE_REPAIR_STATE_GRAPH=1`):** `repair_skill/state_graph.py` runs deterministic fault localization (`localize`), bounded candidate generation with retry temperature escalation (`generate`), and `pytest` verification (`verify`) before falling back to the full `agent.py` loop (`state_graph_fallback`).
+- **Separated Memory Telemetry (`GET /metrics/memory` & `GET /dashboard`):** Reports `memory_enabled_runs`, `memory_hit_runs`, `memory_hit_rate`, and 3-way `retrieval_cohorts` (`memory_retrieved`, `memory_enabled_no_hit`, `memory_disabled`) backed by PostgreSQL.

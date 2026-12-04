@@ -95,3 +95,8 @@ Purpose:
 - Automatic pull-request creation
 - Multi-repository execution
 - Long-running autonomous jobs
+
+### repair_skill/ (V4.12 3-Stage Repair Pipeline & Memory Telemetry)
+
+- **`repair_skill/state_graph.py` (`ENABLE_REPAIR_STATE_GRAPH=1`):** Deterministic 3-stage repair state machine (`localize -> generate -> verify`) that extracts the failing symbol and traceback context, generates candidate patches with temperature-escalated retries (`0.0 -> 0.22 -> 0.44`) and explicit `no_diff` rejection guidance, validates AST/diff and test execution before accepting, and falls back to `agent.py` (`state_graph_fallback`) if bounded attempts exhaust.
+- **`repair_skill/memory_lookup.py` & `service/db/repository.py`:** Queries `repair_memory` by `failure_signature_hash`, repository, runner, and `error_types`, and reports separated `memory_retrieved`, `memory_enabled_no_hit`, and `memory_disabled` cohorts via `GET /metrics/memory` and `/dashboard`.
