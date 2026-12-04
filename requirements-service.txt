@@ -5,3 +5,4 @@ celery>=5.4.0
 redis>=5.2.0
 httpx>=0.28.0
 pytest>=8.0.0
+PyJWT[crypto]>=2.9.0
