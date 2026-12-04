@@ -80,6 +80,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -650,3 +651,9 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
     - `unassisted` (`3/3` valid, `0` invalid): `2 PASS / 1 FAIL` (`valid_pass_rate=0.6667`, `raw_pass_rate=0.6667`), `memory_hits=0`, `avg_llm_calls_valid=9.67`, `avg_total_tokens_valid=16651.7`, `avg_elapsed_s_valid=153.497`.
     - `memory_assisted` (`3/3` valid, `0` invalid): `3 PASS / 0 FAIL` (`valid_pass_rate=1.0000`, `raw_pass_rate=1.0000`), `memory_hits=0`, `avg_llm_calls_valid=10.00`, `avg_total_tokens_valid=16003.0`, `avg_elapsed_s_valid=147.558`.
   - **Interpretation:** Combined `off_by_one` pass rate rose from `16.67%` (`1/6` in `20261204T085736Z`) to `83.33%` (`5/6`) with zero invalid runs; all 6 `memory_enabled` runs were `memory_hit=0` misses (no seeded `off_by_one` memory entry).
+- **V11 Controlled Retrieval-Coverage Ablation (`batch_id=20261204T104426Z`, `2026-12-04`):**
+  - **Config & Runtime Environment:** `config_sha256=f2536a3f71bc24a7c1baa1352a63f706eeba98d832791500a0e02a4d3039a016` (`ENABLE_REPAIR_STATE_GRAPH=1`, `model=qwen2.5-coder:1.5b`, `LLAMA_ARG_CACHE_RAM=512`, `OLLAMA_KEEP_ALIVE=24h`, `LLM_TIMEOUT=120`, `fixtures=[wrong_operator, off_by_one, missing_return, attribute_typo]`, `seeds=[1, 2, 3]`, `24` paired runs: `24` valid, `0` invalid; seeded `repair_memory` signatures `off_by_one=4326d70822f9d2a9` and `missing_return=9e78e8c231ec0441` alongside existing `wrong_operator`, with `attribute_typo` left unseeded as a `memory_enabled_no_hit` control).
+  - **Measured Results:**
+    - `unassisted` (`12/12` valid, `0` invalid): `10 PASS / 2 FAIL` (`valid_pass_rate=0.8333`, `raw_pass_rate=0.8333`), `memory_hits=0`, `avg_llm_calls_valid=3.25`, `avg_total_tokens_valid=4686.6`, `avg_elapsed_s_valid=44.092`.
+    - `memory_assisted` (`12/12` valid, `0` invalid): `12 PASS / 0 FAIL` (`valid_pass_rate=1.0000`, `raw_pass_rate=1.0000`), `memory_hits=9` (`memory_hit_rate=0.7500`), `avg_llm_calls_valid=1.00`, `avg_total_tokens_valid=427.4`, `avg_elapsed_s_valid=3.922`.
+  - **Interpretation:** Separates `memory_retrieved` (`9/9` hits across seeded fixtures) from `memory_enabled_no_hit` (`3/3` negative-control runs on `attribute_typo`) under identical `ENABLE_REPAIR_STATE_GRAPH=1` runtime settings, showing single-call (`1.00`), sub-500-token (`427.4`), sub-4s (`3.922s`) resolution when prior verified patches are retrieved.
