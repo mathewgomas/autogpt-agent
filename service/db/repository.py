@@ -477,6 +477,7 @@ def list_repair_memory(
     *,
     failure_signature_hash: str | None = None,
     repo_full_name: str | None = None,
+    error_type: str | None = None,
     limit: int = 20,
     dsn: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -489,6 +490,9 @@ def list_repair_memory(
     if repo_full_name:
         clauses.append("repo_full_name = %s")
         params.append(repo_full_name.strip())
+    if error_type:
+        clauses.append("error_types ? %s")
+        params.append(error_type.strip())
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     safe_limit = max(1, min(int(limit), 100))
@@ -507,3 +511,110 @@ def list_repair_memory(
         with conn.cursor() as cur:
             cur.execute(sql, tuple(params))
             return [dict(r) for r in cur.fetchall()]
+
+
+
+def get_metrics_summary(dsn: str | None = None) -> dict[str, Any]:
+    """Return raw and valid-denominator outcome counts across repair_jobs and repair_memory."""
+    sql = """
+    SELECT
+        COUNT(*)::int AS jobs_total,
+        COUNT(*) FILTER (WHERE status = 'PASS')::int AS pass,
+        COUNT(*) FILTER (WHERE status = 'FAIL')::int AS fail,
+        COUNT(*) FILTER (WHERE status = 'PROVIDER_ERROR')::int AS provider_error,
+        COUNT(*) FILTER (WHERE status = 'TIMEOUT')::int AS timeout,
+        COUNT(*) FILTER (WHERE status = 'INVALID_ENV')::int AS invalid_env,
+        COUNT(*) FILTER (WHERE status = 'RUNNING')::int AS running,
+        COUNT(*) FILTER (WHERE status = 'QUEUED')::int AS queued,
+        (SELECT COUNT(*)::int FROM repair_memory) AS memory_entries
+    FROM repair_jobs;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            row = dict(cur.fetchone() or {})
+
+    jobs_total = int(row.get("jobs_total") or 0)
+    passed = int(row.get("pass") or 0)
+    failed = int(row.get("fail") or 0)
+    valid_completed = passed + failed
+    row["raw_pass_rate"] = round(passed / jobs_total, 4) if jobs_total > 0 else 0.0
+    row["valid_pass_rate"] = round(passed / valid_completed, 4) if valid_completed > 0 else 0.0
+    return row
+
+
+def get_metrics_failures(dsn: str | None = None) -> dict[str, Any]:
+    """Aggregate frequency and pass counts by error_type from repair_telemetry."""
+    sql = """
+    SELECT
+        err.value AS error_type,
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE j.status = 'PASS')::int AS pass
+    FROM repair_telemetry t
+    JOIN repair_jobs j ON j.job_id = t.job_id
+    CROSS JOIN LATERAL jsonb_array_elements_text(t.error_types) AS err(value)
+    GROUP BY err.value
+    ORDER BY total DESC, err.value ASC;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            rows = [dict(r) for r in cur.fetchall()]
+    counts = {r["error_type"]: r["total"] for r in rows}
+    return {"counts": counts, "breakdown": rows}
+
+
+def get_metrics_models(dsn: str | None = None) -> dict[str, Any]:
+    """Aggregate attempts, pass counts, tokens, and latency grouped by model and provider."""
+    sql = """
+    SELECT
+        a.model,
+        COALESCE(a.provider, 'unknown') AS provider,
+        COUNT(*)::int AS attempts,
+        COUNT(*) FILTER (WHERE a.outcome = 'PASS')::int AS passes,
+        COUNT(*) FILTER (WHERE a.invalid IS TRUE)::int AS invalid_runs,
+        COALESCE(SUM(t.total_tokens), 0)::bigint AS tokens,
+        ROUND(AVG(a.elapsed_s)::numeric, 3)::float AS avg_elapsed_s
+    FROM repair_attempts a
+    LEFT JOIN repair_telemetry t ON t.job_id = a.job_id
+    GROUP BY a.model, COALESCE(a.provider, 'unknown')
+    ORDER BY attempts DESC, a.model ASC;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            rows = [dict(r) for r in cur.fetchall()]
+    return {"models": rows}
+
+
+def get_metrics_latency(dsn: str | None = None) -> dict[str, Any]:
+    """Compute P50, P95, and P99 elapsed_s across finished repair jobs."""
+    sql = """
+    SELECT
+        COUNT(*) FILTER (WHERE finished_at IS NOT NULL)::int AS finished_count,
+        ROUND(
+            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (finished_at - started_at)))
+            FILTER (WHERE finished_at IS NOT NULL AND started_at IS NOT NULL)::numeric,
+            3
+        )::float AS p50_s,
+        ROUND(
+            PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (finished_at - started_at)))
+            FILTER (WHERE finished_at IS NOT NULL AND started_at IS NOT NULL)::numeric,
+            3
+        )::float AS p95_s,
+        ROUND(
+            PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (finished_at - started_at)))
+            FILTER (WHERE finished_at IS NOT NULL AND started_at IS NOT NULL)::numeric,
+            3
+        )::float AS p99_s,
+        ROUND(
+            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (finished_at - started_at)))
+            FILTER (WHERE status = 'PASS' AND finished_at IS NOT NULL AND started_at IS NOT NULL)::numeric,
+            3
+        )::float AS pass_p50_s
+    FROM repair_jobs;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return dict(cur.fetchone() or {})
