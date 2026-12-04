@@ -102,3 +102,57 @@ def test_execute_repair_job_records_pr_error_without_failing_job(monkeypatch) ->
     assert result["outcome"] == "PASS"
     assert result["pr_url"] is None
     assert "RuntimeError: git push rejected" in fake_record.telemetry["pr_creation_error"]
+
+
+def test_apply_patch_and_open_pr_reuses_existing_pr_on_422(tmp_path, monkeypatch) -> None:
+    import subprocess
+    import service.github_client.app_auth as app_auth_mod
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_test_token")
+    monkeypatch.delenv("GITHUB_APP_ID", raising=False)
+
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(remote), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=seed, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=seed, check=True)
+    (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=seed, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=seed, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+
+    patch = tmp_path / "fix.patch"
+    patch.write_text("--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n", encoding="utf-8")
+
+    record = SimpleNamespace(
+        job_id="retry-1",
+        outcome="PASS",
+        patch_file=str(patch),
+        diff_sha256="abc123def456",
+        head_sha=head_sha,
+        config_sha256="cfg123",
+        trajectory_hash="traj123",
+        failure_report={"failure_signature_hash": "sig123", "runner": "pytest"},
+        telemetry={"post_test_exit_code": 0, "post_test_elapsed_s": 0.2},
+    )
+
+    def _mock_transport(method, url, headers, payload):
+        if method == "POST" and url.endswith("/pulls"):
+            return 422, {"message": "Validation Failed"}
+        if method == "GET" and "/pulls?" in url:
+            return 200, [{"html_url": "https://github.com/org/repo/pull/99"}]
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr(app_auth_mod, "_resolve_git_remote", lambda *a, **kw: str(remote))
+    url = app_auth_mod.apply_patch_and_open_pr(
+        repo_full_name="org/repo",
+        base_branch="main",
+        head_sha=head_sha,
+        record=record,
+        transport=_mock_transport,
+    )
+    assert url == "https://github.com/org/repo/pull/99"

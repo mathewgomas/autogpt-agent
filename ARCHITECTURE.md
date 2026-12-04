@@ -100,3 +100,8 @@ Purpose:
 
 - **`repair_skill/state_graph.py` (`ENABLE_REPAIR_STATE_GRAPH=1`):** Deterministic 3-stage repair state machine (`localize -> generate -> verify`) that extracts the failing symbol and traceback context, generates candidate patches with temperature-escalated retries (`0.0 -> 0.22 -> 0.44`) and explicit `no_diff` rejection guidance, validates AST/diff and test execution before accepting, and falls back to `agent.py` (`state_graph_fallback`) if bounded attempts exhaust.
 - **`repair_skill/memory_lookup.py` & `service/db/repository.py`:** Queries `repair_memory` by `failure_signature_hash`, repository, runner, and `error_types`, and reports separated `memory_retrieved`, `memory_enabled_no_hit`, and `memory_disabled` cohorts via `GET /metrics/memory` and `/dashboard`.
+
+### service/github_client/ & CI (V4.13 GitHub App Auth & Automated PRs)
+
+- **`service/github_client/app_auth.py`:** Mints short-lived GitHub App installation tokens from `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY[_PATH]` (with `GITHUB_TOKEN` fallback), pushes verified fixes to `fix/repair-<job_id>` via `--force-with-lease`, opens pull requests with provenance tables, and reuses existing open PRs on HTTP `422` retries.
+- **`.github/workflows/ci.yml`:** Runs ShellCheck, Python bytecode compilation, and the offline `pytest` suite on push and pull request.

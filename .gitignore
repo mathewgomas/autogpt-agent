@@ -8,3 +8,7 @@ logs/
 results/
 node_modules
 .env.service
+autogpt-repair-sandbox/
+*.egg-info/
+repair_run.json
+test.pdf

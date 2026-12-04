@@ -396,15 +396,25 @@ def apply_patch_and_open_pr(
             check=True,
             capture_output=True,
         )
-        subprocess.run(["git", "push", "-u", "origin", branch_name], cwd=ws, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "push", "--force-with-lease", "-u", "origin", branch_name], cwd=ws, env=git_env, check=True, capture_output=True)
 
-    pr = create_pull_request(
-        repo_full_name,
-        title=f"fix: automated repair for {head_sha[:10]} ({record.job_id})",
-        head=branch_name,
-        base=base_branch,
-        body=build_pr_body(record),
-        api_base=api_base,
-        transport=transport,
-    )
-    return str(pr["html_url"])
+    try:
+        pr = create_pull_request(
+            repo_full_name,
+            title=f"fix: automated repair for {head_sha[:10]} ({record.job_id})",
+            head=branch_name,
+            base=base_branch,
+            body=build_pr_body(record),
+            api_base=api_base,
+            transport=transport,
+        )
+        return str(pr["html_url"])
+    except GitHubAPIError as exc:
+        if exc.status_code == 422 and "/" in repo_full_name:
+            owner = repo_full_name.split("/", 1)[0]
+            token = get_installation_token(repo_full_name, api_base=api_base, transport=transport)
+            list_url = f"{api_base.rstrip('/')}/repos/{repo_full_name}/pulls?state=open&head={owner}:{branch_name}"
+            status, items = transport("GET", list_url, _github_headers(token), None)
+            if status == 200 and isinstance(items, list) and items and items[0].get("html_url"):
+                return str(items[0]["html_url"])
+        raise

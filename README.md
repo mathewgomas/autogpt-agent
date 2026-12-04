@@ -15,3 +15,8 @@ The agent harness isolates rewrites at the AST function level (`apply_function_r
 
 - **3-Stage State Graph (`ENABLE_REPAIR_STATE_GRAPH=1`):** `repair_skill/state_graph.py` runs deterministic fault localization (`localize`), bounded candidate generation with retry temperature escalation (`generate`), and `pytest` verification (`verify`) before falling back to the full `agent.py` loop (`state_graph_fallback`).
 - **Separated Memory Telemetry (`GET /metrics/memory` & `GET /dashboard`):** Reports `memory_enabled_runs`, `memory_hit_runs`, `memory_hit_rate`, and 3-way `retrieval_cohorts` (`memory_retrieved`, `memory_enabled_no_hit`, `memory_disabled`) backed by PostgreSQL.
+
+## V4.13 GitHub CI & Automated PR Workflow
+
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Runs `shellcheck scripts/*.sh`, `py_compile`, and offline `pytest -q` on `push` and `pull_request`.
+- **Automated Pull Requests (`AUTO_OPEN_PR=1`):** Verified `PASS` jobs in `service/worker/tasks.py` authenticate via GitHub App installation tokens (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY[_PATH]`) or `GITHUB_TOKEN`, push `fix/repair-<job_id>`, open a PR with failure signature and verification telemetry, and persist `pr_url` to PostgreSQL and `/dashboard`.
