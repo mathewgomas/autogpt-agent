@@ -63,3 +63,40 @@ def test_metrics_and_dashboard_endpoints() -> None:
         dash = client.get("/dashboard")
         assert dash.status_code == 200
         assert "AutoGPT GitHub Repair" in dash.text
+
+
+def test_metrics_memory_separates_enabled_vs_retrieved(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    import service.api.main as api_main
+
+    sample_payload = {
+        "memory_enabled_runs": 10,
+        "memory_hit_runs": 3,
+        "memory_hit_rate": 0.3,
+        "retrieval_cohorts": [
+            {"cohort": "memory_disabled", "valid_runs": 10, "passes": 5, "pass_rate": 0.5, "avg_llm_calls": 5.0, "avg_total_tokens": 10000.0, "avg_elapsed_s": 90.0},
+            {"cohort": "memory_enabled_no_hit", "valid_runs": 7, "passes": 3, "pass_rate": 0.4286, "avg_llm_calls": 6.0, "avg_total_tokens": 12000.0, "avg_elapsed_s": 110.0},
+            {"cohort": "memory_retrieved", "valid_runs": 3, "passes": 3, "pass_rate": 1.0, "avg_llm_calls": 2.0, "avg_total_tokens": 3500.0, "avg_elapsed_s": 28.0},
+        ],
+        "cohorts": [
+            {"cohort": "memory_assisted", "valid_runs": 3, "passes": 3, "avg_llm_calls": 2.0, "avg_total_tokens": 3500.0, "avg_elapsed_s": 28.0},
+            {"cohort": "unassisted", "valid_runs": 17, "passes": 8, "avg_llm_calls": 5.4, "avg_total_tokens": 10800.0, "avg_elapsed_s": 98.0},
+        ],
+    }
+    monkeypatch.setattr(api_main, "get_metrics_memory", lambda: sample_payload)
+
+    client = TestClient(api_main.app)
+    resp = client.get("/metrics/memory")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["memory_enabled_runs"] == 10
+    assert body["memory_hit_runs"] == 3
+    assert body["memory_hit_rate"] == 0.3
+    assert [c["cohort"] for c in body["retrieval_cohorts"]] == [
+        "memory_disabled",
+        "memory_enabled_no_hit",
+        "memory_retrieved",
+    ]
+    dash = client.get("/dashboard")
+    assert dash.status_code == 200
+    assert "memory-cohorts-table" in dash.text
