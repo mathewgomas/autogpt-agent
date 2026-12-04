@@ -10,6 +10,7 @@ from service.db.repository import (
     get_job_with_telemetry,
     get_metrics_failures,
     get_metrics_latency,
+    get_metrics_memory,
     get_metrics_models,
     get_metrics_summary,
     list_recent_jobs,
@@ -86,6 +87,11 @@ def metrics_models() -> dict[str, Any]:
 @app.get("/metrics/latency")
 def metrics_latency() -> dict[str, Any]:
     return get_metrics_latency()
+
+
+@app.get("/metrics/memory")
+def metrics_memory() -> dict[str, Any]:
+    return get_metrics_memory()
 
 
 DASHBOARD_HTML = """<!doctype html>

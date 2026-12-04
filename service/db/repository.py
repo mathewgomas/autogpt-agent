@@ -638,3 +638,31 @@ def get_metrics_latency(dsn: str | None = None) -> dict[str, Any]:
         with conn.cursor() as cur:
             cur.execute(sql)
             return dict(cur.fetchone() or {})
+
+
+
+def get_metrics_memory(dsn: str | None = None) -> dict[str, Any]:
+    """Compare valid run efficiency (calls, tokens, elapsed_s, pass rate) with vs. without memory hits."""
+    sql = """
+    SELECT
+        CASE
+            WHEN COALESCE((t.raw_record->'telemetry'->>'repair_memory_hits')::int, 0) > 0
+            THEN 'memory_assisted'
+            ELSE 'unassisted'
+        END AS cohort,
+        COUNT(*)::int AS valid_runs,
+        COUNT(*) FILTER (WHERE j.status = 'PASS')::int AS passes,
+        ROUND(AVG(t.llm_calls)::numeric, 2)::float AS avg_llm_calls,
+        ROUND(AVG(t.total_tokens)::numeric, 1)::float AS avg_total_tokens,
+        ROUND(AVG(t.elapsed_s)::numeric, 3)::float AS avg_elapsed_s
+    FROM repair_jobs j
+    JOIN repair_telemetry t ON t.job_id = j.job_id
+    WHERE j.status IN ('PASS', 'FAIL')
+    GROUP BY cohort
+    ORDER BY cohort ASC;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            rows = [dict(r) for r in cur.fetchall()]
+    return {"cohorts": rows}

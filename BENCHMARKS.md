@@ -72,6 +72,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -601,3 +602,6 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
   - **Target & Model:** Local git repository (`/tmp/demo_failing_repo`, `head_sha=25f21a65db4163eeb6f2d06aa261c9cae66f2a42`, failing `test_calculator.py::test_add` with `AssertionError`, `failure_signature_hash=079ed7b94c207862`) executed via containerized Celery worker against host Ollama (`qwen2.5-coder:1.5b`).
   - **Measured Outcome:** `status=PASS`, `invalid=false`, `turn_count=2`, `llm_calls=2`, `total_tokens=2547` (`2455` prompt / `92` completion), `latency_ms_total=87327`, `elapsed_s=110.98`, verified `181`-byte patch (`diff_sha256=96fb3d6026f825c3550f5531b919a5c2c5d5f637b4b1006ade848c30d5428c0c`) persisted across `repair_jobs`, `repair_attempts`, `repair_artifacts`, `repair_telemetry`, and `repair_memory`.
 - **Service, GitHub App, PR Automation & Repair Memory Unit Suite (`2026-12-04`):** `35/35` passing tests across `tests/test_github_app.py`, `tests/test_github_repair.py`, `tests/test_github_service.py`, and `tests/test_repair_memory.py`.
+- **End-to-End Webhook -> Worker -> `repair_skill` -> `repair_memory` Run (`job_id=gh-4b661e72bd-909beb9b`, `2026-12-04`):**
+  - **Target & Model:** `/tmp/demo_failing_repo` (`head_sha=4b661e72bde3785d9adbb15d818aeb3df8e33ce6`, `workflow_run_id=200013`, `failure_signature_hash=079ed7b94c207862`) dispatched via signed `POST /webhooks/github` to Celery worker (`repair_skill.run_repair`) against host Ollama (`qwen2.5-coder:1.5b`).
+  - **Measured Outcome:** `status=PASS`, `invalid=false`, `repair_memory_hits=1`, `turn_count=7`, `llm_calls=7`, `total_tokens=12236` (`11845` prompt / `391` completion), `latency_ms_total=143083`, `elapsed_s=168.812`, `diff_sha256=96fb3d6026f825c3550f5531b919a5c2c5d5f637b4b1006ade848c30d5428c0c`.
