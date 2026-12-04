@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Request
 
 from service.db.repository import enqueue_job
+from service.github_client.app_auth import get_pull_request_head_sha
 from service.worker.tasks import execute_repair_job
 
 router = APIRouter(prefix="/webhooks", tags=["github"])
@@ -19,6 +20,20 @@ def verify_github_signature(secret: str, raw_body: bytes, signature_header: str 
         return False
     expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature_header)
+
+
+def resolve_pr_target(repo_full_name: str, pr_number: int) -> tuple[str, str]:
+    """Resolve (head_sha, base_branch) via override env, GitHub Pulls API, or synthetic fallback."""
+    override_sha = os.environ.get("MANUAL_HEAD_SHA_OVERRIDE", "").strip()
+    override_base = os.environ.get("MANUAL_BASE_BRANCH_OVERRIDE", "").strip() or "main"
+    if override_sha:
+        return override_sha, override_base
+
+    try:
+        pr_info = get_pull_request_head_sha(repo_full_name, int(pr_number))
+        return pr_info["head_sha"], pr_info.get("base_branch") or "main"
+    except Exception:
+        return f"pr-{pr_number}", "main"
 
 
 @router.post("/github")
@@ -71,14 +86,17 @@ async def github_webhook(
             return {"accepted": False, "reason": "ignored_comment"}
 
         pr_number = issue.get("number")
-        head_sha = os.environ.get("MANUAL_HEAD_SHA_OVERRIDE") or f"pr-{pr_number}"
+        if pr_number is None:
+            return {"accepted": False, "reason": "missing_pr_number"}
+        head_sha, base_branch = resolve_pr_target(repo_full_name, int(pr_number))
         job_id = f"gh-pr{pr_number}-{uuid4().hex[:8]}"
         row, created = enqueue_job(
             job_id=job_id,
             repo_full_name=repo_full_name,
             head_sha=head_sha,
             trigger_event="issue_comment.repair",
-            pr_number=pr_number,
+            pr_number=int(pr_number),
+            base_branch=base_branch,
         )
         if created:
             execute_repair_job.delay(row["job_id"])

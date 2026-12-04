@@ -193,7 +193,12 @@ def clone_at_commit(repo: str, head_sha: str, workspace: Path, pr_number: int | 
     elif repo.startswith(("https://", "git@", "file://")):
         clone_url = repo
     else:
-        token = os.environ.get("GITHUB_TOKEN", "").strip()
+        try:
+            from service.github_client.app_auth import get_installation_token
+
+            token = get_installation_token(repo)
+        except Exception:
+            token = os.environ.get("GITHUB_TOKEN", "").strip()
         if token:
             clone_url = f"https://x-access-token:{token}@github.com/{repo}.git"
         else:

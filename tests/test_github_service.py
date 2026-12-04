@@ -231,3 +231,110 @@ def test_fastapi_webhook_and_jobs_endpoints(monkeypatch) -> None:
     assert r_job.json()["status"] == "QUEUED"
     assert r_job.json()["pr_number"] == 4
     assert client.get("/jobs/nonexistent").status_code == 404
+
+
+def test_apply_patch_and_open_pr_creates_branch_commits_pushes_and_opens_pr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")
+    import subprocess
+
+    from service.github_client.app_auth import apply_patch_and_open_pr
+
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(origin), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=seed, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=seed, check=True)
+    (seed / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    subprocess.run(["git", "add", "calc.py"], cwd=seed, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=seed, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+
+    patch_file = tmp_path / "verified.patch"
+    patch_file.write_text(
+        "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n",
+        encoding="utf-8",
+    )
+
+    record = RepairRunRecord(
+        job_id="gh-test-pr-001",
+        repo=str(origin),
+        pr_number=None,
+        head_sha=head_sha,
+        outcome="PASS",
+        invalid=False,
+        utc_started_at="2026-12-04T00:00:00+00:00",
+        utc_finished_at="2026-12-04T00:00:10+00:00",
+        elapsed_s=10.0,
+        config_sha256="cfg123",
+        diff_sha256="diff123",
+        trajectory_hash="traj123",
+        patch_file=str(patch_file),
+        failure_report={
+            "runner": "pytest",
+            "error_types": ["AssertionError"],
+            "failing_nodes": ["test_calc.py::test_add"],
+            "failure_signature_hash": "sig123",
+        },
+        telemetry={"post_test_exit_code": 0, "post_test_elapsed_s": 0.12, "llm_calls": 2, "total_tokens": 900},
+    )
+
+    captured_pr: dict[str, object] = {}
+
+    def fake_transport(method: str, url: str, headers: dict[str, str], body: dict[str, object] | None):
+        captured_pr["method"] = method
+        captured_pr["url"] = url
+        captured_pr["body"] = body
+        return 201, {"html_url": "https://github.com/mathewgomas/autogpt-agent/pull/99"}
+
+    pr_url = apply_patch_and_open_pr(
+        repo_full_name=str(origin),
+        base_branch="main",
+        head_sha=head_sha,
+        record=record,
+        transport=fake_transport,
+    )
+
+    assert pr_url == "https://github.com/mathewgomas/autogpt-agent/pull/99"
+    assert captured_pr["method"] == "POST"
+    pr_body = captured_pr["body"]
+    assert isinstance(pr_body, dict)
+    assert pr_body["head"] == "fix/repair-gh-test-pr-001"
+    assert pr_body["base"] == "main"
+    assert "Failure Signature" in str(pr_body["body"])
+    assert "Patch Summary" in str(pr_body["body"])
+
+    branches = subprocess.check_output(["git", "branch", "--list"], cwd=origin, text=True)
+    assert "fix/repair-gh-test-pr-001" in branches
+
+
+def test_apply_patch_and_open_pr_refuses_failed_record() -> None:
+    import pytest
+
+    from service.github_client.app_auth import apply_patch_and_open_pr
+
+    record = RepairRunRecord(
+        job_id="gh-fail-001",
+        repo="mathewgomas/autogpt-agent",
+        pr_number=None,
+        head_sha="deadbeef",
+        outcome="FAIL",
+        invalid=False,
+        utc_started_at="2026-12-04T00:00:00+00:00",
+        utc_finished_at="2026-12-04T00:00:10+00:00",
+        elapsed_s=10.0,
+        config_sha256="cfg",
+        diff_sha256=None,
+        trajectory_hash="traj",
+        failure_report={},
+    )
+    with pytest.raises(ValueError, match="verification gate"):
+        apply_patch_and_open_pr(
+            repo_full_name="mathewgomas/autogpt-agent",
+            base_branch="main",
+            head_sha="deadbeef",
+            record=record,
+        )

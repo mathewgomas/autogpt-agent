@@ -291,26 +291,65 @@ def create_pull_request(
     return data
 
 
+def _summarize_patch_diff(patch_path: Path) -> str:
+    if not patch_path.exists():
+        return "Patch file unavailable"
+    lines = patch_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    files: list[str] = []
+    added = 0
+    removed = 0
+    for line in lines:
+        if line.startswith("+++ b/"):
+            files.append(line[6:])
+        elif line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    file_list = ", ".join(f"`{f}`" for f in files) if files else "`unknown`"
+    return f"Modified {file_list} (`+{added}` / `-{removed}` lines)"
+
+
 def build_pr_body(record: Any) -> str:
     fr = record.failure_report or {}
     telem = record.telemetry or {}
     nodes = ", ".join(fr.get("failing_nodes", [])[:10]) or "N/A"
+    err_types = ", ".join(fr.get("error_types", [])[:10]) or "N/A"
+    patch_summary = (
+        _summarize_patch_diff(Path(record.patch_file))
+        if getattr(record, "patch_file", None)
+        else f"Diff SHA-256 `{record.diff_sha256}`"
+    )
     return f"""### Autonomous Repair (`{record.job_id}`)
 
 Verified fix generated and validated in an isolated workspace before PR creation.
 
-#### Provenance & Verification Gate
+#### Failure Signature & Root Cause
+- **Failure Signature:** `{fr.get("failure_signature_hash", "N/A")}` (`{fr.get("runner", "unknown")}`)
+- **Error Types:** `{err_types}`
+- **Reproduced Targets:** `{nodes}`
+
+#### Patch Summary
+- {patch_summary}
+- **Diff SHA-256:** `{record.diff_sha256}`
+
+#### Verification Results & Provenance
 | Metric | Value |
 |---|---|
 | **Base Commit (`head_sha`)** | `{record.head_sha}` |
-| **Failure Signature** | `{fr.get("failure_signature_hash", "N/A")}` (`{fr.get("runner", "unknown")}`) |
-| **Reproduced Targets** | `{nodes}` |
 | **Config SHA-256** | `{record.config_sha256}` |
 | **Diff SHA-256** | `{record.diff_sha256}` |
 | **Trajectory Hash** | `{record.trajectory_hash}` |
 | **Post-Patch Test Exit** | `{telem.get("post_test_exit_code")}` (`{telem.get("post_test_elapsed_s")}s`) |
 | **LLM Calls / Tokens** | `{telem.get("llm_calls", 0)}` calls / `{telem.get("total_tokens", 0)}` tokens |
 """
+
+
+def _resolve_git_remote(repo_full_name: str, *, api_base: str, transport: HttpTransport) -> str:
+    repo_path = Path(repo_full_name)
+    if repo_path.exists():
+        return str(repo_path.resolve())
+    token = get_installation_token(repo_full_name, api_base=api_base, transport=transport)
+    return f"https://x-access-token:{token}@github.com/{repo_full_name}.git"
 
 
 def apply_patch_and_open_pr(
@@ -322,30 +361,42 @@ def apply_patch_and_open_pr(
     api_base: str = GITHUB_API_DEFAULT,
     transport: HttpTransport = default_http_transport,
 ) -> str:
-    """Apply record.patch_file onto head_sha, push autofix branch, and open a GitHub PR."""
+    """Apply record.patch_file onto head_sha, push fix/repair-<job_id> branch, and open a GitHub PR."""
     if record.outcome != "PASS" or not record.patch_file or not record.diff_sha256:
         raise ValueError("Refusing PR creation: repair record did not pass verification gate")
 
-    token = get_installation_token(repo_full_name, api_base=api_base, transport=transport)
     patch_path = Path(record.patch_file).resolve()
-    branch_name = f"autofix/{record.job_id}"
-    remote_url = f"https://x-access-token:{token}@github.com/{repo_full_name}.git"
+    if not patch_path.exists() or patch_path.stat().st_size == 0:
+        raise ValueError(f"Refusing PR creation: patch file missing or empty ({patch_path})")
+
+    remote_url = _resolve_git_remote(repo_full_name, api_base=api_base, transport=transport)
+    branch_name = f"fix/repair-{record.job_id}"
 
     with tempfile.TemporaryDirectory(prefix="gh_pr_push_") as tmpdir:
-        ws = Path(tmpdir) / "repo"
-        subprocess.run(["git", "clone", "--no-checkout", remote_url, str(ws)], check=True, capture_output=True)
-        subprocess.run(["git", "checkout", "-b", branch_name, head_sha], cwd=ws, check=True, capture_output=True)
-        subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch_path)], cwd=ws, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "autogpt-repair[bot]@users.noreply.github.com"], cwd=ws, check=True)
-        subprocess.run(["git", "config", "user.name", "AutoGPT Repair Agent"], cwd=ws, check=True)
-        subprocess.run(["git", "add", "-A"], cwd=ws, check=True)
+        tmp_root = Path(tmpdir)
+        sys_cfg = tmp_root / "gitconfig_safe"
+        sys_cfg.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_SYSTEM": str(sys_cfg),
+        }
+
+        ws = tmp_root / "repo"
+        subprocess.run(["git", "clone", "--no-checkout", remote_url, str(ws)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", branch_name, head_sha], cwd=ws, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch_path)], cwd=ws, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "autogpt-repair[bot]@users.noreply.github.com"], cwd=ws, env=git_env, check=True)
+        subprocess.run(["git", "config", "user.name", "AutoGPT Repair Agent"], cwd=ws, env=git_env, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=ws, env=git_env, check=True)
         subprocess.run(
             ["git", "commit", "-m", f"fix: automated repair for {head_sha[:10]} ({record.job_id})"],
             cwd=ws,
+            env=git_env,
             check=True,
             capture_output=True,
         )
-        subprocess.run(["git", "push", "-u", "origin", branch_name], cwd=ws, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", branch_name], cwd=ws, env=git_env, check=True, capture_output=True)
 
     pr = create_pull_request(
         repo_full_name,
