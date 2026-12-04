@@ -172,7 +172,56 @@ def summarize_ablation_records(records: list[dict[str, Any]]) -> dict[str, Any]:
             if valid_rows
             else None,
         }
-    return {"arms": by_arm, "total_records": len(records)}
+    cohorts: dict[str, dict[str, Any]] = {}
+    for cohort_name, predicate in (
+        ("memory_disabled", lambda r: r.get("arm") == "unassisted"),
+        (
+            "memory_enabled_no_hit",
+            lambda r: r.get("arm") == "memory_assisted"
+            and int((r.get("telemetry") or {}).get("repair_memory_hits") or 0) == 0,
+        ),
+        (
+            "memory_retrieved",
+            lambda r: r.get("arm") == "memory_assisted"
+            and int((r.get("telemetry") or {}).get("repair_memory_hits") or 0) > 0,
+        ),
+    ):
+        c_rows = [r for r in records if predicate(r)]
+        c_valid = [r for r in c_rows if r.get("outcome") in ("PASS", "FAIL")]
+        c_pass = [r for r in c_rows if r.get("outcome") == "PASS"]
+        cohorts[cohort_name] = {
+            "total_runs": len(c_rows),
+            "valid_runs": len(c_valid),
+            "passes": len(c_pass),
+            "fails": sum(1 for r in c_rows if r.get("outcome") == "FAIL"),
+            "valid_pass_rate": round(len(c_pass) / len(c_valid), 4) if c_valid else 0.0,
+            "avg_llm_calls_valid": round(
+                sum(float((r.get("telemetry") or {}).get("llm_calls") or 0) for r in c_valid) / len(c_valid), 2
+            )
+            if c_valid
+            else None,
+            "avg_total_tokens_valid": round(
+                sum(float((r.get("telemetry") or {}).get("total_tokens") or 0) for r in c_valid) / len(c_valid), 1
+            )
+            if c_valid
+            else None,
+            "avg_elapsed_s_valid": round(
+                sum(float(r.get("elapsed_s") or 0.0) for r in c_valid) / len(c_valid), 3
+            )
+            if c_valid
+            else None,
+        }
+
+    mem_enabled_valid = cohorts["memory_enabled_no_hit"]["valid_runs"] + cohorts["memory_retrieved"]["valid_runs"]
+    mem_hit_valid = cohorts["memory_retrieved"]["valid_runs"]
+    return {
+        "arms": by_arm,
+        "retrieval_cohorts": cohorts,
+        "memory_enabled_runs": mem_enabled_valid,
+        "memory_hit_runs": mem_hit_valid,
+        "memory_hit_rate": round(mem_hit_valid / mem_enabled_valid, 4) if mem_enabled_valid else 0.0,
+        "total_records": len(records),
+    }
 
 
 def _warm_ollama_model(model: str) -> None:
@@ -186,8 +235,8 @@ def _warm_ollama_model(model: str) -> None:
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             resp.read()
-    except Exception:
-        pass
+    except Exception as exc:
+        raise RuntimeError(f"Ollama warm-up failed: {exc}") from exc
 
 
 def run_ablation(
@@ -199,6 +248,11 @@ def run_ablation(
     execute: bool = False,
     timeout_s: int = 240,
 ) -> dict[str, Any]:
+    import os
+    from config import LLM_BASE_URL
+    from providers.zai import resolve_provider_config
+
+    llm_timeout = os.environ.get("LLM_TIMEOUT") or "180"
     selected_seeds = seeds or [1, 2, 3]
     selected_fixtures = [f for f in FIXTURES if not fixture_names or f.name in fixture_names]
 
@@ -214,6 +268,8 @@ def run_ablation(
         "fixtures": [f.name for f in selected_fixtures],
         "execute": execute,
         "timeout_s": timeout_s,
+        "llm_timeout": llm_timeout,
+        "arm_order": "alternating",
     }
     config_sha = compute_config_sha256(config_payload)
     (batch_dir / "config.json").write_text(
@@ -223,14 +279,20 @@ def run_ablation(
     if execute:
         _warm_ollama_model(model)
     records: list[dict[str, Any]] = []
+    stalls = 0
     with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         materialized = {f.name: materialize_fixture(f, tmp_root) for f in selected_fixtures}
 
-        for seed in selected_seeds:
-            for fixture in selected_fixtures:
+        for si, seed in enumerate(selected_seeds):
+            for fi, fixture in enumerate(selected_fixtures):
                 repo_path, head_sha = materialized[fixture.name]
-                for arm, enable_mem in (("unassisted", False), ("memory_assisted", True)):
+                arms = [("unassisted", False), ("memory_assisted", True)]
+                if (si + fi) % 2:
+                    arms.reverse()
+                for arm, enable_mem in arms:
+                    if stalls >= 2:
+                        break
                     job_id = f"v6-{arm[:3]}-{fixture.name}-s{seed}"
                     res = run_repair(
                         RepairRequest(
@@ -247,11 +309,16 @@ def run_ablation(
                         )
                     )
                     rec = {"arm": arm, "fixture": fixture.name, "seed": seed, **asdict(res)}
+                    endpoint = resolve_provider_config(model, default_base_url=LLM_BASE_URL)["endpoint"]
+                    rec.update(model=model, endpoint=endpoint, llm_timeout=llm_timeout)
                     records.append(rec)
+                    calls = (rec.get("telemetry") or {}).get("llm_calls") or 0
+                    stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not calls else 0
 
     summary = {
         "batch_id": batch_id,
         "config_sha256": config_sha,
+        "aborted_early": stalls >= 2,
         **summarize_ablation_records(records),
         "records": records,
     }
