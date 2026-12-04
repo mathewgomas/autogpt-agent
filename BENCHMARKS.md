@@ -75,6 +75,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -618,3 +619,6 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
     - `unassisted` (`7/12` valid, `5` invalid): `5 PASS / 2 FAIL` (`valid_pass_rate=0.7143`, `raw_pass_rate=0.4167`), `memory_hits=0`, `avg_llm_calls_valid=4.86`, `avg_total_tokens_valid=9883.6`, `avg_elapsed_s_valid=102.371`.
     - `memory_assisted` (`8/12` valid, `4` invalid): `3 PASS / 5 FAIL` (`valid_pass_rate=0.3750`, `raw_pass_rate=0.2500`), `memory_hits=9`, `avg_llm_calls_valid=3.75`, `avg_total_tokens_valid=6803.5`, `avg_elapsed_s_valid=86.167`.
   - **Interpretation:** Memory retrieval actively fired (`9` hits) and reduced valid-run calls (`-22.8%`), tokens (`-31.2%`), and elapsed time (`-15.8%`), while valid pass rate was lower (`37.5%` vs. `71.4%`) across the `15` valid runs; per-fixture hit-tier and invalid-run causes require decomposition before drawing causal conclusions.
+- **V4.10 Live GitHub Repository PR Trial (`job_id=gh-8099908fcb-c543639a`, `2026-12-04`):**
+  - **Scope & Provenance:** `repo=mathewgomas/autogpt-repair-sandbox`, `head_sha=8099908fcbb66d020091e6dd26dfad6ae79443b8`, `config_sha256=a2b9e26168a060408e820923d90abd933aced409a389fde0fcb7da915bd31dab`, `diff_sha256=1a385376d447f60406f7c8723c920c647911349344cfbe3a0472d5131ad0e401`, `trajectory_hash=eb928e863f199297`.
+  - **Measured Result:** `status=PASS` (`invalid=false`), `model=qwen2.5-coder:1.5b`, `llm_calls=2`, `total_tokens=3370`, `elapsed_s=58.471`, branch `fix/repair-gh-8099908fcb-c543639a` pushed and PR `#1` opened at `https://github.com/mathewgomas/autogpt-repair-sandbox/pull/1`.
