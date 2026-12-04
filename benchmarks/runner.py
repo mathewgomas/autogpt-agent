@@ -265,6 +265,7 @@ def _run_agent_default(
     telem_fd, telem_path = tempfile.mkstemp(prefix="agent_telemetry_", suffix=".json")
     os.close(telem_fd)
     env["AGENT_TELEMETRY_PATH"] = telem_path
+    env["PYTHONUNBUFFERED"] = "1"
     payload = f"{task_prompt}\n{workdir}\nn\n"
     try:
         res = subprocess.run(

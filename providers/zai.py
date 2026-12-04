@@ -110,6 +110,7 @@ class EpisodeTracker:
                 "provider_error": turn.provider_error,
             }
         )
+        self.save()
 
     def to_metadata(self) -> Dict[str, Any]:
         return {

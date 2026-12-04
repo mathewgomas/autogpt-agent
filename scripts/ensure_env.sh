@@ -10,15 +10,15 @@ if ! getent hosts registry.ollama.ai >/dev/null 2>&1; then
 fi
 
 # 2. Ensure Ollama daemon is running on port 11434
-if ! curl -sf http://127.0.0.1:11434/ >/dev/null 2>&1; then
+if ! curl -sf -m 5 http://127.0.0.1:11434/ >/dev/null 2>&1; then
     echo "[net-auto] Starting Ollama daemon..."
     if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
-        sudo systemctl start ollama || (nohup ollama serve >/tmp/ollama.log 2>&1 &)
+        sudo systemctl start ollama || (nohup ollama serve >>"$HOME/ollama.log" 2>&1 &)
     else
-        nohup ollama serve >/tmp/ollama.log 2>&1 &
+        nohup ollama serve >>"$HOME/ollama.log" 2>&1 &
     fi
     for i in {1..10}; do
-        if curl -sf http://127.0.0.1:11434/ >/dev/null 2>&1; then
+        if curl -sf -m 5 http://127.0.0.1:11434/ >/dev/null 2>&1; then
             echo "[net-auto] Ollama API is online at 127.0.0.1:11434"
             break
         fi
