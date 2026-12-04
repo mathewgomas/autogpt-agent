@@ -57,3 +57,12 @@ def test_verify_workspace_patch_gates_pass_and_fail(tmp_path: Path) -> None:
     assert passed_after is True
     assert rc_after == 0
     assert classify_failure("pytest", cmd, 1, "E   AssertionError: boom").error_types == ["AssertionError"]
+
+
+def test_missing_local_path_does_not_fallback_to_github(tmp_path: Path) -> None:
+    import pytest
+
+    from repair_skill.runner import clone_at_commit
+
+    with pytest.raises(FileNotFoundError, match="Local repository path does not exist"):
+        clone_at_commit("/tmp/nonexistent_repo_for_guard_test", "deadbeef", tmp_path / "ws")

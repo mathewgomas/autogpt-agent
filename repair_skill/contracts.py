@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 OUTCOME_CLASSES = ("PASS", "FAIL", "PROVIDER_ERROR", "TIMEOUT", "INVALID_ENV")
+RepoType = Literal["auto", "local", "github"]
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class FailureReport:
 class RepairRequest:
     repo: str
     head_sha: str
+    repo_type: RepoType = "auto"
     pr_number: int | None = None
     test_cmd: str | None = None
     provider: str | None = None

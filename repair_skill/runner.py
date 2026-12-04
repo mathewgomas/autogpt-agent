@@ -54,12 +54,27 @@ def run_subprocess(
         return 124, f"{partial}\n[TIMEOUT after {timeout_s}s]", time.perf_counter() - t0
 
 
-def clone_at_commit(repo: str, head_sha: str, workspace: Path, pr_number: int | None = None) -> None:
+def _looks_like_local_path(repo: str) -> bool:
+    return repo.startswith(("/", "./", "../", "~")) or Path(repo).exists()
+
+
+def clone_at_commit(
+    repo: str,
+    head_sha: str,
+    workspace: Path,
+    pr_number: int | None = None,
+    *,
+    repo_type: str = "auto",
+) -> None:
     """Clone local path or GitHub repo into workspace and checkout exact head_sha."""
-    repo_path = Path(repo)
-    if repo_path.exists():
+    if repo.startswith("file://"):
+        clone_url = repo
+    elif repo_type == "local" or (repo_type == "auto" and _looks_like_local_path(repo)):
+        repo_path = Path(repo).expanduser()
+        if not repo_path.exists():
+            raise FileNotFoundError(f"Local repository path does not exist: {repo_path}")
         clone_url = str(repo_path.resolve())
-    elif repo.startswith(("https://", "git@", "file://")):
+    elif repo.startswith(("https://", "git@")):
         clone_url = repo
     else:
         try:
@@ -195,7 +210,7 @@ def run_repair(request: RepairRequest) -> RepairResult:
     outcome = "INVALID_ENV"
 
     try:
-        clone_at_commit(request.repo, request.head_sha, workspace, pr_number=request.pr_number)
+        clone_at_commit(request.repo, request.head_sha, workspace, pr_number=request.pr_number, repo_type=request.repo_type)
         runner_kind, test_cmd = detect_test_command(workspace, request.test_cmd)
 
         base_rc, base_out, base_elapsed = run_subprocess(test_cmd, cwd=workspace, timeout_s=180)
