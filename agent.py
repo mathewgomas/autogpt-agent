@@ -1154,14 +1154,45 @@ def failing_test_source(cwd: str, failure: str) -> str:
     return ""
 
 
+def _recover_unindented_function_body(code: str) -> str:
+    """Indent flat column-0 body lines when a model omits indentation after a single def header."""
+    lines = code.splitlines()
+    if len(lines) < 2:
+        return code
+    first = lines[0].lstrip()
+    if not (first.startswith(("def ", "async def ")) and first.rstrip().endswith(":")):
+        return code
+    body_lines = [ln for ln in lines[1:] if ln.strip()]
+    if not body_lines or any(ln.startswith((" ", "\t")) for ln in body_lines):
+        return code
+    if any(ln.startswith(("def ", "async def ", "class ", "@")) for ln in body_lines):
+        return code
+    reindented = [lines[0]] + [f"    {ln}" if ln.strip() else "" for ln in lines[1:]]
+    return "\n".join(reindented)
+
+
 def apply_function_rewrite(
     src: str, fn: str, code: str
 ) -> Tuple[Optional[str], Optional[str]]:
     """Replace one existing top-level function or class method."""
     try:
         old_tree = ast.parse(src)
-        normalized_code = textwrap.dedent(code).strip('\n')
+    except SyntaxError as exc:
+        return None, f"Syntax error: {exc}"
+
+    normalized_code = textwrap.dedent(code).strip('\n')
+    try:
         new_tree = ast.parse(normalized_code)
+    except IndentationError as exc:
+        if "expected an indented block" in str(exc):
+            recovered = _recover_unindented_function_body(normalized_code)
+            try:
+                new_tree = ast.parse(recovered)
+                normalized_code = recovered
+            except SyntaxError as inner_exc:
+                return None, f"Syntax error: {inner_exc}"
+        else:
+            return None, f"Syntax error: {exc}"
     except SyntaxError as exc:
         return None, f"Syntax error: {exc}"
 

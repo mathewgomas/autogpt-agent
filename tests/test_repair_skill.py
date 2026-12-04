@@ -66,3 +66,32 @@ def test_missing_local_path_does_not_fallback_to_github(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError, match="Local repository path does not exist"):
         clone_at_commit("/tmp/nonexistent_repo_for_guard_test", "deadbeef", tmp_path / "ws")
+
+
+def test_build_prompt_sanitizes_local_tmp_repo_path(tmp_path: Path) -> None:
+    from repair_skill.build_prompt import build_single_line_task_prompt
+    from repair_skill.contracts import FailureReport
+
+    report = FailureReport(
+        runner="pytest",
+        command=["pytest", "-q"],
+        exit_code=1,
+        failing_files=["test_calculator.py"],
+        failing_nodes=["test_calculator.py::test_add"],
+        error_types=["AssertionError"],
+        failure_signature_hash="079ed7b94c207862",
+        excerpt="AssertionError",
+    )
+    prompt = build_single_line_task_prompt(str(tmp_path / "wrong_operator"), "4b661e72bde3", report)
+    assert str(tmp_path) not in prompt
+    assert "wrong_operator @ 4b661e72bde3" in prompt
+
+
+def test_apply_function_rewrite_recovers_unindented_body() -> None:
+    from agent import apply_function_rewrite
+
+    src = "def add(a: int, b: int) -> int:\n    return a - b\n"
+    flat_candidate = "def add(a: int, b: int) -> int:\nreturn a + b"
+    updated, err = apply_function_rewrite(src, "add", flat_candidate)
+    assert err is None
+    assert updated == "def add(a: int, b: int) -> int:\n    return a + b\n"
