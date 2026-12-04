@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Controlled A/B benchmark evaluating repair_skill with vs. without repair_memory."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from repair_skill import RepairRequest, compute_config_sha256, run_repair  # noqa: E402
+
+
+@dataclass(frozen=True)
+class BenchmarkFixture:
+    name: str
+    error_type: str
+    files: dict[str, str]
+
+
+FIXTURES: tuple[BenchmarkFixture, ...] = (
+    BenchmarkFixture(
+        name="wrong_operator",
+        error_type="AssertionError",
+        files={
+            "calculator.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "test_calculator.py": "from calculator import add\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n",
+        },
+    ),
+    BenchmarkFixture(
+        name="off_by_one",
+        error_type="AssertionError",
+        files={
+            "paginator.py": (
+                "def paginate(items: list[int], page: int, size: int) -> list[int]:\n"
+                "    start = page * size\n"
+                "    return items[start : start + size]\n"
+            ),
+            "test_paginator.py": (
+                "from paginator import paginate\n\n"
+                "def test_first_page() -> None:\n"
+                "    assert paginate([10, 20, 30, 40], page=1, size=2) == [10, 20]\n"
+            ),
+        },
+    ),
+    BenchmarkFixture(
+        name="missing_return",
+        error_type="AssertionError",
+        files={
+            "slugify.py": (
+                "def normalize_slug(text: str) -> str:\n"
+                "    cleaned = text.strip().lower().replace(' ', '-')\n"
+            ),
+            "test_slugify.py": (
+                "from slugify import normalize_slug\n\n"
+                "def test_normalize_slug() -> None:\n"
+                "    assert normalize_slug('  Hello World ') == 'hello-world'\n"
+            ),
+        },
+    ),
+    BenchmarkFixture(
+        name="attribute_typo",
+        error_type="AttributeError",
+        files={
+            "profile.py": (
+                "class UserProfile:\n"
+                "    def __init__(self, username: str) -> None:\n"
+                "        self.username = username\n\n"
+                "    def display_name(self) -> str:\n"
+                "        return f'@{self.usrname}'\n"
+            ),
+            "test_profile.py": (
+                "from profile import UserProfile\n\n"
+                "def test_display_name() -> None:\n"
+                "    assert UserProfile('ada').display_name() == '@ada'\n"
+            ),
+        },
+    ),
+    BenchmarkFixture(
+        name="wrong_import",
+        error_type="AttributeError",
+        files={
+            "loader.py": (
+                "import json\n\n"
+                "def parse_payload(raw: str) -> dict:\n"
+                "    return json.load(raw)\n"
+            ),
+            "test_loader.py": (
+                "from loader import parse_payload\n\n"
+                "def test_parse_payload() -> None:\n"
+                "    assert parse_payload('{\"ok\": true}') == {'ok': True}\n"
+            ),
+        },
+    ),
+    BenchmarkFixture(
+        name="key_lookup_bug",
+        error_type="KeyError",
+        files={
+            "settings.py": (
+                "def get_timeout_ms(cfg: dict[str, int]) -> int:\n"
+                "    return cfg['timeout_ms']\n"
+            ),
+            "test_settings.py": (
+                "from settings import get_timeout_ms\n\n"
+                "def test_default_timeout() -> None:\n"
+                "    assert get_timeout_ms({}) == 5000\n"
+            ),
+        },
+    ),
+)
+
+
+def materialize_fixture(fixture: BenchmarkFixture, root: Path) -> tuple[Path, str]:
+    """Create a clean single-commit git repo for fixture and return (repo_path, head_sha)."""
+    repo_dir = root / fixture.name
+    if repo_dir.exists():
+        shutil.rmtree(repo_dir)
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "bench@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Bench"], cwd=repo_dir, check=True)
+    for rel_path, content in fixture.files.items():
+        target = repo_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", f"fixture: {fixture.name}"], cwd=repo_dir, check=True, capture_output=True)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+    return repo_dir, head_sha
+
+
+def summarize_ablation_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize raw vs. valid-run outcomes and efficiency per arm."""
+    by_arm: dict[str, dict[str, Any]] = {}
+    for arm in ("unassisted", "memory_assisted"):
+        arm_rows = [r for r in records if r.get("arm") == arm]
+        valid_rows = [r for r in arm_rows if r.get("outcome") in ("PASS", "FAIL")]
+        pass_rows = [r for r in arm_rows if r.get("outcome") == "PASS"]
+        hits = sum(1 for r in arm_rows if int((r.get("telemetry") or {}).get("repair_memory_hits") or 0) > 0)
+        by_arm[arm] = {
+            "total_runs": len(arm_rows),
+            "valid_runs": len(valid_rows),
+            "passes": len(pass_rows),
+            "fails": sum(1 for r in arm_rows if r.get("outcome") == "FAIL"),
+            "invalid_runs": sum(1 for r in arm_rows if r.get("invalid")),
+            "raw_pass_rate": round(len(pass_rows) / len(arm_rows), 4) if arm_rows else 0.0,
+            "valid_pass_rate": round(len(pass_rows) / len(valid_rows), 4) if valid_rows else 0.0,
+            "memory_hits": hits,
+            "avg_llm_calls_valid": round(
+                sum(float((r.get("telemetry") or {}).get("llm_calls") or 0) for r in valid_rows) / len(valid_rows), 2
+            )
+            if valid_rows
+            else None,
+            "avg_total_tokens_valid": round(
+                sum(float((r.get("telemetry") or {}).get("total_tokens") or 0) for r in valid_rows) / len(valid_rows), 1
+            )
+            if valid_rows
+            else None,
+            "avg_elapsed_s_valid": round(
+                sum(float(r.get("elapsed_s") or 0.0) for r in valid_rows) / len(valid_rows), 3
+            )
+            if valid_rows
+            else None,
+        }
+    return {"arms": by_arm, "total_records": len(records)}
+
+
+def run_ablation(
+    *,
+    model: str = "qwen2.5-coder:1.5b",
+    seeds: list[int] | None = None,
+    fixture_names: list[str] | None = None,
+    output_dir: str = "results/v6_memory_ablation",
+    execute: bool = False,
+    timeout_s: int = 180,
+) -> dict[str, Any]:
+    selected_seeds = seeds or [1, 2, 3]
+    selected_fixtures = [f for f in FIXTURES if not fixture_names or f.name in fixture_names]
+
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    batch_dir = out_root / batch_id
+    batch_dir.mkdir(parents=True, exist_ok=True)
+
+    config_payload = {
+        "model": model,
+        "seeds": selected_seeds,
+        "fixtures": [f.name for f in selected_fixtures],
+        "execute": execute,
+        "timeout_s": timeout_s,
+    }
+    config_sha = compute_config_sha256(config_payload)
+    (batch_dir / "config.json").write_text(
+        json.dumps({"config_sha256": config_sha, **config_payload}, indent=2), encoding="utf-8"
+    )
+
+    records: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        materialized = {f.name: materialize_fixture(f, tmp_root) for f in selected_fixtures}
+
+        for seed in selected_seeds:
+            for fixture in selected_fixtures:
+                repo_path, head_sha = materialized[fixture.name]
+                for arm, enable_mem in (("unassisted", False), ("memory_assisted", True)):
+                    job_id = f"v6-{arm[:3]}-{fixture.name}-s{seed}"
+                    res = run_repair(
+                        RepairRequest(
+                            repo=str(repo_path),
+                            repo_type="local",
+                            head_sha=head_sha,
+                            model=model,
+                            seed=seed,
+                            timeout_s=timeout_s,
+                            enable_repair_memory=enable_mem,
+                            output_dir=str(batch_dir / "runs"),
+                            execute=execute,
+                            job_id=job_id,
+                        )
+                    )
+                    rec = {"arm": arm, "fixture": fixture.name, "seed": seed, **asdict(res)}
+                    records.append(rec)
+
+    summary = {
+        "batch_id": batch_id,
+        "config_sha256": config_sha,
+        **summarize_ablation_records(records),
+        "records": records,
+    }
+    (batch_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run controlled V6 repair-memory A/B benchmark.")
+    parser.add_argument("--model", default="qwen2.5-coder:1.5b")
+    parser.add_argument("--seeds", default="1,2,3", help="Comma-separated integer seeds")
+    parser.add_argument("--fixtures", default="", help="Optional comma-separated fixture subset")
+    parser.add_argument("--output-dir", default="results/v6_memory_ablation")
+    parser.add_argument("--timeout-s", type=int, default=180)
+    parser.add_argument("--execute", action="store_true", help="Run live LLM repairs (default: dry-run)")
+    args = parser.parse_args(argv)
+
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    fixtures = [f.strip() for f in args.fixtures.split(",") if f.strip()] or None
+    summary = run_ablation(
+        model=args.model,
+        seeds=seeds,
+        fixture_names=fixtures,
+        output_dir=args.output_dir,
+        execute=args.execute,
+        timeout_s=args.timeout_s,
+    )
+    print(json.dumps({"batch_id": summary["batch_id"], "config_sha256": summary["config_sha256"], "arms": summary["arms"]}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
