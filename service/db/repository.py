@@ -641,7 +641,7 @@ def get_metrics_latency(dsn: str | None = None) -> dict[str, Any]:
 
 
 def get_metrics_memory(dsn: str | None = None) -> dict[str, Any]:
-    """Compare valid run efficiency (calls, tokens, elapsed_s, pass rate) with vs. without memory hits."""
+    """Compare valid run efficiency separating Memory Enabled vs. Memory Retrieved cohorts."""
     sql = """
     SELECT
         CASE
@@ -660,8 +660,63 @@ def get_metrics_memory(dsn: str | None = None) -> dict[str, Any]:
     GROUP BY cohort
     ORDER BY cohort ASC;
     """
+    retrieval_sql = """
+    WITH classified AS (
+        SELECT
+            j.status,
+            t.llm_calls,
+            t.total_tokens,
+            t.elapsed_s,
+            COALESCE((t.raw_record->'telemetry'->>'repair_memory_hits')::int, 0) AS hits,
+            CASE
+                WHEN LOWER(COALESCE(
+                    t.raw_record->'telemetry'->>'enable_repair_memory',
+                    t.raw_record->'config'->>'enable_repair_memory',
+                    'true'
+                )) = 'false'
+                THEN FALSE
+                ELSE TRUE
+            END AS memory_enabled
+        FROM repair_jobs j
+        JOIN repair_telemetry t ON t.job_id = j.job_id
+        WHERE j.status IN ('PASS', 'FAIL')
+    )
+    SELECT
+        CASE
+            WHEN NOT memory_enabled THEN 'memory_disabled'
+            WHEN hits > 0 THEN 'memory_retrieved'
+            ELSE 'memory_enabled_no_hit'
+        END AS cohort,
+        COUNT(*)::int AS valid_runs,
+        COUNT(*) FILTER (WHERE status = 'PASS')::int AS passes,
+        ROUND(
+            (COUNT(*) FILTER (WHERE status = 'PASS'))::numeric / NULLIF(COUNT(*), 0),
+            4
+        )::float AS pass_rate,
+        ROUND(AVG(llm_calls)::numeric, 2)::float AS avg_llm_calls,
+        ROUND(AVG(total_tokens)::numeric, 1)::float AS avg_total_tokens,
+        ROUND(AVG(elapsed_s)::numeric, 3)::float AS avg_elapsed_s
+    FROM classified
+    GROUP BY 1
+    ORDER BY 1 ASC;
+    """
     with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
         with conn.cursor() as cur:
             cur.execute(sql)
             rows = [dict(r) for r in cur.fetchall()]
-    return {"cohorts": rows}
+            cur.execute(retrieval_sql)
+            retrieval_rows = [dict(r) for r in cur.fetchall()]
+
+    by_cohort = {r["cohort"]: r for r in retrieval_rows}
+    retrieved_runs = int((by_cohort.get("memory_retrieved") or {}).get("valid_runs") or 0)
+    enabled_no_hit_runs = int((by_cohort.get("memory_enabled_no_hit") or {}).get("valid_runs") or 0)
+    memory_enabled_runs = retrieved_runs + enabled_no_hit_runs
+    memory_hit_rate = round(retrieved_runs / memory_enabled_runs, 4) if memory_enabled_runs > 0 else 0.0
+
+    return {
+        "memory_enabled_runs": memory_enabled_runs,
+        "memory_hit_runs": retrieved_runs,
+        "memory_hit_rate": memory_hit_rate,
+        "retrieval_cohorts": retrieval_rows,
+        "cohorts": rows,
+    }

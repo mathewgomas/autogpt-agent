@@ -227,6 +227,7 @@ def _default_chat_completion(
     model: str,
     messages: list[dict[str, str]],
     seed: int,
+    temperature: float = 0.0,
     timeout_s: float = 120.0,
 ) -> dict[str, Any]:
     base_url = (
@@ -238,7 +239,7 @@ def _default_chat_completion(
     payload = {
         "model": model,
         "messages": messages,
-        "temperature": 0.0,
+        "temperature": temperature,
         "seed": seed,
         "stream": False,
     }
@@ -304,8 +305,14 @@ def generate_patch(
         parts.append(state.memory_hint.strip())
     if state.rejections:
         last_rej = state.rejections[-1]
+        no_diff_warn = (
+            " IMPORTANT: Your previous output was byte-for-byte identical to the buggy function. "
+            "You MUST change the boundary condition, operator, or expression so the failing assertion passes."
+            if last_rej.category == "no_diff"
+            else ""
+        )
         parts.append(
-            f"Previous attempt #{last_rej.attempt} failed ({last_rej.category}): {last_rej.detail}\n"
+            f"Previous attempt #{last_rej.attempt} failed ({last_rej.category}): {last_rej.detail}{no_diff_warn}\n"
             f"{last_rej.test_output_excerpt[-800:]}"
         )
     parts.append(
@@ -323,12 +330,22 @@ def generate_patch(
 
     caller = llm_fn or _default_chat_completion
     try:
-        resp = caller(
-            model=state.model,
-            messages=messages,
-            seed=state.seed + state.llm_calls,
-            timeout_s=llm_timeout_s,
-        )
+        retry_temp = min(0.45, 0.22 * len(state.rejections))
+        try:
+            resp = caller(
+                model=state.model,
+                messages=messages,
+                seed=state.seed + state.llm_calls,
+                temperature=retry_temp,
+                timeout_s=llm_timeout_s,
+            )
+        except TypeError:
+            resp = caller(
+                model=state.model,
+                messages=messages,
+                seed=state.seed + state.llm_calls,
+                timeout_s=llm_timeout_s,
+            )
     except Exception as exc:
         state.provider_error = f"{type(exc).__name__}: {exc}"
         return None

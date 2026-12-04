@@ -119,6 +119,8 @@ DASHBOARD_HTML = """<!doctype html>
   <h1>AutoGPT GitHub Repair — Evidence &amp; Telemetry Dashboard</h1>
   <p style="color:#94a3b8">Separates raw primary outcomes from execution-invalid provider/environment runs.</p>
   <div class="grid" id="summary-cards"></div>
+  <h2>Memory Retrieval Cohorts (Memory Enabled vs. Memory Retrieved)</h2>
+  <table id="memory-cohorts-table"><thead><tr><th>Cohort</th><th>Valid Runs</th><th>Passes</th><th>Pass Rate</th><th>Avg Calls</th><th>Avg Tokens</th><th>Avg Elapsed (s)</th></tr></thead><tbody></tbody></table>
   <h2>Model Performance</h2>
   <table id="models-table"><thead><tr><th>Model</th><th>Provider</th><th>Attempts</th><th>Passes</th><th>Invalid</th><th>Tokens</th><th>Avg Elapsed (s)</th></tr></thead><tbody></tbody></table>
   <h2>Failure Types</h2>
@@ -127,9 +129,10 @@ DASHBOARD_HTML = """<!doctype html>
   <table id="jobs-table"><thead><tr><th>Job ID</th><th>Repo</th><th>Status</th><th>Signature</th><th>Diff SHA-256</th><th>PR</th></tr></thead><tbody></tbody></table>
   <script>
     async function load() {
-      const [sum, lat, mods, fails, jobs] = await Promise.all([
+      const [sum, lat, mem, mods, fails, jobs] = await Promise.all([
         fetch('/metrics/summary').then(r => r.json()),
         fetch('/metrics/latency').then(r => r.json()),
+        fetch('/metrics/memory').then(r => r.json()),
         fetch('/metrics/models').then(r => r.json()),
         fetch('/metrics/failures').then(r => r.json()),
         fetch('/jobs?limit=15').then(r => r.json()),
@@ -146,12 +149,15 @@ DASHBOARD_HTML = """<!doctype html>
         ['Provider Error Rate', ((sum.provider_error_rate || 0) * 100).toFixed(1) + '%'],
         ['Invalid Env Rate', ((sum.invalid_env_rate || 0) * 100).toFixed(1) + '%'],
         ['Memory Entries', sum.memory_entries],
-        ['Memory Hits / Assisted', `${sum.memory_hits || 0} / ${sum.memory_assisted_repairs || 0}`],
+        ['Memory Hit Rate (Retrieved / Enabled)', `${mem.memory_hit_runs || 0} / ${mem.memory_enabled_runs || 0} (${((mem.memory_hit_rate || 0) * 100).toFixed(1)}%)`],
         ['P50 Latency (s)', lat.p50_s ?? 'N/A'],
         ['P95 Latency (s)', lat.p95_s ?? 'N/A'],
       ];
       document.getElementById('summary-cards').innerHTML = cards.map(
         ([k, v]) => `<div class="card"><div class="label">${k}</div><div class="val">${v}</div></div>`
+      ).join('');
+      document.querySelector('#memory-cohorts-table tbody').innerHTML = (mem.retrieval_cohorts || []).map(
+        c => `<tr><td><code>${c.cohort}</code></td><td>${c.valid_runs}</td><td>${c.passes}</td><td>${((c.pass_rate || 0) * 100).toFixed(1)}%</td><td>${c.avg_llm_calls ?? ''}</td><td>${c.avg_total_tokens ?? ''}</td><td>${c.avg_elapsed_s ?? ''}</td></tr>`
       ).join('');
       document.querySelector('#models-table tbody').innerHTML = (mods.models || []).map(
         m => `<tr><td><code>${m.model}</code></td><td>${m.provider}</td><td>${m.attempts}</td><td>${m.passes}</td><td>${m.invalid_runs}</td><td>${m.tokens}</td><td>${m.avg_elapsed_s ?? ''}</td></tr>`
