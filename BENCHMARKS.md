@@ -81,6 +81,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -657,3 +658,13 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
     - `unassisted` (`12/12` valid, `0` invalid): `10 PASS / 2 FAIL` (`valid_pass_rate=0.8333`, `raw_pass_rate=0.8333`), `memory_hits=0`, `avg_llm_calls_valid=3.25`, `avg_total_tokens_valid=4686.6`, `avg_elapsed_s_valid=44.092`.
     - `memory_assisted` (`12/12` valid, `0` invalid): `12 PASS / 0 FAIL` (`valid_pass_rate=1.0000`, `raw_pass_rate=1.0000`), `memory_hits=9` (`memory_hit_rate=0.7500`), `avg_llm_calls_valid=1.00`, `avg_total_tokens_valid=427.4`, `avg_elapsed_s_valid=3.922`.
   - **Interpretation:** Separates `memory_retrieved` (`9/9` hits across seeded fixtures) from `memory_enabled_no_hit` (`3/3` negative-control runs on `attribute_typo`) under identical `ENABLE_REPAIR_STATE_GRAPH=1` runtime settings, showing single-call (`1.00`), sub-500-token (`427.4`), sub-4s (`3.922s`) resolution when prior verified patches are retrieved.
+- **V12 Within-Fixture 3-Condition Causal Memory Ablation (`batch_id=20261204T105814Z`, `2026-12-04`):**
+  - **Config & Runtime Environment:** `ENABLE_REPAIR_STATE_GRAPH=1`, `model=qwen2.5-coder:1.5b`, `LLAMA_ARG_CACHE_RAM=512`, `OLLAMA_KEEP_ALIVE=24h`, `LLM_TIMEOUT=120`, `fixtures=[wrong_operator, off_by_one]`, `seeds=[1, 2, 3]` across 3 isolated store states (`18` valid runs, `0` invalid): (1) `memory_disabled` (`enable_repair_memory=False`), (2) `memory_enabled_empty_store` (`TRUNCATE TABLE repair_memory RESTART IDENTITY`, `0` rows), and (3) `memory_enabled_seeded` (seeded exclusively with `seed-v12-wrong_operator` `id=1` and `seed-v12-off_by_one` `id=2`).
+  - **Measured Results (`off_by_one`, `3` seeds per condition):**
+    - `memory_disabled`: `0/3 PASS` (`0.0000`), `avg_llm_calls=10.67`, `avg_total_tokens=19882.3`, `avg_elapsed_s=197.87` (`100%` fell back to `state_graph_fallback`).
+    - `memory_enabled_empty_store` (`hits=0`, `ids=[]`): `1/3 PASS` (`0.3333`), `avg_llm_calls=9.33`, `avg_total_tokens=15439.0`, `avg_elapsed_s=141.17` (`100%` fell back to `state_graph_fallback`).
+    - `memory_enabled_seeded` (`hits=1`, `matched_job_ids=['seed-v12-off_by_one']`): `3/3 PASS` (`1.0000`), `avg_llm_calls=1.00`, `avg_total_tokens=506.0`, `avg_elapsed_s=3.37` (`100%` solved directly in `state_graph` on call 1).
+  - **Measured Results (`wrong_operator`, `3` seeds per condition):**
+    - `memory_disabled` & `memory_enabled_empty_store`: `3/3 PASS` (`1.0000`), `avg_llm_calls=1.00`, `avg_total_tokens=273.0`, `avg_elapsed_s=2.6–4.2s`.
+    - `memory_enabled_seeded` (`hits=1`, `matched_job_ids=['seed-v12-wrong_operator']`): `3/3 PASS` (`1.0000`), `avg_llm_calls=1.00`, `avg_total_tokens=361.0` (`+88` prompt tokens), `avg_elapsed_s=3.20`.
+  - **Interpretation:** Proves within identical `(fixture, seed)` pairs against an isolated empty store that retrieved memory—not merely enabling the memory subsystem—eliminates `state_graph_fallback` on `off_by_one` (`0/3` and `1/3` -> `3/3`, `-96.7%` tokens vs. empty store), while adding only ~88 tokens of prompt overhead on already-1-call fixtures like `wrong_operator`.
