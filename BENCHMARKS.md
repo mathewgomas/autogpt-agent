@@ -74,6 +74,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -611,3 +612,9 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
   - **Measured Results:**
     - `unassisted` (`n=4` valid): `2 PASS / 2 FAIL` (`valid_pass_rate=0.50`), `memory_hits=0`, `avg_llm_calls=3.50`, `avg_total_tokens=5696.0`, `avg_elapsed_s=59.379` (`attribute_typo`: `2/2 PASS` in `2` calls / `~2916` tokens; `wrong_operator`: `0/2 PASS` in `4–6` calls).
     - `memory_assisted` (`n=4` valid): `2 PASS / 2 FAIL` (`valid_pass_rate=0.50`), `memory_hits=2`, `avg_llm_calls=3.00`, `avg_total_tokens=4329.0`, `avg_elapsed_s=35.002` (`attribute_typo`: `2/2 PASS` with `hits=0`; `wrong_operator`: `0/2 PASS` with `hits=1`, reducing `s=1` calls from `6` to `4` and tokens from `11652` to `5724`).
+- **V6 Multi-Fixture Repair-Memory A/B Batch (`batch_id=20261204T024605Z`, `2026-12-04`):**
+  - **Config & Scope:** `config_sha256=9b7b44c4a1af392bad278684f5872cec663ea7259bde42d890732b151bfc4255`, `model=qwen2.5-coder:1.5b`, `fixtures=[wrong_operator, off_by_one, missing_return, attribute_typo]`, `seeds=[1, 2, 3]` (`24` total runs: `15` valid runs, `9` invalid runs).
+  - **Measured Results:**
+    - `unassisted` (`7/12` valid, `5` invalid): `5 PASS / 2 FAIL` (`valid_pass_rate=0.7143`, `raw_pass_rate=0.4167`), `memory_hits=0`, `avg_llm_calls_valid=4.86`, `avg_total_tokens_valid=9883.6`, `avg_elapsed_s_valid=102.371`.
+    - `memory_assisted` (`8/12` valid, `4` invalid): `3 PASS / 5 FAIL` (`valid_pass_rate=0.3750`, `raw_pass_rate=0.2500`), `memory_hits=9`, `avg_llm_calls_valid=3.75`, `avg_total_tokens_valid=6803.5`, `avg_elapsed_s_valid=86.167`.
+  - **Interpretation:** Memory retrieval actively fired (`9` hits) and reduced valid-run calls (`-22.8%`), tokens (`-31.2%`), and elapsed time (`-15.8%`), while valid pass rate was lower (`37.5%` vs. `71.4%`) across the `15` valid runs; per-fixture hit-tier and invalid-run causes require decomposition before drawing causal conclusions.
