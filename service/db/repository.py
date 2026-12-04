@@ -333,3 +333,103 @@ def get_job_with_telemetry(job_id: str, dsn: str | None = None) -> dict[str, Any
             cur.execute(sql, (job_id,))
             row = cur.fetchone()
             return dict(row) if row else None
+
+
+def lookup_similar_repairs(
+    *,
+    failure_signature_hash: str,
+    repo_full_name: str,
+    runner: str,
+    error_types: list[str] | None = None,
+    limit: int = 2,
+    dsn: str | None = None,
+) -> list[dict[str, Any]]:
+    """Retrieve prior verified repairs ranked by exact failure signature, repo, and error_types overlap."""
+    resolved_dsn = (dsn or os.environ.get("DATABASE_URL", "")).strip()
+    if not resolved_dsn:
+        return []
+
+    clean_errors = [str(e).strip() for e in (error_types or []) if str(e).strip()]
+    sql = """
+    SELECT
+        id,
+        failure_signature_hash,
+        repo_full_name,
+        runner,
+        error_types,
+        diff_sha256,
+        verified_patch,
+        job_id,
+        created_at,
+        CASE
+            WHEN failure_signature_hash = %s THEN 1
+            WHEN repo_full_name = %s AND runner = %s THEN 2
+            ELSE 3
+        END AS match_tier
+    FROM repair_memory
+    WHERE failure_signature_hash = %s
+       OR (
+            runner = %s
+            AND (
+                repo_full_name = %s
+                OR (
+                    jsonb_array_length(%s::jsonb) > 0
+                    AND EXISTS (
+                        SELECT 1
+                        FROM jsonb_array_elements_text(error_types) AS et(val)
+                        WHERE et.val = ANY(%s::text[])
+                    )
+                )
+            )
+       )
+    ORDER BY match_tier ASC, created_at DESC, id DESC
+    LIMIT %s;
+    """
+    fetch_limit = max(limit * 3, 6)
+    with psycopg.connect(resolved_dsn, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                sql,
+                (
+                    failure_signature_hash,
+                    repo_full_name,
+                    runner,
+                    failure_signature_hash,
+                    runner,
+                    repo_full_name,
+                    json.dumps(clean_errors),
+                    clean_errors,
+                    fetch_limit,
+                ),
+            )
+            rows = cur.fetchall()
+
+    deduped: list[dict[str, Any]] = []
+    seen_diffs: set[str] = set()
+    for row in rows:
+        item = dict(row)
+        diff_hash = str(item.get("diff_sha256") or "")
+        if diff_hash and diff_hash in seen_diffs:
+            continue
+        if diff_hash:
+            seen_diffs.add(diff_hash)
+        deduped.append(item)
+        if len(deduped) >= limit:
+            break
+    return deduped
+
+
+def format_repair_memory_hint(matches: list[dict[str, Any]], *, max_patch_chars: int = 450) -> str:
+    """Format retrieved repair_memory rows as a single-line hint safe for agent.py stdin."""
+    if not matches:
+        return ""
+    parts: list[str] = []
+    for idx, m in enumerate(matches, start=1):
+        sig = str(m.get("failure_signature_hash") or "unknown")
+        repo = str(m.get("repo_full_name") or "unknown")
+        tier = m.get("match_tier", "?")
+        patch_raw = " ".join(str(m.get("verified_patch") or "").split())
+        if len(patch_raw) > max_patch_chars:
+            patch_raw = patch_raw[:max_patch_chars] + "..."
+        parts.append(f"[PriorFix#{idx} tier={tier} sig={sig} repo={repo} diff={patch_raw}]")
+    return " Prior verified repair context (adapt carefully to current code): " + " ; ".join(parts)

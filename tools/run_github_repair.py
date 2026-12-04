@@ -290,7 +290,9 @@ def get_workspace_diff(workspace: Path) -> str:
     return diff_out
 
 
-def build_single_line_task_prompt(repo: str, head_sha: str, report: FailureReport) -> str:
+def build_single_line_task_prompt(
+    repo: str, head_sha: str, report: FailureReport, memory_hint: str = ""
+) -> str:
     """Build single-line task prompt compatible with agent.py's Prompt.ask stdin protocol."""
     nodes_str = ", ".join(report.failing_nodes[:10]) or "see test output"
     files_str = ", ".join(report.failing_files[:10]) or "repository workspace"
@@ -302,6 +304,8 @@ def build_single_line_task_prompt(repo: str, head_sha: str, report: FailureRepor
         f"Verification command: {' '.join(report.command)}. "
         "Do not modify test files; fix the underlying implementation bug and verify tests pass."
     )
+    if memory_hint:
+        raw = f"{raw} {memory_hint}"
     return " ".join(raw.split())
 
 
@@ -370,7 +374,25 @@ def run_github_repair(args: argparse.Namespace) -> RepairRunRecord:
                 pcfg = resolve_provider_config(args.model)
                 resolved_provider = args.provider or pcfg["provider"]
 
-                task_prompt = build_single_line_task_prompt(args.repo, args.head_sha, failure_report)
+                memory_matches: list[dict[str, Any]] = []
+                memory_hint = ""
+                try:
+                    from service.db.repository import format_repair_memory_hint, lookup_similar_repairs
+
+                    memory_matches = lookup_similar_repairs(
+                        failure_signature_hash=failure_report.failure_signature_hash,
+                        repo_full_name=args.repo,
+                        runner=failure_report.runner,
+                        error_types=failure_report.error_types,
+                    )
+                    memory_hint = format_repair_memory_hint(memory_matches)
+                except Exception:
+                    memory_matches = []
+                    memory_hint = ""
+
+                task_prompt = build_single_line_task_prompt(
+                    args.repo, args.head_sha, failure_report, memory_hint=memory_hint
+                )
                 stdin_payload = f"{task_prompt}\n{workspace}\nn\n"
                 telem_path = diag_dir / "agent_telemetry.json"
 
@@ -398,6 +420,7 @@ def run_github_repair(args: argparse.Namespace) -> RepairRunRecord:
                 diff_text = get_workspace_diff(workspace)
                 telemetry, trajectory_hash = parse_agent_forensics(agent_out, telem_path, diff_text)
                 telemetry["agent_exit_code"] = agent_rc
+                telemetry["repair_memory_hits"] = len(memory_matches)
                 telemetry["agent_elapsed_s"] = round(agent_elapsed, 3)
 
                 if diff_text.strip():
