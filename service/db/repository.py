@@ -515,19 +515,30 @@ def list_repair_memory(
 
 
 def get_metrics_summary(dsn: str | None = None) -> dict[str, Any]:
-    """Return raw and valid-denominator outcome counts across repair_jobs and repair_memory."""
+    """Return raw, valid-denominator, infrastructure quality, and repair memory reuse counts."""
     sql = """
     SELECT
         COUNT(*)::int AS jobs_total,
-        COUNT(*) FILTER (WHERE status = 'PASS')::int AS pass,
-        COUNT(*) FILTER (WHERE status = 'FAIL')::int AS fail,
-        COUNT(*) FILTER (WHERE status = 'PROVIDER_ERROR')::int AS provider_error,
-        COUNT(*) FILTER (WHERE status = 'TIMEOUT')::int AS timeout,
-        COUNT(*) FILTER (WHERE status = 'INVALID_ENV')::int AS invalid_env,
-        COUNT(*) FILTER (WHERE status = 'RUNNING')::int AS running,
-        COUNT(*) FILTER (WHERE status = 'QUEUED')::int AS queued,
-        (SELECT COUNT(*)::int FROM repair_memory) AS memory_entries
-    FROM repair_jobs;
+        COUNT(*) FILTER (WHERE j.status = 'PASS')::int AS pass,
+        COUNT(*) FILTER (WHERE j.status = 'FAIL')::int AS fail,
+        COUNT(*) FILTER (WHERE j.status = 'PROVIDER_ERROR')::int AS provider_error,
+        COUNT(*) FILTER (WHERE j.status = 'TIMEOUT')::int AS timeout,
+        COUNT(*) FILTER (WHERE j.status = 'INVALID_ENV')::int AS invalid_env,
+        COUNT(*) FILTER (WHERE j.status = 'RUNNING')::int AS running,
+        COUNT(*) FILTER (WHERE j.status = 'QUEUED')::int AS queued,
+        (SELECT COUNT(*)::int FROM repair_memory) AS memory_entries,
+        COUNT(*) FILTER (
+            WHERE (t.raw_record->'telemetry') ? 'repair_memory_hits'
+        )::int AS memory_queries,
+        COUNT(*) FILTER (
+            WHERE COALESCE((t.raw_record->'telemetry'->>'repair_memory_hits')::int, 0) > 0
+        )::int AS memory_hits,
+        COUNT(*) FILTER (
+            WHERE j.status = 'PASS'
+              AND COALESCE((t.raw_record->'telemetry'->>'repair_memory_hits')::int, 0) > 0
+        )::int AS memory_assisted_repairs
+    FROM repair_jobs j
+    LEFT JOIN repair_telemetry t ON t.job_id = j.job_id;
     """
     with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
         with conn.cursor() as cur:
@@ -537,9 +548,15 @@ def get_metrics_summary(dsn: str | None = None) -> dict[str, Any]:
     jobs_total = int(row.get("jobs_total") or 0)
     passed = int(row.get("pass") or 0)
     failed = int(row.get("fail") or 0)
-    valid_completed = passed + failed
+    prov_err = int(row.get("provider_error") or 0)
+    inv_env = int(row.get("invalid_env") or 0)
+    valid_runs = passed + failed
+
+    row["valid_runs"] = valid_runs
     row["raw_pass_rate"] = round(passed / jobs_total, 4) if jobs_total > 0 else 0.0
-    row["valid_pass_rate"] = round(passed / valid_completed, 4) if valid_completed > 0 else 0.0
+    row["valid_pass_rate"] = round(passed / valid_runs, 4) if valid_runs > 0 else 0.0
+    row["provider_error_rate"] = round(prov_err / jobs_total, 4) if jobs_total > 0 else 0.0
+    row["invalid_env_rate"] = round(inv_env / jobs_total, 4) if jobs_total > 0 else 0.0
     return row
 
 

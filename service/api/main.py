@@ -134,9 +134,13 @@ DASHBOARD_HTML = """<!doctype html>
         ['FAIL', sum.fail],
         ['PROVIDER_ERROR', sum.provider_error],
         ['TIMEOUT / INVALID_ENV', (sum.timeout || 0) + (sum.invalid_env || 0)],
+        ['Valid Runs (PASS+FAIL)', sum.valid_runs ?? ((sum.pass || 0) + (sum.fail || 0))],
         ['Valid Pass Rate', ((sum.valid_pass_rate || 0) * 100).toFixed(1) + '%'],
         ['Raw Pass Rate', ((sum.raw_pass_rate || 0) * 100).toFixed(1) + '%'],
+        ['Provider Error Rate', ((sum.provider_error_rate || 0) * 100).toFixed(1) + '%'],
+        ['Invalid Env Rate', ((sum.invalid_env_rate || 0) * 100).toFixed(1) + '%'],
         ['Memory Entries', sum.memory_entries],
+        ['Memory Hits / Assisted', `${sum.memory_hits || 0} / ${sum.memory_assisted_repairs || 0}`],
         ['P50 Latency (s)', lat.p50_s ?? 'N/A'],
         ['P95 Latency (s)', lat.p95_s ?? 'N/A'],
       ];
