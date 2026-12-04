@@ -40,8 +40,12 @@
     - [Cohort 3 Set (`results/m8_2_ablation/runs_cohort3/`, Seeds `9, 10, 11, 12` — `16` Primaries, Mostly Provider Noise)](#cohort-3-set-resultsm82ablationrunscohort3-seeds-9-10-11-12--16-primaries-mostly-provider-noise)
     - [Pooled Controlled Summary (`Cohort 2 [2,4,6,7,8]` + `Cohort 3 [9,10,11,12]`, `N=9` Seeds, Pilot Excluded)](#pooled-controlled-summary-cohort-2-24678--cohort-3-9101112-n9-seeds-pilot-excluded)
     - [Evidentiary Synthesis & Statistical Power](#evidentiary-synthesis--statistical-power)
+  - [Milestone V4 — Autonomous GitHub Repair Service Verification (`2026-12-03` – `2026-12-04`)](#milestone-v4--autonomous-github-repair-service-verification-2026-12-03--2026-12-04)
+    - [Architectural Capabilities (Non-Benchmark)](#architectural-capabilities-non-benchmark)
+    - [Measured End-to-End & Unit Verification](#measured-end-to-end--unit-verification)
 
 ---
+
 
 
 
@@ -586,3 +590,14 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 - **Directional signal, not conclusive:** Comparing `combined` (`4/9`) vs. `control` (`0/9`) yields two-sided Fisher exact $p pprox 0.082$ (one-sided $p pprox 0.041$), and `4/7` vs. `0/7` excluding uninformative Seeds 6 and 11 yields two-sided Fisher $p pprox 0.070$ (one-sided $p pprox 0.035$). Comparing `combined` (`4/9`) vs. `guidance_only` (`2/9`) yields two-sided Fisher $p pprox 0.62$ (no statistical separation at `N=9`).
 - **Direct Endpoint Probe (`2026-12-03T05:08:25Z`, `https://api.z.ai/api/paas/v4/chat/completions`):** An isolated single-request `max_tokens=16` probe immediately returned `HTTP 429` (`8.29s`) with `{"code": "1305", "message": "The service may be temporarily overloaded, please try again later"}` and no `X-RateLimit-*` or `Retry-After` headers—confirming upstream `glm-4.7-flash` capacity saturation rather than client-side RPM or context exhaustion.
 - **Next prerequisite:** Keep M8.2 cloud execution paused until `api.z.ai` passes a 3-call pre-flight probe (`200 OK`, `<5s` latency, zero `code: 1305` responses) or evaluate on an alternative model/endpoint.
+
+### Milestone V4 — Autonomous GitHub Repair Service Verification (`2026-12-03` – `2026-12-04`)
+
+#### Architectural Capabilities (Non-Benchmark)
+- **Control Plane & Worker (`service/`, `docker-compose.service.yml`):** FastAPI webhook ingestion (`POST /webhooks/github` with HMAC-SHA256 verification for `workflow_run.failure` and `/repair` PR `issue_comment` events), Celery + Redis background worker (`execute_repair_job`), PostgreSQL 18 persistence (`repair_jobs`, `repair_attempts`, `repair_artifacts`, `repair_telemetry`, `repair_memory`), GitHub App RS256 authentication + installation token caching, automated `fix/repair-<job_id>` branch push and PR creation, and tiered `repair_memory` prompt context injection.
+
+#### Measured End-to-End & Unit Verification
+- **Docker Compose End-to-End Repair Run (`job_id=gh-25f21a65db-2fd4380c`, `2026-12-03`):**
+  - **Target & Model:** Local git repository (`/tmp/demo_failing_repo`, `head_sha=25f21a65db4163eeb6f2d06aa261c9cae66f2a42`, failing `test_calculator.py::test_add` with `AssertionError`, `failure_signature_hash=079ed7b94c207862`) executed via containerized Celery worker against host Ollama (`qwen2.5-coder:1.5b`).
+  - **Measured Outcome:** `status=PASS`, `invalid=false`, `turn_count=2`, `llm_calls=2`, `total_tokens=2547` (`2455` prompt / `92` completion), `latency_ms_total=87327`, `elapsed_s=110.98`, verified `181`-byte patch (`diff_sha256=96fb3d6026f825c3550f5531b919a5c2c5d5f637b4b1006ade848c30d5428c0c`) persisted across `repair_jobs`, `repair_attempts`, `repair_artifacts`, `repair_telemetry`, and `repair_memory`.
+- **Service, GitHub App, PR Automation & Repair Memory Unit Suite (`2026-12-04`):** `35/35` passing tests across `tests/test_github_app.py`, `tests/test_github_repair.py`, `tests/test_github_service.py`, and `tests/test_repair_memory.py`.

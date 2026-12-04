@@ -338,3 +338,27 @@ def test_apply_patch_and_open_pr_refuses_failed_record() -> None:
             head_sha="deadbeef",
             record=record,
         )
+
+
+def test_get_jobs_and_memory_listing_endpoints() -> None:
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from service.api.main import app
+
+    client = TestClient(app)
+    with (
+        patch("service.api.main.list_recent_jobs", return_value=[{"job_id": "gh-1", "status": "PASS"}]),
+        patch(
+            "service.api.main.list_repair_memory",
+            return_value=[{"id": 1, "failure_signature_hash": "079ed7b94c207862"}],
+        ),
+    ):
+        r_jobs = client.get("/jobs?status=PASS&limit=5")
+        assert r_jobs.status_code == 200
+        assert r_jobs.json() == {"count": 1, "jobs": [{"job_id": "gh-1", "status": "PASS"}]}
+
+        r_mem = client.get("/memory?signature=079ed7b94c207862")
+        assert r_mem.status_code == 200
+        assert r_mem.json() == {"count": 1, "entries": [{"id": 1, "failure_signature_hash": "079ed7b94c207862"}]}

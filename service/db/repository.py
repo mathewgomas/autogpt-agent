@@ -433,3 +433,77 @@ def format_repair_memory_hint(matches: list[dict[str, Any]], *, max_patch_chars:
             patch_raw = patch_raw[:max_patch_chars] + "..."
         parts.append(f"[PriorFix#{idx} tier={tier} sig={sig} repo={repo} diff={patch_raw}]")
     return " Prior verified repair context (adapt carefully to current code): " + " ; ".join(parts)
+
+
+def list_recent_jobs(
+    *,
+    status: str | None = None,
+    repo_full_name: str | None = None,
+    limit: int = 20,
+    dsn: str | None = None,
+) -> list[dict[str, Any]]:
+    """List recent repair_jobs rows optionally filtered by status and repository."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status:
+        clauses.append("status = %s")
+        params.append(status.strip().upper())
+    if repo_full_name:
+        clauses.append("repo_full_name = %s")
+        params.append(repo_full_name.strip())
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    safe_limit = max(1, min(int(limit), 100))
+    params.append(safe_limit)
+
+    sql = f"""
+    SELECT
+        job_id, repo_full_name, pr_number, head_sha, base_branch,
+        workflow_run_id, trigger_event, status, invalid,
+        failure_signature_hash, diff_sha256, trajectory_hash, pr_url,
+        created_at, started_at, finished_at
+    FROM repair_jobs
+    {where_sql}
+    ORDER BY created_at DESC
+    LIMIT %s;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            return [dict(r) for r in cur.fetchall()]
+
+
+def list_repair_memory(
+    *,
+    failure_signature_hash: str | None = None,
+    repo_full_name: str | None = None,
+    limit: int = 20,
+    dsn: str | None = None,
+) -> list[dict[str, Any]]:
+    """List stored verified patches from repair_memory for operational inspection."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if failure_signature_hash:
+        clauses.append("failure_signature_hash = %s")
+        params.append(failure_signature_hash.strip())
+    if repo_full_name:
+        clauses.append("repo_full_name = %s")
+        params.append(repo_full_name.strip())
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    safe_limit = max(1, min(int(limit), 100))
+    params.append(safe_limit)
+
+    sql = f"""
+    SELECT
+        id, failure_signature_hash, repo_full_name, runner,
+        error_types, diff_sha256, verified_patch, job_id, created_at
+    FROM repair_memory
+    {where_sql}
+    ORDER BY created_at DESC, id DESC
+    LIMIT %s;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            return [dict(r) for r in cur.fetchall()]
