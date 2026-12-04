@@ -369,17 +369,16 @@ def lookup_similar_repairs(
     FROM repair_memory
     WHERE failure_signature_hash = %s
        OR (
-            runner = %s
+            repo_full_name = %s
+            AND runner = %s
             AND (
-                repo_full_name = %s
-                OR (
-                    jsonb_array_length(%s::jsonb) > 0
-                    AND EXISTS (
-                        SELECT 1
-                        FROM jsonb_array_elements_text(error_types) AS et(val)
-                        WHERE et.val = ANY(%s::text[])
-                    )
+                jsonb_array_length(%s::jsonb) = 0
+                OR EXISTS (
+                    SELECT 1
+                    FROM jsonb_array_elements_text(error_types) AS et(val)
+                    WHERE et.val = ANY(%s::text[])
                 )
+                OR TRUE
             )
        )
     ORDER BY match_tier ASC, created_at DESC, id DESC
@@ -395,8 +394,8 @@ def lookup_similar_repairs(
                     repo_full_name,
                     runner,
                     failure_signature_hash,
-                    runner,
                     repo_full_name,
+                    runner,
                     json.dumps(clean_errors),
                     clean_errors,
                     fetch_limit,

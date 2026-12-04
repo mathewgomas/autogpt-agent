@@ -175,6 +175,21 @@ def summarize_ablation_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     return {"arms": by_arm, "total_records": len(records)}
 
 
+def _warm_ollama_model(model: str) -> None:
+    """Pre-load model into Ollama with keep_alive=15m to avoid cold-start CALLS=0 timeouts."""
+    import os
+    import urllib.request
+
+    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    payload = json.dumps({"model": model, "prompt": "ok", "stream": False, "keep_alive": "15m"}).encode("utf-8")
+    req = urllib.request.Request(f"{host}/api/generate", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            resp.read()
+    except Exception:
+        pass
+
+
 def run_ablation(
     *,
     model: str = "qwen2.5-coder:1.5b",
@@ -182,7 +197,7 @@ def run_ablation(
     fixture_names: list[str] | None = None,
     output_dir: str = "results/v6_memory_ablation",
     execute: bool = False,
-    timeout_s: int = 180,
+    timeout_s: int = 240,
 ) -> dict[str, Any]:
     selected_seeds = seeds or [1, 2, 3]
     selected_fixtures = [f for f in FIXTURES if not fixture_names or f.name in fixture_names]
@@ -205,6 +220,8 @@ def run_ablation(
         json.dumps({"config_sha256": config_sha, **config_payload}, indent=2), encoding="utf-8"
     )
 
+    if execute:
+        _warm_ollama_model(model)
     records: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -248,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", default="1,2,3", help="Comma-separated integer seeds")
     parser.add_argument("--fixtures", default="", help="Optional comma-separated fixture subset")
     parser.add_argument("--output-dir", default="results/v6_memory_ablation")
-    parser.add_argument("--timeout-s", type=int, default=180)
+    parser.add_argument("--timeout-s", type=int, default=240)
     parser.add_argument("--execute", action="store_true", help="Run live LLM repairs (default: dry-run)")
     args = parser.parse_args(argv)
 
