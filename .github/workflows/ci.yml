@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "milestone-*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f pyproject.toml ]; then pip install --no-deps -e .; fi
+          pip install pytest fastapi httpx psycopg[binary] celery redis PyJWT cryptography
+
+      - name: Lint shell scripts with ShellCheck
+        run: |
+          if ls scripts/*.sh >/dev/null 2>&1; then
+            shellcheck scripts/*.sh
+          fi
+
+      - name: Byte-compile Python modules
+        run: |
+          python -m py_compile agent.py config.py memory/memory.py tools/*.py repair_skill/*.py service/api/*.py service/db/*.py service/github_client/*.py service/worker/*.py
+
+      - name: Run offline unit test suite
+        env:
+          DATABASE_URL: ""
+          OPENAI_API_KEY: "ci-offline-placeholder"
+        run: |
+          pytest -q
