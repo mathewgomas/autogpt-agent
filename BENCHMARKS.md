@@ -79,6 +79,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -643,3 +644,9 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
     - `unassisted` (`6/6` valid, `0` invalid): `5 PASS / 1 FAIL` (`valid_pass_rate=0.8333`, `raw_pass_rate=0.8333`), `memory_hits=0`, `avg_llm_calls_valid=5.33`, `avg_total_tokens_valid=7884.5`, `avg_elapsed_s_valid=71.004`.
     - `memory_assisted` (`6/6` valid, `0` invalid): `5 PASS / 1 FAIL` (`valid_pass_rate=0.8333`, `raw_pass_rate=0.8333`), `memory_hits=0`, `avg_llm_calls_valid=4.50`, `avg_total_tokens_valid=6036.3`, `avg_elapsed_s_valid=51.395`.
   - **Interpretation:** Separating deterministic AST fault localization from bounded single-function patch generation and verification lifted combined pass rate on `off_by_one` and `missing_return` from `8.33%` (`1/12` in `20261204T085736Z`) to `83.33%` (`10/12`) with zero invalid runs.
+- **V10.1 `off_by_one` State-Graph Retry Escalation Ablation (`batch_id=20261204T101128Z`, `2026-12-04`):**
+  - **Config & Runtime Environment:** `config_sha256=33c176b7a305bfd38bf4977d2d7d9b3477086a2c29317b94` (`ENABLE_REPAIR_STATE_GRAPH=1` with retry temperature escalation `0.0 -> 0.22 -> 0.44` and `no_diff` guidance), `model=qwen2.5-coder:1.5b`, `LLAMA_ARG_CACHE_RAM=512`, `OLLAMA_KEEP_ALIVE=24h`, `LLM_TIMEOUT=120`, `fixtures=[off_by_one]`, `seeds=[1, 2, 3]` (`6` total runs: `6` valid, `0` invalid).
+  - **Measured Results:**
+    - `unassisted` (`3/3` valid, `0` invalid): `2 PASS / 1 FAIL` (`valid_pass_rate=0.6667`, `raw_pass_rate=0.6667`), `memory_hits=0`, `avg_llm_calls_valid=9.67`, `avg_total_tokens_valid=16651.7`, `avg_elapsed_s_valid=153.497`.
+    - `memory_assisted` (`3/3` valid, `0` invalid): `3 PASS / 0 FAIL` (`valid_pass_rate=1.0000`, `raw_pass_rate=1.0000`), `memory_hits=0`, `avg_llm_calls_valid=10.00`, `avg_total_tokens_valid=16003.0`, `avg_elapsed_s_valid=147.558`.
+  - **Interpretation:** Combined `off_by_one` pass rate rose from `16.67%` (`1/6` in `20261204T085736Z`) to `83.33%` (`5/6`) with zero invalid runs; all 6 `memory_enabled` runs were `memory_hit=0` misses (no seeded `off_by_one` memory entry).
