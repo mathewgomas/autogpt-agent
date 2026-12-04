@@ -555,8 +555,11 @@ def get_metrics_summary(dsn: str | None = None) -> dict[str, Any]:
     row["valid_runs"] = valid_runs
     row["raw_pass_rate"] = round(passed / jobs_total, 4) if jobs_total > 0 else 0.0
     row["valid_pass_rate"] = round(passed / valid_runs, 4) if valid_runs > 0 else 0.0
+    mem_queries = int(row.get("memory_queries") or 0)
+    mem_hits = int(row.get("memory_hits") or 0)
     row["provider_error_rate"] = round(prov_err / jobs_total, 4) if jobs_total > 0 else 0.0
     row["invalid_env_rate"] = round(inv_env / jobs_total, 4) if jobs_total > 0 else 0.0
+    row["memory_hit_rate"] = round(mem_hits / mem_queries, 4) if mem_queries > 0 else 0.0
     return row
 
 

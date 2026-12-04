@@ -3,10 +3,10 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from repair_skill import RepairRequest, run_repair
 from service.db.repository import mark_job_invalid_env, mark_job_running, record_job_completion
 from service.github_client.app_auth import apply_patch_and_open_pr, post_commit_status, post_issue_comment
 from service.worker.celery_app import celery_app
-from tools.run_github_repair import parse_args, run_github_repair
 
 
 def _maybe_report_commit_status(
@@ -29,9 +29,10 @@ def execute_repair_job(job_id: str) -> dict[str, Any]:
     job = mark_job_running(job_id)
 
     model = os.environ.get("REPAIR_MODEL", "qwen2.5-coder:1.5b")
-    timeout_s = os.environ.get("REPAIR_TIMEOUT_S", "180")
+    timeout_s = int(os.environ.get("REPAIR_TIMEOUT_S", "180"))
     execute_flag = os.environ.get("REPAIR_EXECUTE", "0") == "1"
     auto_open_pr = os.environ.get("AUTO_OPEN_PR", "0") == "1"
+    enable_memory = os.environ.get("ENABLE_REPAIR_MEMORY", "1") == "1"
 
     _maybe_report_commit_status(
         job["repo_full_name"],
@@ -40,23 +41,19 @@ def execute_repair_job(job_id: str) -> dict[str, Any]:
         description=f"AutoGPT repair running ({job_id})",
     )
 
-    argv = [
-        "--repo",
-        job["repo_full_name"],
-        "--head-sha",
-        job["head_sha"],
-        "--model",
-        model,
-        "--timeout-s",
-        timeout_s,
-    ]
-    if job.get("pr_number") is not None:
-        argv.extend(["--pr", str(job["pr_number"])])
-    if execute_flag:
-        argv.append("--execute")
+    request = RepairRequest(
+        repo=job["repo_full_name"],
+        head_sha=job["head_sha"],
+        pr_number=job.get("pr_number"),
+        model=model,
+        timeout_s=timeout_s,
+        enable_repair_memory=enable_memory,
+        execute=execute_flag,
+        job_id=job_id,
+    )
 
     try:
-        record = run_github_repair(parse_args(argv))
+        record = run_repair(request)
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
         mark_job_invalid_env(job_id, err_msg)
@@ -98,4 +95,10 @@ def execute_repair_job(job_id: str) -> dict[str, Any]:
     )
 
     record_job_completion(job_id, record, model=model, pr_url=pr_url)
-    return {"job_id": job_id, "outcome": record.outcome, "invalid": record.invalid, "pr_url": pr_url}
+    return {
+        "job_id": job_id,
+        "outcome": record.outcome,
+        "invalid": record.invalid,
+        "pr_url": pr_url,
+        "repair_memory_hits": int(record.telemetry.get("repair_memory_hits") or 0),
+    }
