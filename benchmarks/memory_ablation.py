@@ -139,20 +139,34 @@ def materialize_fixture(fixture: BenchmarkFixture, root: Path) -> tuple[Path, st
     return repo_dir, head_sha
 
 
+def _is_valid_outcome(r: dict[str, Any]) -> bool:
+    if r.get("infra_stall") or r.get("invalid"):
+        return False
+    outcome = r.get("outcome")
+    return outcome in ("PASS", "FAIL") or outcome == "TIMEOUT"
+
+
+def _is_effective_fail(r: dict[str, Any]) -> bool:
+    if r.get("infra_stall") or r.get("invalid"):
+        return False
+    return r.get("outcome") in ("FAIL", "TIMEOUT")
+
+
 def summarize_ablation_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize raw vs. valid-run outcomes and efficiency per arm."""
     by_arm: dict[str, dict[str, Any]] = {}
     for arm in ("unassisted", "memory_assisted"):
         arm_rows = [r for r in records if r.get("arm") == arm]
-        valid_rows = [r for r in arm_rows if r.get("outcome") in ("PASS", "FAIL")]
+        valid_rows = [r for r in arm_rows if _is_valid_outcome(r)]
         pass_rows = [r for r in arm_rows if r.get("outcome") == "PASS"]
         hits = sum(1 for r in arm_rows if int((r.get("telemetry") or {}).get("repair_memory_hits") or 0) > 0)
         by_arm[arm] = {
             "total_runs": len(arm_rows),
             "valid_runs": len(valid_rows),
             "passes": len(pass_rows),
-            "fails": sum(1 for r in arm_rows if r.get("outcome") == "FAIL"),
-            "invalid_runs": sum(1 for r in arm_rows if r.get("invalid")),
+            "fails": sum(1 for r in arm_rows if _is_effective_fail(r)),
+            "infra_stalls": sum(1 for r in arm_rows if r.get("infra_stall")),
+            "invalid_runs": sum(1 for r in arm_rows if r.get("invalid") or r.get("infra_stall")),
             "raw_pass_rate": round(len(pass_rows) / len(arm_rows), 4) if arm_rows else 0.0,
             "valid_pass_rate": round(len(pass_rows) / len(valid_rows), 4) if valid_rows else 0.0,
             "memory_hits": hits,
@@ -187,13 +201,13 @@ def summarize_ablation_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         ),
     ):
         c_rows = [r for r in records if predicate(r)]
-        c_valid = [r for r in c_rows if r.get("outcome") in ("PASS", "FAIL")]
+        c_valid = [r for r in c_rows if _is_valid_outcome(r)]
         c_pass = [r for r in c_rows if r.get("outcome") == "PASS"]
         cohorts[cohort_name] = {
             "total_runs": len(c_rows),
             "valid_runs": len(c_valid),
             "passes": len(c_pass),
-            "fails": sum(1 for r in c_rows if r.get("outcome") == "FAIL"),
+            "fails": sum(1 for r in c_rows if _is_effective_fail(r)),
             "valid_pass_rate": round(len(c_pass) / len(c_valid), 4) if c_valid else 0.0,
             "avg_llm_calls_valid": round(
                 sum(float((r.get("telemetry") or {}).get("llm_calls") or 0) for r in c_valid) / len(c_valid), 2
@@ -239,6 +253,34 @@ def _warm_ollama_model(model: str) -> None:
         raise RuntimeError(f"Ollama warm-up failed: {exc}") from exc
 
 
+def _probe(model: str) -> str | None:
+    """Return None if the model generates, else the error text."""
+    try:
+        _warm_ollama_model(model)
+    except RuntimeError as exc:
+        return str(exc)
+    return None
+
+
+def _capture_stall(batch_dir: Path, reason: str) -> None:
+    import subprocess
+
+    parts = [f"reason: {reason}"]
+    for cmd in (
+        "free -h",
+        "ps -eo pid,ppid,stat,rss,pcpu,etime,args --sort=-rss | head -20",
+        "tail -n 300 $HOME/ollama.log",
+        "journalctl -u ollama -n 300 --no-pager",
+    ):
+        try:
+            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, errors="replace", timeout=30)
+            out = res.stdout + res.stderr
+        except Exception as exc:
+            out = f"capture failed: {exc}"
+        parts.append(f"$ {cmd}\n{out}")
+    (batch_dir / "stall_capture.txt").write_text("\n\n".join(parts), encoding="utf-8")
+
+
 def run_ablation(
     *,
     model: str = "qwen2.5-coder:1.5b",
@@ -280,6 +322,9 @@ def run_ablation(
         _warm_ollama_model(model)
     records: list[dict[str, Any]] = []
     stalls = 0
+    health_check_failures = 0
+    stop_reason: str | None = None
+    skipped: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         materialized = {f.name: materialize_fixture(f, tmp_root) for f in selected_fixtures}
@@ -291,8 +336,15 @@ def run_ablation(
                 if (si + fi) % 2:
                     arms.reverse()
                 for arm, enable_mem in arms:
-                    if stalls >= 2:
-                        break
+                    if execute and not stop_reason:
+                        error = _probe(model)
+                        if error:
+                            health_check_failures += 1
+                            stop_reason = f"pre-run probe failed: {error}"
+                            _capture_stall(batch_dir, stop_reason)
+                    if stop_reason:
+                        skipped.append({"arm": arm, "fixture": fixture.name, "seed": seed})
+                        continue
                     job_id = f"v6-{arm[:3]}-{fixture.name}-s{seed}"
                     res = run_repair(
                         RepairRequest(
@@ -312,13 +364,31 @@ def run_ablation(
                     endpoint = resolve_provider_config(model, default_base_url=LLM_BASE_URL)["endpoint"]
                     rec.update(model=model, endpoint=endpoint, llm_timeout=llm_timeout)
                     records.append(rec)
+                    if execute and rec.get("outcome") == "TIMEOUT":
+                        error = _probe(model)
+                        rec["infra_stall"] = bool(error)
+                        if error:
+                            health_check_failures += 1
+                            stop_reason = f"probe failed after timeout in {job_id}: {error}"
+                            _capture_stall(batch_dir, stop_reason)
                     calls = (rec.get("telemetry") or {}).get("llm_calls") or 0
                     stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not calls else 0
+                    if stalls >= 2 and not stop_reason:
+                        rec["infra_stall"] = True
+                        stop_reason = "two consecutive timeouts with no LLM calls"
+                        _capture_stall(batch_dir, stop_reason)
+                    with (batch_dir / "records.jsonl").open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec, default=str) + "\n")
 
     summary = {
         "batch_id": batch_id,
         "config_sha256": config_sha,
-        "aborted_early": stalls >= 2,
+        "health_check_failures": health_check_failures,
+        "model_stalls": sum(1 for r in records if r.get("infra_stall")),
+        "batch_terminated_early": stop_reason is not None,
+        "aborted_early": stop_reason is not None,
+        "stop_reason": stop_reason,
+        "skipped_runs": skipped,
         **summarize_ablation_records(records),
         "records": records,
     }

@@ -9,19 +9,31 @@ if ! getent hosts registry.ollama.ai >/dev/null 2>&1; then
     sudo chattr +i /etc/resolv.conf 2>/dev/null || true
 fi
 
-# 2. Ensure Ollama daemon is running on port 11434
+# 2. Rotate oversized Ollama log without truncating active evidence
+LOG_FILE="$HOME/ollama.log"
+if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt 5242880 ]; then
+    mv "$LOG_FILE" "$HOME/ollama-$(date +%Y%m%d-%H%M%S).log"
+fi
+
+# 3. Ensure Ollama daemon is running on port 11434 and fail loudly if unreachable
 if ! curl -sf -m 5 http://127.0.0.1:11434/ >/dev/null 2>&1; then
     echo "[net-auto] Starting Ollama daemon..."
     if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
-        sudo systemctl start ollama || (nohup ollama serve >>"$HOME/ollama.log" 2>&1 &)
+        sudo systemctl start ollama || (nohup ollama serve >>"$LOG_FILE" 2>&1 &)
     else
-        nohup ollama serve >>"$HOME/ollama.log" 2>&1 &
+        nohup ollama serve >>"$LOG_FILE" 2>&1 &
     fi
-    for _ in {1..10}; do
+    ready=0
+    for _ in {1..15}; do
         if curl -sf -m 5 http://127.0.0.1:11434/ >/dev/null 2>&1; then
             echo "[net-auto] Ollama API is online at 127.0.0.1:11434"
+            ready=1
             break
         fi
         sleep 1
     done
+    if [ "$ready" -ne 1 ]; then
+        echo "[net-auto] ERROR: Ollama API failed to become ready on 127.0.0.1:11434" >&2
+        exit 1
+    fi
 fi

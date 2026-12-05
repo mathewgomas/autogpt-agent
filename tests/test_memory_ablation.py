@@ -35,3 +35,70 @@ def test_summarize_ablation_records_separates_valid_and_invalid_runs() -> None:
     assert out["arms"]["memory_assisted"]["valid_runs"] == 2
     assert out["arms"]["memory_assisted"]["valid_pass_rate"] == 0.5
     assert out["arms"]["memory_assisted"]["memory_hits"] == 2
+
+
+def test_summarize_ablation_records_stall_vs_live_timeout() -> None:
+    from benchmarks.memory_ablation import summarize_ablation_records
+
+    records = [
+        {"arm": "unassisted", "outcome": "PASS", "elapsed_s": 4.0, "telemetry": {"llm_calls": 2, "total_tokens": 300}},
+        {"arm": "unassisted", "outcome": "TIMEOUT", "infra_stall": False, "elapsed_s": 240.0, "telemetry": {"llm_calls": 3, "total_tokens": 900}},
+        {"arm": "unassisted", "outcome": "TIMEOUT", "infra_stall": True, "elapsed_s": 240.0, "telemetry": {"llm_calls": 0, "total_tokens": 0}},
+        {"arm": "memory_assisted", "outcome": "FAIL", "elapsed_s": 12.0, "telemetry": {"llm_calls": 2, "total_tokens": 400, "repair_memory_hits": 1}},
+    ]
+    summary = summarize_ablation_records(records)
+    unassisted = summary["arms"]["unassisted"]
+    assert unassisted["total_runs"] == 3
+    assert unassisted["valid_runs"] == 2
+    assert unassisted["passes"] == 1
+    assert unassisted["fails"] == 1
+    assert unassisted["infra_stalls"] == 1
+    assert unassisted["invalid_runs"] == 1
+    assert unassisted["valid_pass_rate"] == 0.5
+
+
+def test_run_ablation_aborts_early_on_probe_failure(tmp_path, monkeypatch) -> None:
+    from dataclasses import dataclass
+    import benchmarks.memory_ablation as mod
+
+    @dataclass
+    class _StubResult:
+        job_id: str
+        outcome: str
+        invalid: bool
+        elapsed_s: float
+        telemetry: dict
+
+    probe_calls = {"n": 0}
+
+    def _fake_probe(model: str) -> str | None:
+        probe_calls["n"] += 1
+        return None if probe_calls["n"] == 1 else "connection refused"
+
+    monkeypatch.setattr(mod, "_warm_ollama_model", lambda model: None)
+    monkeypatch.setattr(mod, "_probe", _fake_probe)
+    monkeypatch.setattr(
+        mod,
+        "run_repair",
+        lambda req: _StubResult(
+            job_id=req.job_id,
+            outcome="PASS",
+            invalid=False,
+            elapsed_s=1.2,
+            telemetry={"llm_calls": 1, "total_tokens": 120},
+        ),
+    )
+
+    summary = mod.run_ablation(
+        seeds=[1, 2],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=True,
+    )
+    batch_dir = tmp_path / summary["batch_id"]
+    assert summary["batch_terminated_early"] is True
+    assert summary["health_check_failures"] == 1
+    assert "pre-run probe failed" in (summary["stop_reason"] or "")
+    assert len(summary["skipped_runs"]) == 3
+    assert (batch_dir / "stall_capture.txt").exists()
+    assert len((batch_dir / "records.jsonl").read_text(encoding="utf-8").strip().splitlines()) == 1
