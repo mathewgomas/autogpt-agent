@@ -226,6 +226,25 @@ def summarize_ablation_records(records: list[dict[str, Any]]) -> dict[str, Any]:
             else None,
         }
 
+    mem_enabled_valid_rows = [
+        r for r in records if r.get("arm") == "memory_assisted" and _is_valid_outcome(r)
+    ]
+    exact_hits = sum(
+        1
+        for r in mem_enabled_valid_rows
+        if any(m.get("type") == "exact" for m in ((r.get("telemetry") or {}).get("memory_matches") or []))
+    )
+    related_hits = sum(
+        1
+        for r in mem_enabled_valid_rows
+        if not any(m.get("type") == "exact" for m in ((r.get("telemetry") or {}).get("memory_matches") or []))
+        and any(m.get("type") == "related" for m in ((r.get("telemetry") or {}).get("memory_matches") or []))
+    )
+    misses = sum(
+        1
+        for r in mem_enabled_valid_rows
+        if int((r.get("telemetry") or {}).get("repair_memory_hits") or 0) == 0
+    )
     mem_enabled_valid = cohorts["memory_enabled_no_hit"]["valid_runs"] + cohorts["memory_retrieved"]["valid_runs"]
     mem_hit_valid = cohorts["memory_retrieved"]["valid_runs"]
     return {
@@ -233,6 +252,9 @@ def summarize_ablation_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         "retrieval_cohorts": cohorts,
         "memory_enabled_runs": mem_enabled_valid,
         "memory_hit_runs": mem_hit_valid,
+        "exact_hits": exact_hits,
+        "related_hits": related_hits,
+        "misses": misses,
         "memory_hit_rate": round(mem_hit_valid / mem_enabled_valid, 4) if mem_enabled_valid else 0.0,
         "total_records": len(records),
     }
@@ -379,6 +401,8 @@ def run_ablation(
                     calls = t.get("llm_calls") or t.get("calls_started") or 0
                     if execute and rec.get("outcome") == "TIMEOUT":
                         rec["invalid"] = bool(rec.get("infra_stall")) or not calls
+                    if (rec.get("telemetry") or {}).get("memory_error"):
+                        rec["invalid"] = True
                     stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not calls else 0
                     if stalls >= 2 and not stop_reason:
                         rec["infra_stall"] = True

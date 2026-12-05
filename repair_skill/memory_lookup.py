@@ -11,6 +11,7 @@ def lookup_repair_memory(
     report: FailureReport,
     limit: int = 2,
     dsn: str | None = None,
+    errors: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Query PostgreSQL repair_memory for similar verified patches and return (matches, single_line_hint)."""
     try:
@@ -25,5 +26,7 @@ def lookup_repair_memory(
             dsn=dsn,
         )
         return matches, format_repair_memory_hint(matches)
-    except Exception:
+    except Exception as exc:
+        if errors is not None:
+            errors.append(f"{type(exc).__name__}: {exc}"[:300])
         return [], ""

@@ -243,11 +243,13 @@ def run_repair(request: RepairRequest) -> RepairResult:
                 resolved_provider = request.provider or pcfg["provider"]
 
                 memory_matches: list[dict[str, Any]] = []
+                memory_errors: list[str] = []
                 memory_hint = ""
                 if request.enable_repair_memory:
                     memory_matches, memory_hint = lookup_repair_memory(
                         repo=request.repo,
                         report=failure_report,
+                        errors=memory_errors,
                     )
 
                 sg_calls = 0
@@ -305,6 +307,11 @@ def run_repair(request: RepairRequest) -> RepairResult:
                             "total_tokens": sg_total_tokens,
                             "latency_ms_total": sg_latency_ms,
                             "repair_memory_hits": len(memory_matches),
+                            "memory_error": memory_errors[0] if memory_errors else None,
+                            "memory_matches": [
+                                {"id": m.get("id"), "type": "exact" if m.get("match_tier") == 1 else "related"}
+                                for m in memory_matches
+                            ],
                             "agent_elapsed_s": round(sg_elapsed, 3),
                         }
 
@@ -341,6 +348,11 @@ def run_repair(request: RepairRequest) -> RepairResult:
                     telemetry, trajectory_hash = parse_agent_forensics(agent_out, telem_path, diff_text)
                     telemetry["agent_exit_code"] = agent_rc
                     telemetry["repair_memory_hits"] = len(memory_matches)
+                    telemetry["memory_error"] = memory_errors[0] if memory_errors else None
+                    telemetry["memory_matches"] = [
+                        {"id": m.get("id"), "type": "exact" if m.get("match_tier") == 1 else "related"}
+                        for m in memory_matches
+                    ]
                     telemetry["agent_elapsed_s"] = round(agent_elapsed, 3)
 
                     if diff_text.strip():

@@ -186,3 +186,81 @@ def test_live_timeout_with_calls_counted_as_fail(tmp_path, monkeypatch) -> None:
     assert sum(a["valid_runs"] for a in summary["arms"].values()) == 2
     assert sum(a["fails"] for a in summary["arms"].values()) == 2
     assert sum(a["invalid_runs"] for a in summary["arms"].values()) == 0
+
+
+def test_lookup_repair_memory_unreachable_db_marks_run_invalid(tmp_path, monkeypatch) -> None:
+    from dataclasses import dataclass
+    from repair_skill.contracts import FailureReport
+    from repair_skill.memory_lookup import lookup_repair_memory
+    import benchmarks.memory_ablation as mod
+
+    report = FailureReport(
+        runner="pytest",
+        command=["pytest", "-q"],
+        exit_code=1,
+        failing_files=["tests/test_calc.py"],
+        failing_nodes=["tests/test_calc.py::test_add"],
+        error_types=["AssertionError"],
+        failure_signature_hash="deadbeef12345678",
+        excerpt="AssertionError: assert -1 == 5",
+    )
+    errors: list[str] = []
+    matches, hint = lookup_repair_memory(
+        repo="local/repo",
+        report=report,
+        dsn="postgresql://127.0.0.1:1/nonexistent?connect_timeout=1",
+        errors=errors,
+    )
+    assert matches == []
+    assert hint == ""
+    assert len(errors) == 1
+    assert errors[0]
+
+    @dataclass
+    class _StubResult:
+        job_id: str
+        outcome: str
+        invalid: bool
+        elapsed_s: float
+        telemetry: dict
+
+    monkeypatch.setattr(mod, "_warm_ollama_model", lambda model: None)
+    monkeypatch.setattr(mod, "_probe", lambda model: None)
+
+    def _fake_run(req):
+        telem = (
+            {
+                "llm_calls": 2,
+                "total_tokens": 250,
+                "repair_memory_hits": 0,
+                "memory_error": errors[0],
+                "memory_matches": [],
+            }
+            if req.enable_repair_memory
+            else {
+                "llm_calls": 2,
+                "total_tokens": 250,
+                "repair_memory_hits": 0,
+                "memory_error": None,
+                "memory_matches": [],
+            }
+        )
+        return _StubResult(
+            job_id=req.job_id,
+            outcome="PASS",
+            invalid=False,
+            elapsed_s=2.0,
+            telemetry=telem,
+        )
+
+    monkeypatch.setattr(mod, "run_repair", _fake_run)
+    summary = mod.run_ablation(
+        seeds=[1],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=True,
+    )
+    assert summary["arms"]["unassisted"]["valid_runs"] == 1
+    assert summary["arms"]["unassisted"]["invalid_runs"] == 0
+    assert summary["arms"]["memory_assisted"]["valid_runs"] == 0
+    assert summary["arms"]["memory_assisted"]["invalid_runs"] == 1
