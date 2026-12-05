@@ -264,3 +264,40 @@ def test_lookup_repair_memory_unreachable_db_marks_run_invalid(tmp_path, monkeyp
     assert summary["arms"]["unassisted"]["invalid_runs"] == 0
     assert summary["arms"]["memory_assisted"]["valid_runs"] == 0
     assert summary["arms"]["memory_assisted"]["invalid_runs"] == 1
+
+
+def test_run_ablation_sets_and_restores_frozen_memory_writes(tmp_path, monkeypatch) -> None:
+    import os
+    from dataclasses import dataclass
+    import benchmarks.memory_ablation as mod
+
+    @dataclass
+    class _StubResult:
+        job_id: str
+        outcome: str
+        invalid: bool
+        elapsed_s: float
+        telemetry: dict
+
+    seen_flags: list[str | None] = []
+    monkeypatch.delenv("DISABLE_REPAIR_MEMORY_WRITES", raising=False)
+
+    def _fake_run(req):
+        seen_flags.append(os.environ.get("DISABLE_REPAIR_MEMORY_WRITES"))
+        return _StubResult(
+            job_id=req.job_id,
+            outcome="PASS",
+            invalid=False,
+            elapsed_s=1.0,
+            telemetry={"llm_calls": 1, "total_tokens": 100},
+        )
+
+    monkeypatch.setattr(mod, "run_repair", _fake_run)
+    mod.run_ablation(
+        seeds=[1],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=False,
+    )
+    assert seen_flags == ["1", "1"]
+    assert "DISABLE_REPAIR_MEMORY_WRITES" not in os.environ

@@ -262,7 +262,13 @@ def record_job_completion(
                 ),
             )
 
-            if record.outcome == "PASS" and record.diff_sha256 and fr.get("failure_signature_hash"):
+            disable_mem_writes = os.environ.get("DISABLE_REPAIR_MEMORY_WRITES", "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            if not disable_mem_writes and record.outcome == "PASS" and record.diff_sha256 and fr.get("failure_signature_hash"):
                 cur.execute(
                     """
                     INSERT INTO repair_memory (
@@ -378,7 +384,6 @@ def lookup_similar_repairs(
                     FROM jsonb_array_elements_text(error_types) AS et(val)
                     WHERE et.val = ANY(%s::text[])
                 )
-                OR TRUE
             )
        )
     ORDER BY match_tier ASC, created_at DESC, id DESC

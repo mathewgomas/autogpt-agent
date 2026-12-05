@@ -334,6 +334,7 @@ def run_ablation(
         "timeout_s": timeout_s,
         "llm_timeout": llm_timeout,
         "arm_order": "alternating",
+        "repair_memory_writes_disabled": True,
     }
     config_sha = compute_config_sha256(config_payload)
     (batch_dir / "config.json").write_text(
@@ -351,65 +352,74 @@ def run_ablation(
             stop_reason = f"initial warm-up failed: {warmup_err}"
             _capture_stall(batch_dir, stop_reason)
     skipped: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        materialized = {f.name: materialize_fixture(f, tmp_root) for f in selected_fixtures}
+    prev_disable_mem_writes = os.environ.get("DISABLE_REPAIR_MEMORY_WRITES")
+    os.environ["DISABLE_REPAIR_MEMORY_WRITES"] = "1"
+    try:
+        with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            materialized = {f.name: materialize_fixture(f, tmp_root) for f in selected_fixtures}
 
-        for si, seed in enumerate(selected_seeds):
-            for fi, fixture in enumerate(selected_fixtures):
-                repo_path, head_sha = materialized[fixture.name]
-                arms = [("unassisted", False), ("memory_assisted", True)]
-                if (si + fi) % 2:
-                    arms.reverse()
-                for arm, enable_mem in arms:
-                    if execute and not stop_reason:
-                        error = _probe(model)
-                        if error:
-                            health_check_failures += 1
-                            stop_reason = f"pre-run probe failed: {error}"
-                            _capture_stall(batch_dir, stop_reason)
-                    if stop_reason:
-                        skipped.append({"arm": arm, "fixture": fixture.name, "seed": seed})
-                        continue
-                    job_id = f"v6-{arm[:3]}-{fixture.name}-s{seed}"
-                    res = run_repair(
-                        RepairRequest(
-                            repo=str(repo_path),
-                            repo_type="local",
-                            head_sha=head_sha,
-                            model=model,
-                            seed=seed,
-                            timeout_s=timeout_s,
-                            enable_repair_memory=enable_mem,
-                            output_dir=str(batch_dir / "runs"),
-                            execute=execute,
-                            job_id=job_id,
+            for si, seed in enumerate(selected_seeds):
+                for fi, fixture in enumerate(selected_fixtures):
+                    repo_path, head_sha = materialized[fixture.name]
+                    arms = [("unassisted", False), ("memory_assisted", True)]
+                    if (si + fi) % 2:
+                        arms.reverse()
+                    for arm, enable_mem in arms:
+                        if execute and not stop_reason:
+                            error = _probe(model)
+                            if error:
+                                health_check_failures += 1
+                                stop_reason = f"pre-run probe failed: {error}"
+                                _capture_stall(batch_dir, stop_reason)
+                        if stop_reason:
+                            skipped.append({"arm": arm, "fixture": fixture.name, "seed": seed})
+                            continue
+                        job_id = f"v6-{arm[:3]}-{fixture.name}-s{seed}"
+                        res = run_repair(
+                            RepairRequest(
+                                repo=str(repo_path),
+                                repo_type="local",
+                                head_sha=head_sha,
+                                model=model,
+                                seed=seed,
+                                timeout_s=timeout_s,
+                                enable_repair_memory=enable_mem,
+                                output_dir=str(batch_dir / "runs"),
+                                execute=execute,
+                                job_id=job_id,
+                            )
                         )
-                    )
-                    rec = {"arm": arm, "fixture": fixture.name, "seed": seed, **asdict(res)}
-                    endpoint = resolve_provider_config(model, default_base_url=LLM_BASE_URL)["endpoint"]
-                    rec.update(model=model, endpoint=endpoint, llm_timeout=llm_timeout)
-                    records.append(rec)
-                    if execute and rec.get("outcome") == "TIMEOUT":
-                        error = _probe(model)
-                        rec["infra_stall"] = bool(error)
-                        if error:
-                            health_check_failures += 1
-                            stop_reason = f"probe failed after timeout in {job_id}: {error}"
+                        rec = {"arm": arm, "fixture": fixture.name, "seed": seed, **asdict(res)}
+                        endpoint = resolve_provider_config(model, default_base_url=LLM_BASE_URL)["endpoint"]
+                        rec.update(model=model, endpoint=endpoint, llm_timeout=llm_timeout)
+                        records.append(rec)
+                        if execute and rec.get("outcome") == "TIMEOUT":
+                            error = _probe(model)
+                            rec["infra_stall"] = bool(error)
+                            if error:
+                                health_check_failures += 1
+                                stop_reason = f"probe failed after timeout in {job_id}: {error}"
+                                _capture_stall(batch_dir, stop_reason)
+                        t = rec.get("telemetry") or {}
+                        calls = t.get("llm_calls") or t.get("calls_started") or 0
+                        if execute and rec.get("outcome") == "TIMEOUT":
+                            rec["invalid"] = bool(rec.get("infra_stall")) or not calls
+                        if (rec.get("telemetry") or {}).get("memory_error"):
+                            rec["invalid"] = True
+                        stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not calls else 0
+                        if stalls >= 2 and not stop_reason:
+                            rec["infra_stall"] = True
+                            stop_reason = "two consecutive timeouts with no LLM calls"
                             _capture_stall(batch_dir, stop_reason)
-                    t = rec.get("telemetry") or {}
-                    calls = t.get("llm_calls") or t.get("calls_started") or 0
-                    if execute and rec.get("outcome") == "TIMEOUT":
-                        rec["invalid"] = bool(rec.get("infra_stall")) or not calls
-                    if (rec.get("telemetry") or {}).get("memory_error"):
-                        rec["invalid"] = True
-                    stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not calls else 0
-                    if stalls >= 2 and not stop_reason:
-                        rec["infra_stall"] = True
-                        stop_reason = "two consecutive timeouts with no LLM calls"
-                        _capture_stall(batch_dir, stop_reason)
-                    with (batch_dir / "records.jsonl").open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(rec, default=str) + "\n")
+                        with (batch_dir / "records.jsonl").open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(rec, default=str) + "\n")
+
+    finally:
+        if prev_disable_mem_writes is None:
+            os.environ.pop("DISABLE_REPAIR_MEMORY_WRITES", None)
+        else:
+            os.environ["DISABLE_REPAIR_MEMORY_WRITES"] = prev_disable_mem_writes
 
     summary = {
         "batch_id": batch_id,
