@@ -382,3 +382,20 @@ def test_restore_memory_snapshot_refuses_autogpt_repair(tmp_path) -> None:
     snap.write_text('{"rows": []}', encoding="utf-8")
     with pytest.raises(RuntimeError, match="Refusing to restore snapshot"):
         mod.restore_memory_snapshot(snap, dsn="postgresql://autogpt:pass@127.0.0.1:15432/autogpt_repair")
+
+
+def test_reference_patches_pass_pytest_on_all_fixtures(tmp_path) -> None:
+    import subprocess
+    import sys
+    import benchmarks.memory_ablation as mod
+
+    assert set(mod.REFERENCE_PATCHES.keys()) == {f.name for f in mod.FIXTURES}
+    for fixture in mod.FIXTURES:
+        repo_path, _ = mod.materialize_fixture(fixture, tmp_path)
+        spec = mod.REFERENCE_PATCHES[fixture.name]
+        target = repo_path / spec["file"]
+        text = target.read_text(encoding="utf-8")
+        assert spec["old"] in text
+        target.write_text(text.replace(spec["old"], spec["new"], 1), encoding="utf-8")
+        proc = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=repo_path, capture_output=True, text=True)
+        assert proc.returncode == 0, f"{fixture.name} failed pytest: {proc.stdout}\n{proc.stderr}"

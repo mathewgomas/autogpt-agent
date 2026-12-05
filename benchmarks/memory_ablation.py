@@ -323,14 +323,18 @@ def _capture_memory_snapshot(dsn: str | None = None) -> dict[str, Any]:
         with psycopg.connect(resolved_dsn) as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, failure_signature_hash, repo_full_name, runner, diff_sha256
+                SELECT id, failure_signature_hash, repo_full_name, runner,
+                       error_types, diff_sha256, verified_patch, job_id
                 FROM repair_memory
                 ORDER BY id ASC;
                 """
             )
             rows = cur.fetchall()
         sigs = {str(r[1]) for r in rows if r[1]}
-        canonical = json.dumps([[r[0], r[1], r[2], r[3], r[4]] for r in rows], sort_keys=True)
+        canonical = json.dumps(
+            [[r[0], r[1], r[2], r[3], list(r[4] or []), r[5], r[6], r[7]] for r in rows],
+            sort_keys=True,
+        )
         return {
             "dsn_configured": True,
             "row_count": len(rows),
@@ -537,6 +541,211 @@ def seed_fixtures_with_holdout(
     }
 
 
+REFERENCE_PATCHES: dict[str, dict[str, str]] = {
+    "wrong_operator": {
+        "file": "calculator.py",
+        "old": "    return a - b\n",
+        "new": "    return a + b\n",
+        "description": "Use addition (+) instead of subtraction (-) in add()",
+    },
+    "off_by_one": {
+        "file": "paginator.py",
+        "old": "    start = page * size\n",
+        "new": "    start = (page - 1) * size\n",
+        "description": "Convert 1-indexed page number to 0-indexed slice offset",
+    },
+    "missing_return": {
+        "file": "slugify.py",
+        "old": "    cleaned = text.strip().lower().replace(' ', '-')\n",
+        "new": "    cleaned = text.strip().lower().replace(' ', '-')\n    return cleaned\n",
+        "description": "Return normalized slug string from normalize_slug()",
+    },
+    "attribute_typo": {
+        "file": "profile.py",
+        "old": "        return f'@{self.usrname}'\n",
+        "new": "        return f'@{self.username}'\n",
+        "description": "Fix self.usrname typo to self.username",
+    },
+    "wrong_import": {
+        "file": "loader.py",
+        "old": "    return json.load(raw)\n",
+        "new": "    return json.loads(raw)\n",
+        "description": "Use json.loads() for raw JSON string input",
+    },
+    "key_lookup_bug": {
+        "file": "settings.py",
+        "old": "    return cfg['timeout_ms']\n",
+        "new": "    return cfg.get('timeout_ms', 5000)\n",
+        "description": "Default missing timeout_ms key to 5000 ms",
+    },
+}
+
+
+def seed_reference_patches(
+    *,
+    fixture_names: list[str] | None = None,
+    snapshot_path: str = "benchmarks/snapshots/v5_reference_seeded.json",
+    output_dir: str = "results/v5_reference_seed",
+    dsn: str | None = None,
+) -> dict[str, Any]:
+    """Apply and pytest-verify hand-written reference patches for all fixtures and export snapshot."""
+    import os
+    from urllib.parse import urlparse
+    import psycopg
+    from repair_skill import RepairRunRecord
+    from service.db.repository import enqueue_job, lookup_similar_repairs, record_job_completion
+
+    resolved_dsn = (dsn if dsn is not None else os.environ.get("DATABASE_URL", "")).strip()
+    if not resolved_dsn:
+        raise RuntimeError("DATABASE_URL is required to seed reference patches")
+    db_name = urlparse(resolved_dsn).path.lstrip("/").split("?")[0]
+    if db_name == "autogpt_repair":
+        raise RuntimeError("Refusing to seed reference patches into primary database 'autogpt_repair'; use 'autogpt_bench'")
+
+    selected_fixtures = [f for f in FIXTURES if not fixture_names or f.name in fixture_names]
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    provenance_by_sig: dict[str, dict[str, Any]] = {}
+    seeded_items: list[dict[str, Any]] = []
+
+    with psycopg.connect(resolved_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute("TRUNCATE TABLE repair_memory RESTART IDENTITY;")
+
+    prev_disable = os.environ.pop("DISABLE_REPAIR_MEMORY_WRITES", None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="v5_ref_fixtures_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for idx, fixture in enumerate(selected_fixtures, start=1):
+                spec = REFERENCE_PATCHES[fixture.name]
+                repo_path, head_sha = materialize_fixture(fixture, tmp_root)
+
+                baseline = run_repair(
+                    RepairRequest(
+                        repo=str(repo_path),
+                        repo_type="local",
+                        head_sha=head_sha,
+                        execute=False,
+                        output_dir=str(out_root / "baseline"),
+                        job_id=f"ref-base-{fixture.name}",
+                    )
+                )
+                fr = baseline.failure_report or {}
+                sig = str(fr.get("failure_signature_hash") or "")
+                assert sig, f"Missing failure_signature_hash for {fixture.name}"
+
+                target_file = repo_path / spec["file"]
+                orig_text = target_file.read_text(encoding="utf-8")
+                assert spec["old"] in orig_text, f"Expected snippet not found in {target_file}"
+                target_file.write_text(orig_text.replace(spec["old"], spec["new"], 1), encoding="utf-8")
+
+                test_proc = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q"],
+                    cwd=repo_path,
+                    capture_output=True,
+                    text=True,
+                )
+                if test_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"Reference patch failed pytest for {fixture.name}:\n{test_proc.stdout}\n{test_proc.stderr}"
+                    )
+
+                diff_proc = subprocess.run(
+                    ["git", "diff"],
+                    cwd=repo_path,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                patch_text = diff_proc.stdout
+                assert patch_text.strip(), f"Empty git diff for {fixture.name}"
+                diff_sha = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+
+                patch_file = out_root / f"{fixture.name}.patch"
+                patch_file.write_text(patch_text, encoding="utf-8")
+
+                job_id = f"v5-ref-{fixture.name}"
+                enqueue_job(
+                    job_id=job_id,
+                    repo_full_name=str(repo_path),
+                    head_sha=head_sha,
+                    trigger_event="benchmark_reference_seed",
+                    workflow_run_id=9000 + idx,
+                    dsn=resolved_dsn,
+                )
+                now_iso = datetime.now(timezone.utc).isoformat()
+                rec = RepairRunRecord(
+                    job_id=job_id,
+                    repo=str(repo_path),
+                    repo_type="local",
+                    head_sha=head_sha,
+                    outcome="PASS",
+                    invalid=False,
+                    config_sha256=compute_config_sha256({"seed_type": "hand_written_reference_patch"}),
+                    diff_sha256=diff_sha,
+                    trajectory_hash=hashlib.sha256(job_id.encode("utf-8")).hexdigest(),
+                    elapsed_s=0.01,
+                    utc_started_at=now_iso,
+                    utc_finished_at=now_iso,
+                    failure_report=fr,
+                    telemetry={"provider": "reference_patch", "llm_calls": 0, "total_tokens": 0},
+                    patch_file=str(patch_file),
+                    artifacts={},
+                )
+                record_job_completion(job_id, rec, model="hand_written_reference", dsn=resolved_dsn)
+
+                provenance_by_sig[sig] = {
+                    "source": "hand_written_reference_patch",
+                    "fixture": fixture.name,
+                    "description": spec["description"],
+                    "verified_pytest": True,
+                    "job_id": job_id,
+                    "diff_sha256": diff_sha,
+                }
+                seeded_items.append(
+                    {
+                        "fixture": fixture.name,
+                        "sig": sig,
+                        "runner": fr.get("runner"),
+                        "error_types": fr.get("error_types"),
+                        "diff_sha256": diff_sha,
+                        "verified_pytest": True,
+                        "job_id": job_id,
+                    }
+                )
+    finally:
+        if prev_disable is not None:
+            os.environ["DISABLE_REPAIR_MEMORY_WRITES"] = prev_disable
+
+    # Verify exact-only match isolation across all seeded fixtures (no cross-fixture hits)
+    coverage_check: dict[str, Any] = {}
+    for item in seeded_items:
+        matches = lookup_similar_repairs(
+            failure_signature_hash=item["sig"],
+            repo_full_name="__isolated_probe__",
+            runner=str(item["runner"] or "pytest"),
+            error_types=list(item["error_types"] or []),
+            limit=5,
+            dsn=resolved_dsn,
+        )
+        tiers = [m.get("match_tier") for m in matches]
+        job_ids = [m.get("job_id") for m in matches]
+        if tiers != ["exact"] or job_ids != [item["job_id"]]:
+            raise RuntimeError(
+                f"Isolation check failed for {item['fixture']}: expected exact match {[item['job_id']]}, got {list(zip(tiers, job_ids))}"
+            )
+        coverage_check[item["fixture"]] = {"matches": len(matches), "tiers": tiers, "job_ids": job_ids}
+
+    snap = export_memory_snapshot(snapshot_path, provenance_by_sig=provenance_by_sig, dsn=resolved_dsn)
+    return {
+        "database": db_name,
+        "snapshot_path": str(snapshot_path),
+        "snapshot_sha256": snap["snapshot_sha256"],
+        "row_count": snap["row_count"],
+        "fixtures": seeded_items,
+        "isolation_check": coverage_check,
+    }
+
+
 def run_ablation(
     *,
     model: str = "qwen2.5-coder:1.5b",
@@ -740,12 +949,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--restore-snapshot", default=None, help="Restore repair_memory from snapshot JSON before running")
     parser.add_argument("--require-memory-coverage", action="store_true", help="Abort if any fixture has 0 matching priors in repair_memory")
     parser.add_argument("--seed-memory", action="store_true", help="Seed repair_memory using holdout seed=0 and export snapshot instead of running evaluation")
+    parser.add_argument("--seed-reference-patches", action="store_true", help="Apply, pytest-verify, and store hand-written reference patches for all fixtures and export snapshot")
     parser.add_argument("--holdout-seed", type=int, default=0, help="Holdout seed used by --seed-memory (default: 0)")
     parser.add_argument("--snapshot-out", default="benchmarks/snapshots/v5_seeded_memory.json", help="Output path for --seed-memory snapshot")
     args = parser.parse_args(argv)
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     fixtures = [f.strip() for f in args.fixtures.split(",") if f.strip()] or None
+    if args.seed_reference_patches:
+        summary = seed_reference_patches(
+            fixture_names=fixtures,
+            snapshot_path=args.snapshot_out,
+            output_dir=args.output_dir,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
+
     if args.seed_memory:
         summary = seed_fixtures_with_holdout(
             model=args.model,
