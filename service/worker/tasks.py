@@ -4,7 +4,7 @@ import os
 from typing import Any
 
 from repair_skill import RepairRequest, run_repair
-from service.db.repository import mark_job_invalid_env, mark_job_running, record_job_completion
+from service.db.repository import find_latest_pr_for_signature, mark_job_invalid_env, mark_job_running, record_job_completion
 from service.github_client.app_auth import apply_patch_and_open_pr, post_commit_status, post_issue_comment
 from service.worker.celery_app import celery_app
 
@@ -68,11 +68,18 @@ def execute_repair_job(job_id: str) -> dict[str, Any]:
     pr_url: str | None = None
     if auto_open_pr and record.outcome == "PASS" and record.diff_sha256:
         try:
+            fr = getattr(record, "failure_report", None) or {}
+            sig_hash = str(fr.get("failure_signature_hash") or "")
+            try:
+                existing_pr = find_latest_pr_for_signature(job["repo_full_name"], sig_hash) if sig_hash else None
+            except Exception:
+                existing_pr = None
             pr_url = apply_patch_and_open_pr(
                 repo_full_name=job["repo_full_name"],
                 base_branch=job.get("base_branch") or "main",
                 head_sha=job["head_sha"],
                 record=record,
+                existing_pr_url=existing_pr,
             )
             if pr_url and job.get("pr_number") is not None:
                 try:

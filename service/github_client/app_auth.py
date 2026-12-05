@@ -352,12 +352,39 @@ def _resolve_git_remote(repo_full_name: str, *, api_base: str, transport: HttpTr
     return f"https://x-access-token:{token}@github.com/{repo_full_name}.git"
 
 
+def _resolve_open_pr_branch(
+    repo_full_name: str,
+    existing_pr_url: str | None,
+    *,
+    api_base: str,
+    transport: HttpTransport,
+) -> tuple[str, str] | None:
+    if not existing_pr_url or "/pull/" not in existing_pr_url:
+        return None
+    tail = existing_pr_url.rstrip("/").rsplit("/pull/", 1)[-1]
+    if not tail.isdigit():
+        return None
+    try:
+        token = get_installation_token(repo_full_name, api_base=api_base, transport=transport)
+        url = f"{api_base.rstrip('/')}/repos/{repo_full_name}/pulls/{int(tail)}"
+        status, data = transport("GET", url, _github_headers(token), None)
+        if status == 200 and data.get("state") == "open":
+            head_ref = (data.get("head") or {}).get("ref")
+            html_url = data.get("html_url") or existing_pr_url
+            if head_ref:
+                return str(head_ref), str(html_url)
+    except Exception:
+        return None
+    return None
+
+
 def apply_patch_and_open_pr(
     *,
     repo_full_name: str,
     base_branch: str,
     head_sha: str,
     record: Any,
+    existing_pr_url: str | None = None,
     api_base: str = GITHUB_API_DEFAULT,
     transport: HttpTransport = default_http_transport,
 ) -> str:
@@ -370,7 +397,8 @@ def apply_patch_and_open_pr(
         raise ValueError(f"Refusing PR creation: patch file missing or empty ({patch_path})")
 
     remote_url = _resolve_git_remote(repo_full_name, api_base=api_base, transport=transport)
-    branch_name = f"fix/repair-{record.job_id}"
+    reused = _resolve_open_pr_branch(repo_full_name, existing_pr_url, api_base=api_base, transport=transport)
+    branch_name = reused[0] if reused else f"fix/repair-{record.job_id}"
 
     with tempfile.TemporaryDirectory(prefix="gh_pr_push_") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -397,6 +425,9 @@ def apply_patch_and_open_pr(
             capture_output=True,
         )
         subprocess.run(["git", "push", "--force-with-lease", "-u", "origin", branch_name], cwd=ws, env=git_env, check=True, capture_output=True)
+
+    if reused:
+        return reused[1]
 
     try:
         pr = create_pull_request(

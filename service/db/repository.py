@@ -472,6 +472,33 @@ def list_recent_jobs(
             return [dict(r) for r in cur.fetchall()]
 
 
+def find_latest_pr_for_signature(
+    repo_full_name: str,
+    failure_signature_hash: str,
+    *,
+    dsn: str | None = None,
+) -> str | None:
+    """Return the most recent non-null pr_url for a passing repair with the same signature."""
+    if not repo_full_name or not failure_signature_hash:
+        return None
+    sql = """
+    SELECT pr_url
+    FROM repair_jobs
+    WHERE repo_full_name = %s
+      AND failure_signature_hash = %s
+      AND status = 'PASS'
+      AND pr_url IS NOT NULL
+      AND pr_url <> ''
+    ORDER BY finished_at DESC NULLS LAST, created_at DESC
+    LIMIT 1;
+    """
+    with psycopg.connect(dsn or get_dsn(), row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, (repo_full_name.strip(), failure_signature_hash.strip()))
+            row = cur.fetchone()
+            return str(row["pr_url"]) if row and row.get("pr_url") else None
+
+
 def list_repair_memory(
     *,
     failure_signature_hash: str | None = None,
