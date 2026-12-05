@@ -112,11 +112,16 @@ class EpisodeTracker:
         )
         self.save()
 
+    def start(self) -> None:
+        self.calls_started = getattr(self, "calls_started", 0) + 1
+        self.save()
+
     def to_metadata(self) -> Dict[str, Any]:
         return {
             "provider": self.provider,
             "endpoint": self.endpoint,
             "calls": self.calls,
+            "calls_started": getattr(self, "calls_started", 0),
             "attempts_total": self.attempts_total,
             "latency_ms_total": self.latency_ms_total,
             "prompt_tokens_total": self.prompt_tokens_total,
@@ -131,7 +136,9 @@ class EpisodeTracker:
             return
         p = Path(target)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.to_metadata(), indent=2), encoding="utf-8")
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(self.to_metadata(), indent=2), encoding="utf-8")
+        os.replace(tmp, p)
 
 
 def _is_retryable_rate_limit(exc: Exception) -> bool:
@@ -161,6 +168,8 @@ def call_glm_turn(
     if turn_delay_s > 0 and tracker is not None and tracker.calls > 0:
         time.sleep(turn_delay_s)
 
+    if tracker is not None:
+        tracker.start()
     t0 = time.monotonic()
     attempts = 0
     while True:
