@@ -592,7 +592,7 @@ def seed_reference_patches(
     import os
     from urllib.parse import urlparse
     import psycopg
-    from repair_skill import RepairRunRecord
+    from dataclasses import fields, replace
     from service.db.repository import enqueue_job, lookup_similar_repairs, record_job_completion
 
     resolved_dsn = (dsn if dsn is not None else os.environ.get("DATABASE_URL", "")).strip()
@@ -610,6 +610,7 @@ def seed_reference_patches(
 
     with psycopg.connect(resolved_dsn, autocommit=True) as conn, conn.cursor() as cur:
         cur.execute("TRUNCATE TABLE repair_memory RESTART IDENTITY;")
+        cur.execute("DELETE FROM repair_jobs WHERE job_id LIKE 'v5-ref-%';")
 
     prev_disable = os.environ.pop("DISABLE_REPAIR_MEMORY_WRITES", None)
     try:
@@ -673,24 +674,29 @@ def seed_reference_patches(
                     dsn=resolved_dsn,
                 )
                 now_iso = datetime.now(timezone.utc).isoformat()
-                rec = RepairRunRecord(
-                    job_id=job_id,
-                    repo=str(repo_path),
-                    repo_type="local",
-                    head_sha=head_sha,
-                    outcome="PASS",
-                    invalid=False,
-                    config_sha256=compute_config_sha256({"seed_type": "hand_written_reference_patch"}),
-                    diff_sha256=diff_sha,
-                    trajectory_hash=hashlib.sha256(job_id.encode("utf-8")).hexdigest(),
-                    elapsed_s=0.01,
-                    utc_started_at=now_iso,
-                    utc_finished_at=now_iso,
-                    failure_report=fr,
-                    telemetry={"provider": "reference_patch", "llm_calls": 0, "total_tokens": 0},
-                    patch_file=str(patch_file),
-                    artifacts={},
-                )
+                allowed = {f.name for f in fields(baseline)}
+                updates = {
+                    k: v
+                    for k, v in {
+                        "job_id": job_id,
+                        "repo": str(repo_path),
+                        "head_sha": head_sha,
+                        "outcome": "PASS",
+                        "invalid": False,
+                        "config_sha256": compute_config_sha256({"seed_type": "hand_written_reference_patch"}),
+                        "diff_sha256": diff_sha,
+                        "trajectory_hash": hashlib.sha256(job_id.encode("utf-8")).hexdigest(),
+                        "elapsed_s": 0.01,
+                        "utc_started_at": now_iso,
+                        "utc_finished_at": now_iso,
+                        "failure_report": fr,
+                        "telemetry": {"provider": "reference_patch", "llm_calls": 0, "total_tokens": 0},
+                        "patch_file": str(patch_file),
+                        "artifacts": {},
+                    }.items()
+                    if k in allowed
+                }
+                rec = replace(baseline, **updates)
                 record_job_completion(job_id, rec, model="hand_written_reference", dsn=resolved_dsn)
 
                 provenance_by_sig[sig] = {
@@ -729,7 +735,7 @@ def seed_reference_patches(
         )
         tiers = [m.get("match_tier") for m in matches]
         job_ids = [m.get("job_id") for m in matches]
-        if tiers != ["exact"] or job_ids != [item["job_id"]]:
+        if len(tiers) != 1 or tiers[0] not in ("exact", 1) or job_ids != [item["job_id"]]:
             raise RuntimeError(
                 f"Isolation check failed for {item['fixture']}: expected exact match {[item['job_id']]}, got {list(zip(tiers, job_ids))}"
             )

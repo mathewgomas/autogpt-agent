@@ -1,0 +1,133 @@
+{
+  "exported_at": "2026-12-05T18:55:44.668466+00:00",
+  "snapshot_sha256": "2f3c907619a830dc608df25425c0ca4a3d105f67bd3228fc8e2f493bf66bbb72",
+  "row_count": 6,
+  "rows": [
+    {
+      "id": 1,
+      "failure_signature_hash": "079ed7b94c207862",
+      "repo_full_name": "/tmp/v5_ref_fixtures_bwla8eex/wrong_operator",
+      "runner": "pytest",
+      "error_types": [
+        "AssertionError"
+      ],
+      "diff_sha256": "a15cf615dbbdf7c6ee0f35edf21554c7a7e4f26796feaacbce0879abe7bad1df",
+      "verified_patch": "diff --git a/calculator.py b/calculator.py\nindex 1344080..e1829c3 100644\n--- a/calculator.py\n+++ b/calculator.py\n@@ -1,2 +1,2 @@\n def add(a: int, b: int) -> int:\n-    return a - b\n+    return a + b\n",
+      "job_id": "v5-ref-wrong_operator",
+      "created_at": "2026-12-05T18:55:40.437497+00:00",
+      "provenance": {
+        "source": "hand_written_reference_patch",
+        "fixture": "wrong_operator",
+        "description": "Use addition (+) instead of subtraction (-) in add()",
+        "verified_pytest": true,
+        "job_id": "v5-ref-wrong_operator",
+        "diff_sha256": "a15cf615dbbdf7c6ee0f35edf21554c7a7e4f26796feaacbce0879abe7bad1df"
+      }
+    },
+    {
+      "id": 2,
+      "failure_signature_hash": "4326d70822f9d2a9",
+      "repo_full_name": "/tmp/v5_ref_fixtures_bwla8eex/off_by_one",
+      "runner": "pytest",
+      "error_types": [
+        "AssertionError"
+      ],
+      "diff_sha256": "c59c949d1d069bee06cdfdd85e75f49393af20877dd3f118d4642ea5d6d5431f",
+      "verified_patch": "diff --git a/paginator.py b/paginator.py\nindex 3e8c3d5..110bbd2 100644\n--- a/paginator.py\n+++ b/paginator.py\n@@ -1,3 +1,3 @@\n def paginate(items: list[int], page: int, size: int) -> list[int]:\n-    start = page * size\n+    start = (page - 1) * size\n     return items[start : start + size]\n",
+      "job_id": "v5-ref-off_by_one",
+      "created_at": "2026-12-05T18:55:41.354951+00:00",
+      "provenance": {
+        "source": "hand_written_reference_patch",
+        "fixture": "off_by_one",
+        "description": "Convert 1-indexed page number to 0-indexed slice offset",
+        "verified_pytest": true,
+        "job_id": "v5-ref-off_by_one",
+        "diff_sha256": "c59c949d1d069bee06cdfdd85e75f49393af20877dd3f118d4642ea5d6d5431f"
+      }
+    },
+    {
+      "id": 3,
+      "failure_signature_hash": "9e78e8c231ec0441",
+      "repo_full_name": "/tmp/v5_ref_fixtures_bwla8eex/missing_return",
+      "runner": "pytest",
+      "error_types": [
+        "AssertionError"
+      ],
+      "diff_sha256": "a7da40bf6ad8b2338434b2ea7ace040c9724ff5c8a1769a83cd54e36ba5857f6",
+      "verified_patch": "diff --git a/slugify.py b/slugify.py\nindex 1fbc12f..e495809 100644\n--- a/slugify.py\n+++ b/slugify.py\n@@ -1,2 +1,3 @@\n def normalize_slug(text: str) -> str:\n     cleaned = text.strip().lower().replace(' ', '-')\n+    return cleaned\n",
+      "job_id": "v5-ref-missing_return",
+      "created_at": "2026-12-05T18:55:42.176262+00:00",
+      "provenance": {
+        "source": "hand_written_reference_patch",
+        "fixture": "missing_return",
+        "description": "Return normalized slug string from normalize_slug()",
+        "verified_pytest": true,
+        "job_id": "v5-ref-missing_return",
+        "diff_sha256": "a7da40bf6ad8b2338434b2ea7ace040c9724ff5c8a1769a83cd54e36ba5857f6"
+      }
+    },
+    {
+      "id": 4,
+      "failure_signature_hash": "b2d6ad0f43134872",
+      "repo_full_name": "/tmp/v5_ref_fixtures_bwla8eex/attribute_typo",
+      "runner": "pytest",
+      "error_types": [
+        "AttributeError"
+      ],
+      "diff_sha256": "a5d01376c3f61a6f2250f9ff707dc3b09e06742fa1b6fd497f4c494bcb08855b",
+      "verified_patch": "diff --git a/profile.py b/profile.py\nindex cb43d91..45c5281 100644\n--- a/profile.py\n+++ b/profile.py\n@@ -3,4 +3,4 @@ class UserProfile:\n         self.username = username\n \n     def display_name(self) -> str:\n-        return f'@{self.usrname}'\n+        return f'@{self.username}'\n",
+      "job_id": "v5-ref-attribute_typo",
+      "created_at": "2026-12-05T18:55:42.941403+00:00",
+      "provenance": {
+        "source": "hand_written_reference_patch",
+        "fixture": "attribute_typo",
+        "description": "Fix self.usrname typo to self.username",
+        "verified_pytest": true,
+        "job_id": "v5-ref-attribute_typo",
+        "diff_sha256": "a5d01376c3f61a6f2250f9ff707dc3b09e06742fa1b6fd497f4c494bcb08855b"
+      }
+    },
+    {
+      "id": 5,
+      "failure_signature_hash": "ec6f3c1df6aafe6c",
+      "repo_full_name": "/tmp/v5_ref_fixtures_bwla8eex/wrong_import",
+      "runner": "pytest",
+      "error_types": [
+        "AttributeError"
+      ],
+      "diff_sha256": "645d0b03d5ca3a52126ea52ad36115873ca8ff3bf75338d985bd5d87409aab1a",
+      "verified_patch": "diff --git a/loader.py b/loader.py\nindex 0e71516..7e0b8c7 100644\n--- a/loader.py\n+++ b/loader.py\n@@ -1,4 +1,4 @@\n import json\n \n def parse_payload(raw: str) -> dict:\n-    return json.load(raw)\n+    return json.loads(raw)\n",
+      "job_id": "v5-ref-wrong_import",
+      "created_at": "2026-12-05T18:55:43.790670+00:00",
+      "provenance": {
+        "source": "hand_written_reference_patch",
+        "fixture": "wrong_import",
+        "description": "Use json.loads() for raw JSON string input",
+        "verified_pytest": true,
+        "job_id": "v5-ref-wrong_import",
+        "diff_sha256": "645d0b03d5ca3a52126ea52ad36115873ca8ff3bf75338d985bd5d87409aab1a"
+      }
+    },
+    {
+      "id": 6,
+      "failure_signature_hash": "19921deec1ce32c7",
+      "repo_full_name": "/tmp/v5_ref_fixtures_bwla8eex/key_lookup_bug",
+      "runner": "pytest",
+      "error_types": [
+        "KeyError"
+      ],
+      "diff_sha256": "e6e582547ef4540943510666d612000d9fb67251fe3572ba5a33cff97d5fef1c",
+      "verified_patch": "diff --git a/settings.py b/settings.py\nindex 85a3514..6a3b57f 100644\n--- a/settings.py\n+++ b/settings.py\n@@ -1,2 +1,2 @@\n def get_timeout_ms(cfg: dict[str, int]) -> int:\n-    return cfg['timeout_ms']\n+    return cfg.get('timeout_ms', 5000)\n",
+      "job_id": "v5-ref-key_lookup_bug",
+      "created_at": "2026-12-05T18:55:44.529989+00:00",
+      "provenance": {
+        "source": "hand_written_reference_patch",
+        "fixture": "key_lookup_bug",
+        "description": "Default missing timeout_ms key to 5000 ms",
+        "verified_pytest": true,
+        "job_id": "v5-ref-key_lookup_bug",
+        "diff_sha256": "e6e582547ef4540943510666d612000d9fb67251fe3572ba5a33cff97d5fef1c"
+      }
+    }
+  ]
+}

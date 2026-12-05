@@ -43,8 +43,10 @@
   - [Milestone V4 — Autonomous GitHub Repair Service Verification (`2026-12-03` – `2026-12-04`)](#milestone-v4--autonomous-github-repair-service-verification-2026-12-03--2026-12-04)
     - [Architectural Capabilities (Non-Benchmark)](#architectural-capabilities-non-benchmark)
     - [Measured End-to-End & Unit Verification](#measured-end-to-end--unit-verification)
+  - [Smoke run 20261205T185544Z (n=1 per arm)](#smoke-run-20261205t185544z-n1-per-arm)
 
 ---
+
 
 
 
@@ -668,3 +670,7 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
     - `memory_disabled` & `memory_enabled_empty_store`: `3/3 PASS` (`1.0000`), `avg_llm_calls=1.00`, `avg_total_tokens=273.0`, `avg_elapsed_s=2.6–4.2s`.
     - `memory_enabled_seeded` (`hits=1`, `matched_job_ids=['seed-v12-wrong_operator']`): `3/3 PASS` (`1.0000`), `avg_llm_calls=1.00`, `avg_total_tokens=361.0` (`+88` prompt tokens), `avg_elapsed_s=3.20`.
   - **Interpretation:** Proves within identical `(fixture, seed)` pairs against an isolated empty store that retrieved memory—not merely enabling the memory subsystem—eliminates `state_graph_fallback` on `off_by_one` (`0/3` and `1/3` -> `3/3`, `-96.7%` tokens vs. empty store), while adding only ~88 tokens of prompt overhead on already-1-call fixtures like `wrong_operator`.
+
+### Smoke run 20261205T185544Z (n=1 per arm)
+
+Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit. No infra stalls. Sample size is too small to compare pass rate, token use or latency.
