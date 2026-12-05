@@ -348,6 +348,190 @@ def _capture_memory_snapshot(dsn: str | None = None) -> dict[str, Any]:
         }
 
 
+def export_memory_snapshot(
+    snapshot_path: str | Path,
+    *,
+    provenance_by_sig: dict[str, dict[str, Any]] | None = None,
+    dsn: str | None = None,
+) -> dict[str, Any]:
+    """Export current repair_memory rows and provenance metadata to a JSON snapshot."""
+    import os
+    import psycopg
+
+    resolved_dsn = (dsn if dsn is not None else os.environ.get("DATABASE_URL", "")).strip()
+    if not resolved_dsn:
+        raise RuntimeError("DATABASE_URL is required to export repair_memory snapshot")
+
+    with psycopg.connect(resolved_dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, failure_signature_hash, repo_full_name, runner,
+                   error_types, diff_sha256, verified_patch, job_id, created_at
+            FROM repair_memory
+            ORDER BY id ASC;
+            """
+        )
+        rows = cur.fetchall()
+
+    prov_map = provenance_by_sig or {}
+    serialized_rows = []
+    for r in rows:
+        sig = str(r[1])
+        serialized_rows.append(
+            {
+                "id": int(r[0]),
+                "failure_signature_hash": sig,
+                "repo_full_name": r[2],
+                "runner": r[3],
+                "error_types": list(r[4] or []),
+                "diff_sha256": r[5],
+                "verified_patch": r[6],
+                "job_id": r[7],
+                "created_at": r[8].isoformat() if hasattr(r[8], "isoformat") else str(r[8]),
+                "provenance": prov_map.get(sig, {"source": "existing_db_row"}),
+            }
+        )
+
+    out_path = Path(snapshot_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    snap = _capture_memory_snapshot(resolved_dsn)
+    payload = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "snapshot_sha256": snap["snapshot_sha256"],
+        "row_count": len(serialized_rows),
+        "rows": serialized_rows,
+    }
+    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def restore_memory_snapshot(snapshot_path: str | Path, dsn: str | None = None) -> dict[str, Any]:
+    """Deterministically reset repair_memory to the exact rows in snapshot_path."""
+    import os
+    import psycopg
+
+    resolved_dsn = (dsn if dsn is not None else os.environ.get("DATABASE_URL", "")).strip()
+    if not resolved_dsn:
+        raise RuntimeError("DATABASE_URL is required to restore repair_memory snapshot")
+
+    payload = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
+    rows = payload.get("rows") or []
+
+    with psycopg.connect(resolved_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("TRUNCATE TABLE repair_memory RESTART IDENTITY;")
+            for row in rows:
+                cur.execute(
+                    """
+                    INSERT INTO repair_memory (
+                        id, failure_signature_hash, repo_full_name, runner,
+                        error_types, diff_sha256, verified_patch, job_id, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, COALESCE(%s::timestamptz, NOW()));
+                    """,
+                    (
+                        int(row["id"]),
+                        row["failure_signature_hash"],
+                        row["repo_full_name"],
+                        row["runner"],
+                        json.dumps(row.get("error_types") or []),
+                        row["diff_sha256"],
+                        row["verified_patch"],
+                        row.get("job_id"),
+                        row.get("created_at"),
+                    ),
+                )
+            cur.execute("SELECT setval(pg_get_serial_sequence('repair_memory', 'id'), COALESCE(MAX(id), 1)) FROM repair_memory;")
+        conn.commit()
+    return _capture_memory_snapshot(resolved_dsn)
+
+
+def seed_fixtures_with_holdout(
+    *,
+    model: str = "qwen2.5-coder:1.5b",
+    holdout_seed: int = 0,
+    fixture_names: list[str] | None = None,
+    timeout_s: int = 240,
+    output_dir: str = "results/v5_seed_holdout",
+    snapshot_path: str = "benchmarks/snapshots/v5_seeded_memory.json",
+    execute: bool = False,
+) -> dict[str, Any]:
+    """Generate one verified patch per fixture using holdout_seed (never used in eval) and save snapshot."""
+    import os
+    import psycopg
+
+    resolved_dsn = os.environ.get("DATABASE_URL", "").strip()
+    if not resolved_dsn:
+        raise RuntimeError("DATABASE_URL must be set before seeding repair_memory")
+
+    selected_fixtures = [f for f in FIXTURES if not fixture_names or f.name in fixture_names]
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    provenance_by_sig: dict[str, dict[str, Any]] = {}
+    results_summary: list[dict[str, Any]] = []
+
+    prev_disable = os.environ.pop("DISABLE_REPAIR_MEMORY_WRITES", None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="v5_seed_fixtures_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for fixture in selected_fixtures:
+                repo_path, head_sha = materialize_fixture(fixture, tmp_root)
+                job_id = f"v5-seed-{fixture.name}-s{holdout_seed}"
+                res = run_repair(
+                    RepairRequest(
+                        repo=str(repo_path),
+                        repo_type="local",
+                        head_sha=head_sha,
+                        model=model,
+                        seed=holdout_seed,
+                        timeout_s=timeout_s,
+                        enable_repair_memory=False,
+                        output_dir=str(out_root / "runs"),
+                        execute=execute,
+                        job_id=job_id,
+                    )
+                )
+                fr = res.failure_report or {}
+                sig = str(fr.get("failure_signature_hash") or "")
+                if sig:
+                    provenance_by_sig[sig] = {
+                        "source": "holdout_agent_run",
+                        "fixture": fixture.name,
+                        "model": model,
+                        "holdout_seed": holdout_seed,
+                        "job_id": job_id,
+                        "outcome": res.outcome,
+                        "diff_sha256": res.diff_sha256,
+                    }
+                results_summary.append(
+                    {
+                        "fixture": fixture.name,
+                        "sig": sig,
+                        "outcome": res.outcome,
+                        "diff_sha256": res.diff_sha256,
+                        "job_id": job_id,
+                    }
+                )
+    finally:
+        if prev_disable is not None:
+            os.environ["DISABLE_REPAIR_MEMORY_WRITES"] = prev_disable
+
+    with psycopg.connect(resolved_dsn) as conn, conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM repair_memory;")
+        total_rows = cur.fetchone()[0]
+
+    snap = export_memory_snapshot(snapshot_path, provenance_by_sig=provenance_by_sig, dsn=resolved_dsn)
+    return {
+        "holdout_seed": holdout_seed,
+        "model": model,
+        "execute": execute,
+        "db_rows": total_rows,
+        "snapshot_path": str(snapshot_path),
+        "snapshot_sha256": snap["snapshot_sha256"],
+        "fixtures": results_summary,
+    }
+
+
 def run_ablation(
     *,
     model: str = "qwen2.5-coder:1.5b",
@@ -356,6 +540,8 @@ def run_ablation(
     output_dir: str = "results/v6_memory_ablation",
     execute: bool = False,
     timeout_s: int = 240,
+    restore_snapshot_path: str | None = None,
+    require_memory_coverage: bool = False,
 ) -> dict[str, Any]:
     import os
     from config import LLM_BASE_URL
@@ -380,6 +566,8 @@ def run_ablation(
         "llm_timeout": llm_timeout,
         "arm_order": "alternating",
         "repair_memory_writes_disabled": True,
+        "restore_snapshot_path": restore_snapshot_path,
+        "require_memory_coverage": require_memory_coverage,
     }
     config_sha = compute_config_sha256(config_payload)
     (batch_dir / "config.json").write_text(
@@ -397,6 +585,8 @@ def run_ablation(
             stop_reason = f"initial warm-up failed: {warmup_err}"
             _capture_stall(batch_dir, stop_reason)
     skipped: list[dict[str, Any]] = []
+    if restore_snapshot_path:
+        restore_memory_snapshot(restore_snapshot_path)
     memory_snapshot_pre = _capture_memory_snapshot()
     memory_snapshot_post = dict(memory_snapshot_pre)
     if execute and not stop_reason:
@@ -414,6 +604,36 @@ def run_ablation(
         with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
             tmp_root = Path(tmp_dir)
             materialized = {f.name: materialize_fixture(f, tmp_root) for f in selected_fixtures}
+            if require_memory_coverage and not stop_reason:
+                from service.db.repository import lookup_similar_repairs
+
+                missing_fixtures: list[str] = []
+                for f in selected_fixtures:
+                    repo_path, head_sha = materialized[f.name]
+                    probe_res = run_repair(
+                        RepairRequest(
+                            repo=str(repo_path),
+                            repo_type="local",
+                            head_sha=head_sha,
+                            execute=False,
+                            output_dir=str(tmp_root / "preflight"),
+                            job_id=f"preflight-{f.name}",
+                        )
+                    )
+                    fr = probe_res.failure_report or {}
+                    matches = lookup_similar_repairs(
+                        failure_signature_hash=str(fr.get("failure_signature_hash") or ""),
+                        repo_full_name=str(repo_path),
+                        runner=str(fr.get("runner") or "pytest"),
+                        error_types=list(fr.get("error_types") or []),
+                        limit=1,
+                    )
+                    if not matches:
+                        missing_fixtures.append(f.name)
+                if missing_fixtures:
+                    health_check_failures += 1
+                    stop_reason = f"preflight memory coverage failed: missing priors for {', '.join(missing_fixtures)}"
+                    _capture_stall(batch_dir, stop_reason)
 
             for si, seed in enumerate(selected_seeds):
                 for fi, fixture in enumerate(selected_fixtures):
@@ -512,11 +732,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", default="results/v6_memory_ablation")
     parser.add_argument("--timeout-s", type=int, default=240)
     parser.add_argument("--execute", action="store_true", help="Run live LLM repairs (default: dry-run)")
+    parser.add_argument("--restore-snapshot", default=None, help="Restore repair_memory from snapshot JSON before running")
+    parser.add_argument("--require-memory-coverage", action="store_true", help="Abort if any fixture has 0 matching priors in repair_memory")
+    parser.add_argument("--seed-memory", action="store_true", help="Seed repair_memory using holdout seed=0 and export snapshot instead of running evaluation")
+    parser.add_argument("--holdout-seed", type=int, default=0, help="Holdout seed used by --seed-memory (default: 0)")
+    parser.add_argument("--snapshot-out", default="benchmarks/snapshots/v5_seeded_memory.json", help="Output path for --seed-memory snapshot")
     args = parser.parse_args(argv)
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     fixtures = [f.strip() for f in args.fixtures.split(",") if f.strip()] or None
+    if args.seed_memory:
+        summary = seed_fixtures_with_holdout(
+            model=args.model,
+            holdout_seed=args.holdout_seed,
+            fixture_names=fixtures,
+            timeout_s=args.timeout_s,
+            output_dir=args.output_dir,
+            snapshot_path=args.snapshot_out,
+            execute=args.execute,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
+
     summary = run_ablation(
+        restore_snapshot_path=args.restore_snapshot,
+        require_memory_coverage=args.require_memory_coverage,
         model=args.model,
         seeds=seeds,
         fixture_names=fixtures,

@@ -353,3 +353,22 @@ def test_run_ablation_execute_aborts_without_database_url(tmp_path, monkeypatch)
     assert summary["stop_reason"] == "DATABASE_URL not configured for frozen memory ablation"
     assert summary["total_records"] == 0
     assert len(summary["skipped_runs"]) == 2
+
+
+def test_run_ablation_preflight_memory_coverage_aborts_when_missing(tmp_path, monkeypatch) -> None:
+    import benchmarks.memory_ablation as mod
+    import service.db.repository as repo_mod
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(repo_mod, "lookup_similar_repairs", lambda **kwargs: [])
+    summary = mod.run_ablation(
+        seeds=[1],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=False,
+        require_memory_coverage=True,
+    )
+    assert summary["batch_terminated_early"] is True
+    assert summary["stop_reason"] == "preflight memory coverage failed: missing priors for wrong_operator"
+    assert summary["total_records"] == 0
+    assert len(summary["skipped_runs"]) == 2
