@@ -318,12 +318,16 @@ def run_ablation(
         json.dumps({"config_sha256": config_sha, **config_payload}, indent=2), encoding="utf-8"
     )
 
-    if execute:
-        _warm_ollama_model(model)
     records: list[dict[str, Any]] = []
     stalls = 0
     health_check_failures = 0
     stop_reason: str | None = None
+    if execute:
+        warmup_err = _probe(model)
+        if warmup_err:
+            health_check_failures += 1
+            stop_reason = f"initial warm-up failed: {warmup_err}"
+            _capture_stall(batch_dir, stop_reason)
     skipped: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="v6_mem_fixtures_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -371,8 +375,13 @@ def run_ablation(
                             health_check_failures += 1
                             stop_reason = f"probe failed after timeout in {job_id}: {error}"
                             _capture_stall(batch_dir, stop_reason)
-                    calls = (rec.get("telemetry") or {}).get("llm_calls") or 0
-                    stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not calls else 0
+                    telem = rec.get("telemetry") or {}
+                    calls = int(telem.get("llm_calls") or 0)
+                    turns = int(telem.get("turn_count") or 0)
+                    made_progress = calls > 0
+                    if execute and rec.get("outcome") == "TIMEOUT":
+                        rec["invalid"] = bool(rec.get("infra_stall")) or not made_progress
+                    stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not made_progress else 0
                     if stalls >= 2 and not stop_reason:
                         rec["infra_stall"] = True
                         stop_reason = "two consecutive timeouts with no LLM calls"

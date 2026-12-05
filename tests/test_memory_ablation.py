@@ -73,7 +73,7 @@ def test_run_ablation_aborts_early_on_probe_failure(tmp_path, monkeypatch) -> No
 
     def _fake_probe(model: str) -> str | None:
         probe_calls["n"] += 1
-        return None if probe_calls["n"] == 1 else "connection refused"
+        return None if probe_calls["n"] <= 2 else "connection refused"
 
     monkeypatch.setattr(mod, "_warm_ollama_model", lambda model: None)
     monkeypatch.setattr(mod, "_probe", _fake_probe)
@@ -102,3 +102,87 @@ def test_run_ablation_aborts_early_on_probe_failure(tmp_path, monkeypatch) -> No
     assert len(summary["skipped_runs"]) == 3
     assert (batch_dir / "stall_capture.txt").exists()
     assert len((batch_dir / "records.jsonl").read_text(encoding="utf-8").strip().splitlines()) == 1
+
+
+def test_isolated_zero_call_timeout_excluded_from_fails(tmp_path, monkeypatch) -> None:
+    from dataclasses import dataclass
+    import benchmarks.memory_ablation as mod
+
+    @dataclass
+    class _StubResult:
+        job_id: str
+        outcome: str
+        invalid: bool
+        elapsed_s: float
+        telemetry: dict
+
+    outcomes = iter([
+        ("TIMEOUT", {"llm_calls": 0, "total_tokens": 0}),
+        ("PASS", {"llm_calls": 2, "total_tokens": 250}),
+    ])
+
+    monkeypatch.setattr(mod, "_warm_ollama_model", lambda model: None)
+    monkeypatch.setattr(mod, "_probe", lambda model: None)
+
+    def _fake_run(req):
+        outcome, telem = next(outcomes)
+        return _StubResult(
+            job_id=req.job_id,
+            outcome=outcome,
+            invalid=False,
+            elapsed_s=5.0,
+            telemetry=telem,
+        )
+
+    monkeypatch.setattr(mod, "run_repair", _fake_run)
+    summary = mod.run_ablation(
+        seeds=[1],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=True,
+    )
+    assert summary["batch_terminated_early"] is False
+    total_valid = sum(a["valid_runs"] for a in summary["arms"].values())
+    total_fails = sum(a["fails"] for a in summary["arms"].values())
+    total_invalid = sum(a["invalid_runs"] for a in summary["arms"].values())
+    assert total_valid == 1
+    assert total_fails == 0
+    assert total_invalid == 1
+
+
+def test_live_timeout_with_calls_counted_as_fail(tmp_path, monkeypatch) -> None:
+    from dataclasses import dataclass
+    import benchmarks.memory_ablation as mod
+
+    @dataclass
+    class _StubResult:
+        job_id: str
+        outcome: str
+        invalid: bool
+        elapsed_s: float
+        telemetry: dict
+
+    monkeypatch.setattr(mod, "_warm_ollama_model", lambda model: None)
+    monkeypatch.setattr(mod, "_probe", lambda model: None)
+    monkeypatch.setattr(
+        mod,
+        "run_repair",
+        lambda req: _StubResult(
+            job_id=req.job_id,
+            outcome="TIMEOUT",
+            invalid=True,
+            elapsed_s=240.0,
+            telemetry={"llm_calls": 3, "total_tokens": 900},
+        ),
+    )
+
+    summary = mod.run_ablation(
+        seeds=[1],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=True,
+    )
+    assert summary["batch_terminated_early"] is False
+    assert sum(a["valid_runs"] for a in summary["arms"].values()) == 2
+    assert sum(a["fails"] for a in summary["arms"].values()) == 2
+    assert sum(a["invalid_runs"] for a in summary["arms"].values()) == 0
