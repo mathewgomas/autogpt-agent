@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -303,6 +304,50 @@ def _capture_stall(batch_dir: Path, reason: str) -> None:
     (batch_dir / "stall_capture.txt").write_text("\n\n".join(parts), encoding="utf-8")
 
 
+def _capture_memory_snapshot(dsn: str | None = None) -> dict[str, Any]:
+    """Capture an immutable fingerprint of repair_memory rows before/after a batch."""
+    import os
+
+    resolved_dsn = (dsn if dsn is not None else os.environ.get("DATABASE_URL", "")).strip()
+    if not resolved_dsn:
+        return {
+            "dsn_configured": False,
+            "row_count": 0,
+            "distinct_signatures": 0,
+            "snapshot_sha256": hashlib.sha256(b"").hexdigest(),
+            "error": None,
+        }
+    try:
+        import psycopg
+
+        with psycopg.connect(resolved_dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, failure_signature_hash, repo_full_name, runner, diff_sha256
+                FROM repair_memory
+                ORDER BY id ASC;
+                """
+            )
+            rows = cur.fetchall()
+        sigs = {str(r[1]) for r in rows if r[1]}
+        canonical = json.dumps([[r[0], r[1], r[2], r[3], r[4]] for r in rows], sort_keys=True)
+        return {
+            "dsn_configured": True,
+            "row_count": len(rows),
+            "distinct_signatures": len(sigs),
+            "snapshot_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "dsn_configured": True,
+            "row_count": 0,
+            "distinct_signatures": 0,
+            "snapshot_sha256": None,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+
+
 def run_ablation(
     *,
     model: str = "qwen2.5-coder:1.5b",
@@ -352,6 +397,17 @@ def run_ablation(
             stop_reason = f"initial warm-up failed: {warmup_err}"
             _capture_stall(batch_dir, stop_reason)
     skipped: list[dict[str, Any]] = []
+    memory_snapshot_pre = _capture_memory_snapshot()
+    memory_snapshot_post = dict(memory_snapshot_pre)
+    if execute and not stop_reason:
+        if not memory_snapshot_pre.get("dsn_configured"):
+            health_check_failures += 1
+            stop_reason = "DATABASE_URL not configured for frozen memory ablation"
+            _capture_stall(batch_dir, stop_reason)
+        elif memory_snapshot_pre.get("error"):
+            health_check_failures += 1
+            stop_reason = f"repair_memory snapshot failed: {memory_snapshot_pre['error']}"
+            _capture_stall(batch_dir, stop_reason)
     prev_disable_mem_writes = os.environ.get("DISABLE_REPAIR_MEMORY_WRITES")
     os.environ["DISABLE_REPAIR_MEMORY_WRITES"] = "1"
     try:
@@ -420,10 +476,21 @@ def run_ablation(
             os.environ.pop("DISABLE_REPAIR_MEMORY_WRITES", None)
         else:
             os.environ["DISABLE_REPAIR_MEMORY_WRITES"] = prev_disable_mem_writes
+        memory_snapshot_post = _capture_memory_snapshot()
 
+    snapshot_immutable = (
+        memory_snapshot_pre.get("error") is None
+        and memory_snapshot_post.get("error") is None
+        and memory_snapshot_pre.get("snapshot_sha256") == memory_snapshot_post.get("snapshot_sha256")
+        and memory_snapshot_pre.get("row_count") == memory_snapshot_post.get("row_count")
+    )
     summary = {
         "batch_id": batch_id,
         "config_sha256": config_sha,
+        "memory_snapshot_pre": memory_snapshot_pre,
+        "memory_snapshot_post": memory_snapshot_post,
+        "snapshot_immutability_verified": snapshot_immutable,
+        "seeded_priors_available": bool(memory_snapshot_pre.get("row_count", 0) > 0),
         "health_check_failures": health_check_failures,
         "model_stalls": sum(1 for r in records if r.get("infra_stall")),
         "batch_terminated_early": stop_reason is not None,

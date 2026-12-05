@@ -301,3 +301,55 @@ def test_run_ablation_sets_and_restores_frozen_memory_writes(tmp_path, monkeypat
     )
     assert seen_flags == ["1", "1"]
     assert "DISABLE_REPAIR_MEMORY_WRITES" not in os.environ
+
+
+def test_run_ablation_records_frozen_snapshot_immutability(tmp_path, monkeypatch) -> None:
+    from dataclasses import dataclass
+    import benchmarks.memory_ablation as mod
+
+    @dataclass
+    class _StubResult:
+        job_id: str
+        outcome: str
+        invalid: bool
+        elapsed_s: float
+        telemetry: dict
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(
+        mod,
+        "run_repair",
+        lambda req: _StubResult(
+            job_id=req.job_id,
+            outcome="PASS",
+            invalid=False,
+            elapsed_s=1.0,
+            telemetry={"llm_calls": 1, "total_tokens": 100},
+        ),
+    )
+    summary = mod.run_ablation(
+        seeds=[1],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=False,
+    )
+    assert summary["snapshot_immutability_verified"] is True
+    assert summary["memory_snapshot_pre"]["dsn_configured"] is False
+    assert summary["memory_snapshot_pre"] == summary["memory_snapshot_post"]
+
+
+def test_run_ablation_execute_aborts_without_database_url(tmp_path, monkeypatch) -> None:
+    import benchmarks.memory_ablation as mod
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(mod, "_probe", lambda model: None)
+    summary = mod.run_ablation(
+        seeds=[1],
+        fixture_names=[mod.FIXTURES[0].name],
+        output_dir=str(tmp_path),
+        execute=True,
+    )
+    assert summary["batch_terminated_early"] is True
+    assert summary["stop_reason"] == "DATABASE_URL not configured for frozen memory ablation"
+    assert summary["total_records"] == 0
+    assert len(summary["skipped_runs"]) == 2
