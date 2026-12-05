@@ -410,9 +410,14 @@ def restore_memory_snapshot(snapshot_path: str | Path, dsn: str | None = None) -
     import os
     import psycopg
 
+    from urllib.parse import urlparse
+
     resolved_dsn = (dsn if dsn is not None else os.environ.get("DATABASE_URL", "")).strip()
     if not resolved_dsn:
         raise RuntimeError("DATABASE_URL is required to restore repair_memory snapshot")
+    db_name = urlparse(resolved_dsn).path.lstrip("/").split("?")[0]
+    if db_name == "autogpt_repair":
+        raise RuntimeError("Refusing to restore snapshot into primary database 'autogpt_repair'; use an isolated benchmark DB such as 'autogpt_bench'")
 
     payload = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
     rows = payload.get("rows") or []

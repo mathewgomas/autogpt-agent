@@ -372,3 +372,13 @@ def test_run_ablation_preflight_memory_coverage_aborts_when_missing(tmp_path, mo
     assert summary["stop_reason"] == "preflight memory coverage failed: missing priors for wrong_operator"
     assert summary["total_records"] == 0
     assert len(summary["skipped_runs"]) == 2
+
+
+def test_restore_memory_snapshot_refuses_autogpt_repair(tmp_path) -> None:
+    import pytest
+    import benchmarks.memory_ablation as mod
+
+    snap = tmp_path / "snap.json"
+    snap.write_text('{"rows": []}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Refusing to restore snapshot"):
+        mod.restore_memory_snapshot(snap, dsn="postgresql://autogpt:pass@127.0.0.1:15432/autogpt_repair")
