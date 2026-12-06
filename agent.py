@@ -2493,11 +2493,12 @@ def run_coding_agent() -> None:
         model=provider_cfg["model"],
         endpoint=provider_cfg["endpoint"],
     )
+    default_retries = "0" if provider_cfg["provider"] == "ollama" else "1"
     client = OpenAI(
         base_url=provider_cfg["endpoint"],
         api_key=provider_cfg["api_key"] or "missing-api-key",
         timeout=float(os.getenv("LLM_TIMEOUT", "180.0")),
-        max_retries=1,
+        max_retries=int(os.getenv("LLM_MAX_RETRIES", default_retries)),
     )
 
     recent_memories = []  # Disabled memory injection: recent_memories = load_recent_memories(limit=5)
@@ -2796,7 +2797,7 @@ def run_coding_agent() -> None:
                     "model": active_model,
                     "messages": compacted_messages,
                     "temperature": 0.35 if (rejection_streak > 0 or rewrite_rejection_streak > 0) else 0.15,
-                    "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "1024")) if task_type == "repair" else 512,
+                    "max_tokens": int(os.getenv("REPAIR_MAX_TOKENS", "512")) if task_type == "repair" else 512,
                     "frequency_penalty": 0.2,
                     "extra_body": {"options": {"num_ctx": 8192}},
                 }

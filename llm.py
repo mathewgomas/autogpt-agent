@@ -7,13 +7,22 @@ from config import CODER_MODEL, FAST_MODEL, LLM_API_KEY, LLM_BASE_URL, REVIEW_MO
 
 
 def apply_seed_options(kwargs: Dict[str, Any], attempt: int = 0) -> Dict[str, Any]:
-    """Return request kwargs with optional deterministic seed settings applied.
+    """Return request kwargs with optional deterministic seed and Ollama token-cap settings applied.
 
     Attempt 0 is fully greedy (temperature 0). Retries use seed + attempt and keep the
     caller's temperature, so a rejected answer is not reproduced verbatim while the
     whole run stays reproducible for a given SEED.
     """
     result = dict(kwargs)
+    extra_body = dict(result.get("extra_body") or {})
+    options = dict(extra_body.get("options") or {})
+    max_tok = result.get("max_tokens")
+    if max_tok is not None and "num_predict" not in options:
+        options["num_predict"] = int(max_tok)
+    options.setdefault("repeat_penalty", float(os.getenv("OLLAMA_REPEAT_PENALTY", "1.08")))
+    extra_body["options"] = options
+    result["extra_body"] = extra_body
+
     seed_val = os.getenv("SEED") or os.getenv("LLM_SEED")
     if seed_val is not None and seed_val != "":
         retry = max(0, int(attempt))
