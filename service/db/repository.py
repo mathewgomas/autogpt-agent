@@ -432,11 +432,30 @@ def format_repair_memory_hint(matches: list[dict[str, Any]], *, max_patch_chars:
         sig = str(m.get("failure_signature_hash") or "unknown")
         repo = str(m.get("repo_full_name") or "unknown")
         tier = m.get("match_tier", "?")
-        patch_raw = " ".join(str(m.get("verified_patch") or "").split())
-        if len(patch_raw) > max_patch_chars:
-            patch_raw = patch_raw[:max_patch_chars] + "..."
-        parts.append(f"[PriorFix#{idx} tier={tier} sig={sig} repo={repo} diff={patch_raw}]")
-    return " Prior verified repair context (adapt carefully to current code): " + " ; ".join(parts)
+        raw_patch = str(m.get("verified_patch") or "").strip()
+        target_files: list[str] = []
+        removed_lines: list[str] = []
+        added_lines: list[str] = []
+        for line in raw_patch.splitlines():
+            if line.startswith("+++ b/"):
+                fname = line[6:].strip()
+                if fname and fname not in target_files:
+                    target_files.append(fname)
+            elif line.startswith("-") and not line.startswith("---"):
+                removed_lines.append(line[1:].strip())
+            elif line.startswith("+") and not line.startswith("+++"):
+                added_lines.append(line[1:].strip())
+        escaped_patch = "\\n".join(raw_patch.splitlines())
+        if len(escaped_patch) > max_patch_chars:
+            escaped_patch = escaped_patch[:max_patch_chars] + "..."
+        files_label = ",".join(target_files) or "unknown"
+        del_label = " | ".join(removed_lines[:4]) or "none"
+        add_label = " | ".join(added_lines[:4]) or "none"
+        parts.append(
+            f"[PriorFix#{idx} tier={tier} sig={sig} repo={repo} file={files_label} "
+            f"del={del_label} add={add_label} diff={escaped_patch}]"
+        )
+    return " Prior verified repair context (apply exact fix to target file): " + " ; ".join(parts)
 
 
 def list_recent_jobs(

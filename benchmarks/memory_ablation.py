@@ -766,7 +766,7 @@ def run_ablation(
     fixture_names: list[str] | None = None,
     output_dir: str = "results/v6_memory_ablation",
     execute: bool = False,
-    timeout_s: int = 420,
+    timeout_s: int = 300,
     restore_snapshot_path: str | None = None,
     require_memory_coverage: bool = False,
 ) -> dict[str, Any]:
@@ -774,7 +774,7 @@ def run_ablation(
     from config import LLM_BASE_URL
     from providers.zai import resolve_provider_config
 
-    llm_timeout = os.environ.get("LLM_TIMEOUT") or "360"
+    llm_timeout = os.environ.get("LLM_TIMEOUT") or "120"
     os.environ.setdefault("LLM_TIMEOUT", llm_timeout)
     selected_seeds = seeds or [1, 2, 3]
     selected_fixtures = [f for f in FIXTURES if not fixture_names or f.name in fixture_names]
@@ -911,14 +911,19 @@ def run_ablation(
                                 stop_reason = f"probe failed after timeout in {job_id}: {error}"
                                 _capture_stall(batch_dir, stop_reason)
                         t = rec.get("telemetry") or {}
-                        calls = t.get("llm_calls") or t.get("calls_started") or 0
+                        completed_calls = int(t.get("llm_calls") or 0)
+                        started_calls = int(t.get("calls_started") or 0)
+                        in_flight_hang = (
+                            rec.get("outcome") == "TIMEOUT"
+                            and (completed_calls == 0 or started_calls > completed_calls)
+                        )
                         if execute and rec.get("outcome") == "TIMEOUT":
-                            if not calls:
+                            if in_flight_hang:
                                 rec["infra_stall"] = True
-                            rec["invalid"] = bool(rec.get("infra_stall")) or not calls
+                            rec["invalid"] = bool(rec.get("infra_stall")) or in_flight_hang
                         if (rec.get("telemetry") or {}).get("memory_error"):
                             rec["invalid"] = True
-                        stalls = stalls + 1 if rec.get("outcome") == "TIMEOUT" and not calls else 0
+                        stalls = stalls + 1 if in_flight_hang else 0
                         if stalls >= 2 and not stop_reason:
                             rec["infra_stall"] = True
                             stop_reason = "two consecutive timeouts with no LLM calls"
@@ -965,7 +970,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", default="1,2,3", help="Comma-separated integer seeds")
     parser.add_argument("--fixtures", default="", help="Optional comma-separated fixture subset")
     parser.add_argument("--output-dir", default="results/v6_memory_ablation")
-    parser.add_argument("--timeout-s", type=int, default=420)
+    parser.add_argument("--timeout-s", type=int, default=300)
     parser.add_argument("--execute", action="store_true", help="Run live LLM repairs (default: dry-run)")
     parser.add_argument("--restore-snapshot", default=None, help="Restore repair_memory from snapshot JSON before running")
     parser.add_argument("--require-memory-coverage", action="store_true", help="Abort if any fixture has 0 matching priors in repair_memory")
