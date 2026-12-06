@@ -424,16 +424,16 @@ def lookup_similar_repairs(
 
 
 def format_repair_memory_hint(matches: list[dict[str, Any]], *, max_patch_chars: int = 450) -> str:
-    """Format retrieved repair_memory rows as a single-line hint safe for agent.py stdin."""
+    """Format retrieved repair_memory rows as a concise imperative hint safe for agent.py stdin."""
     if not matches:
         return ""
     parts: list[str] = []
-    for idx, m in enumerate(matches, start=1):
-        sig = str(m.get("failure_signature_hash") or "unknown")
-        repo = str(m.get("repo_full_name") or "unknown")
-        tier = m.get("match_tier", "?")
+    for m in matches:
         raw_patch = str(m.get("verified_patch") or "").strip()
         target_files: list[str] = []
+        explicit_file = str(m.get("file") or m.get("target_file") or "").strip()
+        if explicit_file:
+            target_files.append(explicit_file)
         removed_lines: list[str] = []
         added_lines: list[str] = []
         for line in raw_patch.splitlines():
@@ -441,22 +441,34 @@ def format_repair_memory_hint(matches: list[dict[str, Any]], *, max_patch_chars:
                 fname = line[6:].strip()
                 if fname and fname not in target_files:
                     target_files.append(fname)
+            elif line.startswith("diff --git "):
+                tokens = line.split()
+                if len(tokens) >= 4 and tokens[3].startswith("b/"):
+                    fname = tokens[3][2:].strip()
+                    if fname and fname not in target_files:
+                        target_files.append(fname)
             elif line.startswith("-") and not line.startswith("---"):
                 removed_lines.append(line[1:].strip())
             elif line.startswith("+") and not line.startswith("+++"):
                 added_lines.append(line[1:].strip())
-        escaped_patch = "\\n".join(raw_patch.splitlines())
-        if len(escaped_patch) > max_patch_chars:
-            escaped_patch = escaped_patch[:max_patch_chars] + "..."
-        files_label = ",".join(target_files) or "unknown"
-        del_label = " | ".join(removed_lines[:4]) or "none"
-        add_label = " | ".join(added_lines[:4]) or "none"
-        parts.append(
-            f"[PriorFix#{idx} tier={tier} sig={sig} repo={repo} file={files_label} "
-            f"del={del_label} add={add_label} diff={escaped_patch}]"
-        )
-    return " Prior verified repair context (apply exact fix to target file): " + " ; ".join(parts)
-
+        files_label = ", ".join(target_files) or "the implementation file"
+        del_text = " ; ".join(removed_lines[:3])
+        add_text = " ; ".join(added_lines[:3])
+        if del_text and add_text:
+            clause = f'in {files_label} replace "{del_text}" with "{add_text}"'
+        elif add_text:
+            clause = f'in {files_label} add "{add_text}"'
+        elif del_text:
+            clause = f'in {files_label} remove "{del_text}"'
+        else:
+            escaped = "\\n".join(raw_patch.splitlines())[:max_patch_chars]
+            clause = f"in {files_label} apply: {escaped}"
+        parts.append(clause)
+    joined = " Known fix: " + " ; ".join(parts) + "."
+    cap = max(80, int(max_patch_chars) + 60)
+    if len(joined) > cap:
+        joined = joined[: cap - 4].rstrip() + "..."
+    return " ".join(joined.split())
 
 def list_recent_jobs(
     *,

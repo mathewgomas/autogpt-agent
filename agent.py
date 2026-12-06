@@ -2520,7 +2520,10 @@ def run_coding_agent() -> None:
     files_modified = False
     files_modified_set: Set[str] = set()
     needs_test_verification = False
+    from tools.file_tools import set_readonly_tests
+
     task_type = classify_goal(user_goal)
+    set_readonly_tests(task_type == "repair")
     repair_state: Dict[str, str] = {}
     baseline_sources: Dict[str, str] = {}
     if task_type == "repair":

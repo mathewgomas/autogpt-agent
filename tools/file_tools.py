@@ -1,8 +1,46 @@
 from tools.schema_guard import validate_domain_attributes
 import ast
+import os
 import re
 from pathlib import Path
 from typing import Dict, Any
+
+READ_ONLY_TESTS: bool = False
+
+
+def set_readonly_tests(enabled: bool) -> None:
+    global READ_ONLY_TESTS
+    READ_ONLY_TESTS = bool(enabled)
+
+
+def _readonly_tests_active() -> bool:
+    return READ_ONLY_TESTS or os.getenv("REPAIR_READONLY_TESTS", "").strip() == "1"
+
+
+def _is_test_path(path: str) -> bool:
+    p = Path(path)
+    parts = {part.lower() for part in p.parts}
+    name = p.name.lower()
+    return (
+        "tests" in parts
+        or "test" in parts
+        or name == "conftest.py"
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def _readonly_test_rejection(target: Path, path: str, verb: str) -> str:
+    parent = target.parent if target.parent.exists() else Path.cwd()
+    impl = sorted(
+        p.name for p in parent.glob("*.py")
+        if not _is_test_path(p.name) and p.name != "__init__.py"
+    )
+    suffix = f" ({', '.join(impl[:3])})." if impl else "."
+    return (
+        f"Rejected {verb}: '{path}' is a read-only test file. "
+        f"Fix the bug in the implementation file instead{suffix}"
+    )
 
 def validate_syntax(path: str, content: str) -> Dict[str, Any]:
     file_path = Path(path)
@@ -14,10 +52,12 @@ def validate_syntax(path: str, content: str) -> Dict[str, Any]:
     return {"valid": True}
 
 def write_file(path: str, content: str) -> str:
+    target = Path(path)
+    if _readonly_tests_active() and _is_test_path(path):
+        return _readonly_test_rejection(target, path, "write")
     check = validate_syntax(path, content)
     if not check["valid"]:
         return f"Rejected write: {check['error']}."
-    target = Path(path)
     if target.suffix == ".py" and not target.name.startswith("test_") and not target.name.endswith("_test.py"):
         orig_text = target.read_text(encoding="utf-8") if target.exists() else None
         schema_err = validate_domain_attributes(
@@ -62,6 +102,8 @@ def reindent_replacement(content: str, start: int, target_block: str, replacemen
 
 def patch_file(path: str, target_block: str, replacement_block: str) -> str:
     target = Path(path)
+    if _readonly_tests_active() and _is_test_path(path):
+        return _readonly_test_rejection(target, path, "patch")
     if not target.exists():
         return f"Error: File '{path}' does not exist"
     content = target.read_text(encoding="utf-8")
@@ -74,6 +116,11 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
         return (
             f"Rejected patch: target_block is empty for '{path}'. "
             "Copy an exact block from the implementation file with read_file."
+        )
+    if target_block == replacement_block:
+        return (
+            f"Rejected patch: target_block and replacement_block are identical, "
+            f"so '{path}' would not change. Provide a different replacement."
         )
     if target_block not in content:
         hint = ""

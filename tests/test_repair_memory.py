@@ -85,14 +85,26 @@ def test_format_repair_memory_hint_is_single_line_and_bounded() -> None:
                 "verified_patch": "diff --git a/calc.py b/calc.py\n-    return a - b\n+    return a + b\n",
             }
         ],
-        max_patch_chars=30,
+        max_patch_chars=80,
     )
     assert "\n" not in hint
     assert "\r" not in hint
-    assert "PriorFix#1" in hint
-    assert "079ed7b94c207862" in hint
-    assert "..." in hint
+    assert "Known fix:" in hint
+    assert "in calc.py" in hint
+    assert 'replace "return a - b" with "return a + b"' in hint
+    assert "079ed7b94c207862" not in hint
+    assert "mathewgomas/demo" not in hint
 
+    bounded = format_repair_memory_hint(
+        [
+            {
+                "verified_patch": "diff --git a/calc.py b/calc.py\n-    return " + ("x" * 250) + "\n+    return 1\n",
+            }
+        ],
+        max_patch_chars=40,
+    )
+    assert "\n" not in bounded
+    assert len(bounded) <= 100
 
 def test_build_single_line_task_prompt_includes_memory_hint() -> None:
     report = FailureReport(
