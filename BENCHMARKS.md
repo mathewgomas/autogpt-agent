@@ -48,8 +48,11 @@
   - [Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)](#smoke-batch-20261206t003808z-1-fixture-wrongoperator-3-seeds-per-arm)
   - [Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)](#smoke-batch-20261206t003808z-1-fixture-wrongoperator-3-seeds-per-arm)
   - [Batch 20261206T031955Z (6 fixtures × 3 seeds × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)](#batch-20261206t031955z-6-fixtures--3-seeds--2-arms--frozen-v5referenceseededjson-exact-bug-reuse)
+  - [Batch 20261206T054621Z (2 fixtures `missing_return,wrong_import` × 3 seeds `3,2,1` × 2 arms — post-hint & path-filter fix)](#batch-20261206t054621z-2-fixtures-missingreturnwrongimport--3-seeds-321--2-arms--post-hint--path-filter-fix)
+  - [Batch 20261206T064020Z (6 fixtures × 3 seeds `3,2,1` × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)](#batch-20261206t064020z-6-fixtures--3-seeds-321--2-arms--frozen-v5referenceseededjson-exact-bug-reuse)
 
 ---
+
 
 
 
@@ -703,3 +706,15 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
 - **Pass rates:** Raw `unassisted` `8/18` (`0.4444`) vs. `memory_assisted` `9/18` (`0.5000`); excluding the 10 in-flight request timeouts (`calls_started > llm_calls`), `unassisted` `8/12` (`0.6667`) vs. `memory_assisted` `9/14` (`0.6429`) — no overall pass-rate effect (`Fisher p ≈ 1.0`).
 - **Per-fixture completed runs:** `off_by_one` improved (`2/2` in `2` calls / `~42.5s` vs. `0/2` in `6–8` calls / `134–204s`); fixtures already solved unassisted (`attribute_typo` `2/2` vs `2/2`, `key_lookup_bug` `3/3` vs `2/2`, `wrong_operator` `2/2` vs `3/3`) were at ceiling; exact hits on `missing_return` (`0/3`) and `wrong_import` (`0/2`) still failed (`0/5` combined).
 - **Confounders & scope:** Best-case exact-bug reuse only (snapshot seeded from the same 6 fixtures; does not measure cross-repo generalization). 10/36 runs hung on an in-flight LLM request (`0/12` on `s1`, `6/12` on `s2`, `4/12` on `s3`) and were misclassified as valid fails (`infra_stalls=0`) because `calls_started > 0`.
+
+### Batch 20261206T054621Z (2 fixtures `missing_return,wrong_import` × 3 seeds `3,2,1` × 2 arms — post-hint & path-filter fix)
+
+- **Code changes under test:** Structured single-line diff hunk summary (`file=`, `del=`, `add=`) in `format_repair_memory_hint` (`service/db/repository.py`) and external/stdlib path filtering in `build_single_line_task_prompt` (`repair_skill/build_prompt.py`), plus `LLM_TIMEOUT=120` per-request deadline.
+- **Results:** `unassisted` `2/6` (`0.3333`, `5.33` avg calls, `12,109.0` avg tokens, `111.2s` avg elapsed) vs. `memory_assisted` `6/6` (`1.0000`, `2.00` avg calls, `4,089.0` avg tokens, `34.8s` avg elapsed), `exact_hits=6/6`, `infra_stalls=0`, `snapshot_immutability_verified=True` (`Fisher p ≈ 0.06` two-sided).
+
+### Batch 20261206T064020Z (6 fixtures × 3 seeds `3,2,1` × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)
+
+- **Snapshot & validity:** `snapshot_immutability_verified=True` (`row_count=6`, `sha256=2f3c907619a830dc608df25425c0ca4a3d105f67bd3228fc8e2f493bf66bbb72`), `36/36` valid runs (`infra_stalls=0`, `invalid_runs=0`), `exact_hits=18/18`, `related_hits=0`.
+- **Overall pass rate & efficiency:** `unassisted` `11/18` (`0.6111`, `4.33` avg calls, `9,277.4` avg tokens, `95.9s` avg elapsed) vs. `memory_assisted` `16/18` (`0.8889`, `2.67` avg calls, `5,594.2` avg tokens [`-40%`], `55.5s` avg elapsed [`-42%`]).
+- **Per-fixture breakdown:** `missing_return` (`0/3` → `3/3`) and `wrong_import` (`1/3` → `3/3`) improved substantially over pre-fix batch `20261206T031955Z` (`0/5` combined); ceiling fixtures (`attribute_typo`, `key_lookup_bug`, `wrong_operator`) passed `3/3` in both arms; `off_by_one` was `1/3` vs. `1/3`.
+- **Statistical & scope caveats:** At `n=18` per arm (`3` seeds across `6` fixtures), `16/18` vs. `11/18` gives `Fisher p ≈ 0.12` (suggestive rather than statistically significant). Results measure best-case exact-signature reuse (`memory_hit_rate=1.0`, `related_hits=0`) from a snapshot seeded on the same `6` fixtures and do not establish cross-repository or novel-bug generalization.
