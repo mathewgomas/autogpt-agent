@@ -420,15 +420,18 @@ def restore_memory_snapshot(snapshot_path: str | Path, dsn: str | None = None) -
     if not resolved_dsn:
         raise RuntimeError("DATABASE_URL is required to restore repair_memory snapshot")
     db_name = urlparse(resolved_dsn).path.lstrip("/").split("?")[0]
-    if db_name == "autogpt_repair":
-        raise RuntimeError("Refusing to restore snapshot into primary database 'autogpt_repair'; use an isolated benchmark DB such as 'autogpt_bench'")
+    if db_name != "autogpt_bench" and os.environ.get("ALLOW_SNAPSHOT_RESTORE_DB") != "1":
+        raise RuntimeError(
+            f"Refusing to restore snapshot into database '{db_name}'; allowed only for 'autogpt_bench' (or set ALLOW_SNAPSHOT_RESTORE_DB=1)"
+        )
 
     payload = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
     rows = payload.get("rows") or []
 
     with psycopg.connect(resolved_dsn) as conn:
         with conn.cursor() as cur:
-            cur.execute("TRUNCATE TABLE repair_memory RESTART IDENTITY;")
+            cur.execute("SET LOCAL lock_timeout = '10s';")
+            cur.execute("DELETE FROM repair_memory;")
             for row in rows:
                 cur.execute(
                     """
@@ -450,9 +453,13 @@ def restore_memory_snapshot(snapshot_path: str | Path, dsn: str | None = None) -
                         row.get("created_at"),
                     ),
                 )
-            cur.execute("SELECT setval(pg_get_serial_sequence('repair_memory', 'id'), COALESCE(MAX(id), 1)) FROM repair_memory;")
+            cur.execute("SELECT setval(pg_get_serial_sequence('repair_memory', 'id'), COALESCE(MAX(id), 0) + 1, false) FROM repair_memory;")
         conn.commit()
-    return _capture_memory_snapshot(resolved_dsn)
+    snap = _capture_memory_snapshot(resolved_dsn)
+    expected_sha = payload.get("snapshot_sha256")
+    if expected_sha and snap["snapshot_sha256"] != expected_sha:
+        raise RuntimeError(f"Snapshot restore checksum mismatch: {snap['snapshot_sha256']} != {expected_sha}")
+    return snap
 
 
 def seed_fixtures_with_holdout(
@@ -759,7 +766,7 @@ def run_ablation(
     fixture_names: list[str] | None = None,
     output_dir: str = "results/v6_memory_ablation",
     execute: bool = False,
-    timeout_s: int = 240,
+    timeout_s: int = 420,
     restore_snapshot_path: str | None = None,
     require_memory_coverage: bool = False,
 ) -> dict[str, Any]:
@@ -767,7 +774,8 @@ def run_ablation(
     from config import LLM_BASE_URL
     from providers.zai import resolve_provider_config
 
-    llm_timeout = os.environ.get("LLM_TIMEOUT") or "180"
+    llm_timeout = os.environ.get("LLM_TIMEOUT") or "360"
+    os.environ.setdefault("LLM_TIMEOUT", llm_timeout)
     selected_seeds = seeds or [1, 2, 3]
     selected_fixtures = [f for f in FIXTURES if not fixture_names or f.name in fixture_names]
 
@@ -900,6 +908,8 @@ def run_ablation(
                         t = rec.get("telemetry") or {}
                         calls = t.get("llm_calls") or t.get("calls_started") or 0
                         if execute and rec.get("outcome") == "TIMEOUT":
+                            if not calls:
+                                rec["infra_stall"] = True
                             rec["invalid"] = bool(rec.get("infra_stall")) or not calls
                         if (rec.get("telemetry") or {}).get("memory_error"):
                             rec["invalid"] = True
@@ -950,7 +960,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", default="1,2,3", help="Comma-separated integer seeds")
     parser.add_argument("--fixtures", default="", help="Optional comma-separated fixture subset")
     parser.add_argument("--output-dir", default="results/v6_memory_ablation")
-    parser.add_argument("--timeout-s", type=int, default=240)
+    parser.add_argument("--timeout-s", type=int, default=420)
     parser.add_argument("--execute", action="store_true", help="Run live LLM repairs (default: dry-run)")
     parser.add_argument("--restore-snapshot", default=None, help="Restore repair_memory from snapshot JSON before running")
     parser.add_argument("--require-memory-coverage", action="store_true", help="Abort if any fixture has 0 matching priors in repair_memory")

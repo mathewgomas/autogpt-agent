@@ -5,6 +5,29 @@ from pathlib import Path
 from benchmarks.memory_ablation import FIXTURES, run_ablation, summarize_ablation_records
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _mock_ablation_db_snapshot(monkeypatch):
+    import os
+    import benchmarks.memory_ablation as mod
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://autogpt:autogpt_local@127.0.0.1:15432/autogpt_bench")
+
+    def _fake_capture(dsn=None):
+        resolved = (dsn if dsn is not None else os.environ.get("DATABASE_URL", "")).strip()
+        return {
+            "dsn_configured": bool(resolved),
+            "row_count": 0,
+            "distinct_signatures": 0,
+            "snapshot_sha256": "stub_sha256",
+            "error": None,
+        }
+
+    monkeypatch.setattr(mod, "_capture_memory_snapshot", _fake_capture)
+
+
 def test_memory_ablation_dry_run_materializes_all_six_fixtures(tmp_path: Path) -> None:
     summary = run_ablation(
         seeds=[1],

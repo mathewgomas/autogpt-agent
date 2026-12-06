@@ -36,3 +36,19 @@ if ! curl -sf -m 5 http://127.0.0.1:11434/ >/dev/null 2>&1; then
         exit 1
     fi
 fi
+
+# 3. Verify real 1-token inference and pre-load model (catches wedged runners)
+PROBE_MODEL="${OLLAMA_MODEL:-qwen2.5-coder:1.5b}"
+PROBE_PAYLOAD=$(printf '{"model":"%s","prompt":"ok","stream":false,"keep_alive":"15m","options":{"num_predict":1}}' "$PROBE_MODEL")
+if ! curl -sf -m 90 http://127.0.0.1:11434/api/generate -d "$PROBE_PAYLOAD" >/dev/null 2>&1; then
+    echo "[net-auto] Inference probe failed for $PROBE_MODEL; restarting Ollama..."
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+        sudo systemctl restart ollama || true
+    else
+        pkill -f "ollama serve" || true
+        sleep 1
+        nohup ollama serve >>"${LOG_FILE:-$HOME/ollama.log}" 2>&1 &
+    fi
+    sleep 3
+    curl -sf -m 90 http://127.0.0.1:11434/api/generate -d "$PROBE_PAYLOAD" >/dev/null
+fi
