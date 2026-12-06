@@ -267,7 +267,7 @@ def _warm_ollama_model(model: str) -> None:
     import urllib.request
 
     host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-    payload = json.dumps({"model": model, "prompt": "ok", "stream": False, "keep_alive": "15m"}).encode("utf-8")
+    payload = json.dumps({"model": model, "prompt": "ok", "stream": False, "keep_alive": "30m", "options": {"num_predict": 1}}).encode("utf-8")
     req = urllib.request.Request(f"{host}/api/generate", data=payload, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
@@ -766,7 +766,7 @@ def run_ablation(
     fixture_names: list[str] | None = None,
     output_dir: str = "results/v6_memory_ablation",
     execute: bool = False,
-    timeout_s: int = 300,
+    timeout_s: int = 420,
     restore_snapshot_path: str | None = None,
     require_memory_coverage: bool = False,
 ) -> dict[str, Any]:
@@ -912,18 +912,18 @@ def run_ablation(
                                 _capture_stall(batch_dir, stop_reason)
                         t = rec.get("telemetry") or {}
                         completed_calls = int(t.get("llm_calls") or 0)
-                        started_calls = int(t.get("calls_started") or 0)
-                        in_flight_hang = (
+                        total_tokens = int(t.get("total_tokens") or 0)
+                        zero_token_hang = (
                             rec.get("outcome") == "TIMEOUT"
-                            and (completed_calls == 0 or started_calls > completed_calls)
+                            and (completed_calls == 0 or total_tokens == 0)
                         )
                         if execute and rec.get("outcome") == "TIMEOUT":
-                            if in_flight_hang:
+                            if zero_token_hang:
                                 rec["infra_stall"] = True
-                            rec["invalid"] = bool(rec.get("infra_stall")) or in_flight_hang
+                            rec["invalid"] = bool(rec.get("infra_stall")) or zero_token_hang
                         if (rec.get("telemetry") or {}).get("memory_error"):
                             rec["invalid"] = True
-                        stalls = stalls + 1 if in_flight_hang else 0
+                        stalls = stalls + 1 if zero_token_hang else 0
                         if stalls >= 2 and not stop_reason:
                             rec["infra_stall"] = True
                             stop_reason = "two consecutive timeouts with no LLM calls"
@@ -957,6 +957,7 @@ def run_ablation(
         "aborted_early": stop_reason is not None,
         "stop_reason": stop_reason,
         "skipped_runs": skipped,
+        "timeout_s": timeout_s,
         **summarize_ablation_records(records),
         "records": records,
     }
@@ -970,7 +971,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", default="1,2,3", help="Comma-separated integer seeds")
     parser.add_argument("--fixtures", default="", help="Optional comma-separated fixture subset")
     parser.add_argument("--output-dir", default="results/v6_memory_ablation")
-    parser.add_argument("--timeout-s", type=int, default=300)
+    parser.add_argument("--timeout-s", type=int, default=420)
     parser.add_argument("--execute", action="store_true", help="Run live LLM repairs (default: dry-run)")
     parser.add_argument("--restore-snapshot", default=None, help="Restore repair_memory from snapshot JSON before running")
     parser.add_argument("--require-memory-coverage", action="store_true", help="Abort if any fixture has 0 matching priors in repair_memory")
