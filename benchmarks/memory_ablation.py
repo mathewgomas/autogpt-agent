@@ -813,8 +813,13 @@ def run_ablation(
             stop_reason = f"initial warm-up failed: {warmup_err}"
             _capture_stall(batch_dir, stop_reason)
     skipped: list[dict[str, Any]] = []
-    if restore_snapshot_path:
-        restore_memory_snapshot(restore_snapshot_path)
+    if restore_snapshot_path and not stop_reason:
+        try:
+            restore_memory_snapshot(restore_snapshot_path)
+        except Exception as exc:
+            health_check_failures += 1
+            stop_reason = f"snapshot restore failed: {exc}"
+            _capture_stall(batch_dir, stop_reason)
     memory_snapshot_pre = _capture_memory_snapshot()
     memory_snapshot_post = dict(memory_snapshot_pre)
     if execute and not stop_reason:

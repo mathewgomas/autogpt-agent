@@ -52,3 +52,8 @@ if ! curl -sf -m 90 http://127.0.0.1:11434/api/generate -d "$PROBE_PAYLOAD" >/de
     sleep 3
     curl -sf -m 90 http://127.0.0.1:11434/api/generate -d "$PROBE_PAYLOAD" >/dev/null
 fi
+
+# 4. Verify Postgres reachability when DATABASE_URL is configured
+if [ -n "${DATABASE_URL:-}" ] && command -v pg_isready >/dev/null 2>&1; then
+    pg_isready -q -d "$DATABASE_URL" || { echo "[net-auto] ERROR: Postgres unreachable at DATABASE_URL" >&2; exit 1; }
+fi
