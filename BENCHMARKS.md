@@ -47,8 +47,10 @@
   - [Batch 20261205T190114Z (3 seeds × 6 fixtures × 2 arms — frozen `v5_reference_seeded.json`)](#batch-20261205t190114z-3-seeds--6-fixtures--2-arms--frozen-v5referenceseededjson)
   - [Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)](#smoke-batch-20261206t003808z-1-fixture-wrongoperator-3-seeds-per-arm)
   - [Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)](#smoke-batch-20261206t003808z-1-fixture-wrongoperator-3-seeds-per-arm)
+  - [Batch 20261206T031955Z (6 fixtures × 3 seeds × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)](#batch-20261206t031955z-6-fixtures--3-seeds--2-arms--frozen-v5referenceseededjson-exact-bug-reuse)
 
 ---
+
 
 
 
@@ -694,3 +696,10 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
 ### Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)
 
 `3/3` passes in both arms (`2.0` avg LLM calls each, `3318.3` vs. `3532.0` avg tokens, `30.3s` vs. `24.9s` avg elapsed), `exact_hits=3`, `related_hits=0`, `0` stalls, `snapshot_immutability_verified=True`. Fixture is at ceiling so no pass-rate effect is measured; confirms the `s2`/`s3` zero-call stall did not recur after harness hardening.
+
+### Batch 20261206T031955Z (6 fixtures × 3 seeds × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)
+
+- **Snapshot & retrieval:** `snapshot_immutability_verified=True` (`row_count=6`, `sha256=2f3c907619a830dc608df25425c0ca4a3d105f67bd3228fc8e2f493bf66bbb72`), `exact_hits=18/18`, `related_hits=0`.
+- **Pass rates:** Raw `unassisted` `8/18` (`0.4444`) vs. `memory_assisted` `9/18` (`0.5000`); excluding the 10 in-flight request timeouts (`calls_started > llm_calls`), `unassisted` `8/12` (`0.6667`) vs. `memory_assisted` `9/14` (`0.6429`) — no overall pass-rate effect (`Fisher p ≈ 1.0`).
+- **Per-fixture completed runs:** `off_by_one` improved (`2/2` in `2` calls / `~42.5s` vs. `0/2` in `6–8` calls / `134–204s`); fixtures already solved unassisted (`attribute_typo` `2/2` vs `2/2`, `key_lookup_bug` `3/3` vs `2/2`, `wrong_operator` `2/2` vs `3/3`) were at ceiling; exact hits on `missing_return` (`0/3`) and `wrong_import` (`0/2`) still failed (`0/5` combined).
+- **Confounders & scope:** Best-case exact-bug reuse only (snapshot seeded from the same 6 fixtures; does not measure cross-repo generalization). 10/36 runs hung on an in-flight LLM request (`0/12` on `s1`, `6/12` on `s2`, `4/12` on `s3`) and were misclassified as valid fails (`infra_stalls=0`) because `calls_started > 0`.
