@@ -46,8 +46,10 @@
   - [Smoke run 20261205T185544Z (n=1 per arm)](#smoke-run-20261205t185544z-n1-per-arm)
   - [Batch 20261205T190114Z (3 seeds × 6 fixtures × 2 arms — frozen `v5_reference_seeded.json`)](#batch-20261205t190114z-3-seeds--6-fixtures--2-arms--frozen-v5referenceseededjson)
   - [Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)](#smoke-batch-20261206t003808z-1-fixture-wrongoperator-3-seeds-per-arm)
+  - [Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)](#smoke-batch-20261206t003808z-1-fixture-wrongoperator-3-seeds-per-arm)
 
 ---
+
 
 
 
@@ -684,6 +686,10 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
 - **Snapshot & isolation:** `snapshot_immutability_verified=True` (`row_count=6`, `sha256=2f3c907619a830dc608df25425c0ca4a3d105f67bd3228fc8e2f493bf66bbb72`), `exact_hits=18`, `related_hits=0`.
 - **Raw passes:** `unassisted` `1/18` (`0.0556`, avg `1.72` calls, `4131.1` tokens, `220.9s`), `memory_assisted` `3/18` (`0.1667`, avg `0.89` calls, `1991.1` tokens, `202.1s`).
 - **Status (Inconclusive):** `key_lookup_bug` stalled in both arms (`0` LLM calls, `0` tokens, `241.8s` timeout) and multiple other runs hit the `240s` timeout with `0` completed LLM calls, deflating pass rates and confounding arm comparison.
+
+### Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)
+
+`3/3` passes in both arms (`2.0` avg LLM calls each, `3318.3` vs. `3532.0` avg tokens, `30.3s` vs. `24.9s` avg elapsed), `exact_hits=3`, `related_hits=0`, `0` stalls, `snapshot_immutability_verified=True`. Fixture is at ceiling so no pass-rate effect is measured; confirms the `s2`/`s3` zero-call stall did not recur after harness hardening.
 
 ### Smoke batch 20261206T003808Z (1 fixture `wrong_operator`, 3 seeds per arm)
 
