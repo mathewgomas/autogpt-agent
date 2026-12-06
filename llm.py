@@ -19,7 +19,7 @@ def apply_seed_options(kwargs: Dict[str, Any], attempt: int = 0) -> Dict[str, An
     max_tok = result.get("max_tokens")
     if max_tok is not None and "num_predict" not in options:
         options["num_predict"] = int(max_tok)
-    options.setdefault("repeat_penalty", float(os.getenv("OLLAMA_REPEAT_PENALTY", "1.08")))
+    options.setdefault("repeat_penalty", float(os.getenv("OLLAMA_REPEAT_PENALTY", "1.0")))
     extra_body["options"] = options
     result["extra_body"] = extra_body
 
