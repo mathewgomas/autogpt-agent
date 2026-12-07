@@ -105,3 +105,12 @@ Purpose:
 
 - **`service/github_client/app_auth.py`:** Mints short-lived GitHub App installation tokens from `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY[_PATH]` (with `GITHUB_TOKEN` fallback), pushes verified fixes to `fix/repair-<job_id>` via `--force-with-lease`, opens pull requests with provenance tables, and reuses existing open PRs on HTTP `422` retries.
 - **`.github/workflows/ci.yml`:** Runs ShellCheck, Python bytecode compilation, and the offline `pytest` suite on push and pull request.
+
+
+### Service Architecture and GitHub Integration (V4)
+
+- **Control Plane and Worker (`service/`, `docker-compose.service.yml`):** FastAPI webhook ingestion with HMAC-SHA256 verification for GitHub workflow failures and `/repair` PR issue-comment events. Celery and Redis provide background execution.
+- **Persistence:** PostgreSQL stores repair jobs, attempts, artifacts, telemetry, and repair memory.
+- **GitHub Authentication:** GitHub App RS256 authentication with installation-token caching and `GITHUB_TOKEN` fallback.
+- **Automated Pull Requests:** Verified fixes are pushed to `fix/repair-<job_id>` branches, followed by automated PR creation. Existing open PRs are reused on HTTP 422 retries.
+- **Repair Memory:** Retrieved repair-memory context can be injected into repair prompts, with retrieval and no-hit states tracked separately.

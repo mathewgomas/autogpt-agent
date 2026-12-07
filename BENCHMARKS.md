@@ -5,7 +5,7 @@
 - [Overview](#overview)
 - [Test Suite Status](#test-suite-status)
   - [Latest Verified Result](#latest-verified-result)
-- [Milestone Achievements](#milestone-achievements)
+- [Historical Validation Evidence](#historical-validation-evidence)
   - [Resolver Stabilization](#resolver-stabilization)
   - [AST Rewrite Fallback](#ast-rewrite-fallback)
   - [Autonomous Repair Loop](#autonomous-repair-loop)
@@ -41,7 +41,6 @@
     - [Pooled Controlled Summary (`Cohort 2 [2,4,6,7,8]` + `Cohort 3 [9,10,11,12]`, `N=9` Seeds, Pilot Excluded)](#pooled-controlled-summary-cohort-2-24678--cohort-3-9101112-n9-seeds-pilot-excluded)
     - [Evidentiary Synthesis & Statistical Power](#evidentiary-synthesis--statistical-power)
   - [Milestone V4 — Autonomous GitHub Repair Service Verification (`2026-12-03` – `2026-12-04`)](#milestone-v4--autonomous-github-repair-service-verification-2026-12-03--2026-12-04)
-    - [Architectural Capabilities (Non-Benchmark)](#architectural-capabilities-non-benchmark)
     - [Measured End-to-End & Unit Verification](#measured-end-to-end--unit-verification)
   - [Smoke run 20261205T185544Z (n=1 per arm)](#smoke-run-20261205t185544z-n1-per-arm)
   - [Batch 20261205T190114Z (3 seeds × 6 fixtures × 2 arms — frozen `v5_reference_seeded.json`)](#batch-20261205t190114z-3-seeds--6-fixtures--2-arms--frozen-v5referenceseededjson)
@@ -54,6 +53,7 @@
   - [Batch `20261207T040116Z` (6 fixtures × forward seeds `1,2,3` × 2 arms — incomplete, infrastructure-confounded; commit `4804c941`)](#batch-20261207t040116z-6-fixtures--forward-seeds-123--2-arms--incomplete-infrastructure-confounded-commit-4804c941)
 
 ---
+
 
 
 
@@ -124,7 +124,7 @@ Notes:
 
 ---
 
-## Milestone Achievements
+## Historical Validation Evidence
 
 ### Resolver Stabilization
 
@@ -621,8 +621,6 @@ Controlled A/B matrix with `ENABLE_CASE_FIX_TEMPLATE=0`, `ENABLE_REPAIR_PLAN=0`,
 
 ### Milestone V4 — Autonomous GitHub Repair Service Verification (`2026-12-03` – `2026-12-04`)
 
-#### Architectural Capabilities (Non-Benchmark)
-- **Control Plane & Worker (`service/`, `docker-compose.service.yml`):** FastAPI webhook ingestion (`POST /webhooks/github` with HMAC-SHA256 verification for `workflow_run.failure` and `/repair` PR `issue_comment` events), Celery + Redis background worker (`execute_repair_job`), PostgreSQL 18 persistence (`repair_jobs`, `repair_attempts`, `repair_artifacts`, `repair_telemetry`, `repair_memory`), GitHub App RS256 authentication + installation token caching, automated `fix/repair-<job_id>` branch push and PR creation, and tiered `repair_memory` prompt context injection.
 
 #### Measured End-to-End & Unit Verification
 - **Docker Compose End-to-End Repair Run (`job_id=gh-25f21a65db-2fd4380c`, `2026-12-03`):**
