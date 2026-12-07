@@ -10,7 +10,6 @@ if ! getent hosts registry.ollama.ai >/dev/null 2>&1; then
 fi
 
 LOG_FILE="$HOME/ollama.log"
-export LLAMA_ARG_CACHE_RAM="${LLAMA_ARG_CACHE_RAM:-512}"
 
 # 2. Ensure Ollama daemon is running on port 11434 and fail loudly if unreachable
 if ! curl -sf -m 5 http://127.0.0.1:11434/ >/dev/null 2>&1; then
