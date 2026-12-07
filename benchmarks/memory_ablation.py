@@ -785,13 +785,26 @@ def run_ablation(
     batch_dir = out_root / batch_id
     batch_dir.mkdir(parents=True, exist_ok=True)
 
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        git_sha = "unknown"
+    repair_max_tokens = int(os.getenv("REPAIR_MAX_TOKENS", "512"))
+    ollama_repeat_penalty = float(os.getenv("OLLAMA_REPEAT_PENALTY", "1.0"))
+    llm_max_retries = int(os.getenv("LLM_MAX_RETRIES", "0"))
     config_payload = {
+        "git_sha": git_sha,
         "model": model,
         "seeds": selected_seeds,
         "fixtures": [f.name for f in selected_fixtures],
         "execute": execute,
         "timeout_s": timeout_s,
         "llm_timeout": llm_timeout,
+        "repair_max_tokens": repair_max_tokens,
+        "ollama_repeat_penalty": ollama_repeat_penalty,
+        "llm_max_retries": llm_max_retries,
         "arm_order": "alternating",
         "repair_memory_writes_disabled": True,
         "restore_snapshot_path": restore_snapshot_path,
@@ -946,7 +959,11 @@ def run_ablation(
     )
     summary = {
         "batch_id": batch_id,
+        "git_sha": git_sha,
         "config_sha256": config_sha,
+        "repair_max_tokens": repair_max_tokens,
+        "ollama_repeat_penalty": ollama_repeat_penalty,
+        "llm_max_retries": llm_max_retries,
         "memory_snapshot_pre": memory_snapshot_pre,
         "memory_snapshot_post": memory_snapshot_post,
         "snapshot_immutability_verified": snapshot_immutable,
