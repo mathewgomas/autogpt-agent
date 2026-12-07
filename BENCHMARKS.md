@@ -50,8 +50,11 @@
   - [Batch 20261206T031955Z (6 fixtures × 3 seeds × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)](#batch-20261206t031955z-6-fixtures--3-seeds--2-arms--frozen-v5referenceseededjson-exact-bug-reuse)
   - [Batch 20261206T054621Z (2 fixtures `missing_return,wrong_import` × 3 seeds `3,2,1` × 2 arms — post-hint & path-filter fix)](#batch-20261206t054621z-2-fixtures-missingreturnwrongimport--3-seeds-321--2-arms--post-hint--path-filter-fix)
   - [Batch 20261206T064020Z (6 fixtures × 3 seeds `3,2,1` × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)](#batch-20261206t064020z-6-fixtures--3-seeds-321--2-arms--frozen-v5referenceseededjson-exact-bug-reuse)
+  - [Diagnostic & Partial Batches `20261206T074248Z`–`20261206T100651Z` (Isolation & Sampling Parameter Checks)](#diagnostic--partial-batches-20261206t074248z20261206t100651z-isolation--sampling-parameter-checks)
+  - [Batch `20261207T040116Z` (6 fixtures × forward seeds `1,2,3` × 2 arms — incomplete, infrastructure-confounded; commit `4804c941`)](#batch-20261207t040116z-6-fixtures--forward-seeds-123--2-arms--incomplete-infrastructure-confounded-commit-4804c941)
 
 ---
+
 
 
 
@@ -718,3 +721,19 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
 - **Overall pass rate & efficiency:** `unassisted` `11/18` (`0.6111`, `4.33` avg calls, `9,277.4` avg tokens, `95.9s` avg elapsed) vs. `memory_assisted` `16/18` (`0.8889`, `2.67` avg calls, `5,594.2` avg tokens [`-40%`], `55.5s` avg elapsed [`-42%`]).
 - **Per-fixture breakdown:** `missing_return` (`0/3` → `3/3`) and `wrong_import` (`1/3` → `3/3`) improved substantially over pre-fix batch `20261206T031955Z` (`0/5` combined); ceiling fixtures (`attribute_typo`, `key_lookup_bug`, `wrong_operator`) passed `3/3` in both arms; `off_by_one` was `1/3` vs. `1/3`.
 - **Statistical & scope caveats:** At `n=18` per arm (`3` seeds across `6` fixtures), `16/18` vs. `11/18` gives `Fisher p ≈ 0.12` (suggestive rather than statistically significant). Results measure best-case exact-signature reuse (`memory_hit_rate=1.0`, `related_hits=0`) from a snapshot seeded on the same `6` fixtures and do not establish cross-repository or novel-bug generalization.
+
+### Diagnostic & Partial Batches `20261206T074248Z`–`20261206T100651Z` (Isolation & Sampling Parameter Checks)
+
+- **`20261206T074248Z` (`off_by_one` isolation check, `s1`, `repeat_penalty=1.08`):** Confirmed `off_by_one` memory-assisted pass in `2` LLM calls (`3,623` tokens, `21.2s`) vs. unassisted fail (`6` calls, `13,261` tokens, `70.1s`).
+- **`20261206T075613Z` & `20261206T090443Z` (aborted partial forward-seed runs):** Terminated early after `s2 attribute_typo` (`memory_assisted`) hit a `300s` subprocess timeout (`6` calls) and `LLM_TIMEOUT=150` cascading retries (`attempts_total=8`) when `repeat_penalty=1.08` altered verbatim identifier/string literals during patching.
+- **`20261206T100035Z` & `20261206T100651Z` (`s2 attribute_typo` isolation checks):** Confirmed `repeat_penalty=1.08` caused a `6`-call patch-matching regression (`20261206T100035Z`), whereas setting `REPAIR_MAX_TOKENS=512`, `OLLAMA_REPEAT_PENALTY=1.0`, and `LLM_MAX_RETRIES=0` (`20261206T100651Z`) restored clean `2`-call passes in both arms (`3,569` vs. `3,615` tokens, `23.5s` vs. `21.8s`).
+
+### Batch `20261207T040116Z` (6 fixtures × forward seeds `1,2,3` × 2 arms — incomplete, infrastructure-confounded; commit `4804c941`)
+
+- **Configuration & snapshot:** `git_sha=4804c941`, `config_sha256=72c724c43ec51af92ea00f4093141e0f179cfd72853b02af31574f3e6d8151c0`, `REPAIR_MAX_TOKENS=512`, `OLLAMA_REPEAT_PENALTY=1.0`, `LLM_MAX_RETRIES=0`, `LLM_TIMEOUT=150`, `--timeout-s 420`, `snapshot_immutability_verified=True` (`row_count=6`, `sha256=2f3c907619a830dc608df25425c0ca4a3d105f67bd3228fc8e2f493bf66bbb72`).
+- **Completion & pass rates (`31/36` executed, `5` skipped in `s3`):**
+  - **`unassisted` (`15/15` valid):** `7/15` (`0.4667` raw and valid, `4.20` avg calls, `9,055.1` avg tokens, `215.1s` avg elapsed).
+  - **`memory_assisted` (`14/16` valid, `2` `infra_stalls`):** `14/16` (`0.8750` raw) / `14/14` (`1.0000` valid, `2.00` avg calls, `3,598.9` avg tokens [`-60%`], `76.3s` avg elapsed [`-65%`]), `exact_hits=14/14` valid (`16/16` total), `related_hits=0`.
+  - **Seeds 1–2 (`24/24` completed, `0` stalls):** Every `memory_assisted` run across all `6` fixtures (`12/12`, including `s2 attribute_typo`) passed in `2` LLM calls (`3,355–4,252` tokens, `62.4–101.2s`), compared to `6/12` in `unassisted`.
+- **Root cause of `s3` early abort & mitigation:** Two consecutive `s3` `memory_assisted` runs (`missing_return`, `attribute_typo`) timed out (`calls=2/3`, `latency_ms_total≈300.6s`, `agent_exit_code=124`), triggering the circuit breaker (`two consecutive timeouts with no LLM calls`) and skipping the final `5` `s3` runs. `llama-server` logs (`~/ollama.log`) showed no OOM or crash, but revealed CPU decode throughput degraded from `~15.8 tok/s` to `~0.25–0.33 tok/s` during `s3` as `llama-server`'s unbounded host-RAM prompt cache (`8192 MiB` default) accumulated serialized KV states (`~3.85 GiB` RSS on a `7.6 GiB` WSL2 VM). `scripts/ensure_env.sh` now sets `LLAMA_ARG_CACHE_RAM=512` for subsequent server restarts.
+- **Methodological note:** Kept separate from clean `36/36` baseline `20261206T064020Z` (`11/18` vs. `16/18`) due to asymmetric denominators (`15` vs. `14` valid runs) and the `s3` infrastructure abort; demonstrates exact-signature reuse gains on seeded fixtures only and does not establish cross-repository or novel-bug generalization.
