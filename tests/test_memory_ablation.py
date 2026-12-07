@@ -407,6 +407,89 @@ def test_restore_memory_snapshot_refuses_autogpt_repair(tmp_path) -> None:
         mod.restore_memory_snapshot(snap, dsn="postgresql://autogpt:pass@127.0.0.1:15432/autogpt_repair")
 
 
+def test_restore_memory_snapshot_rolls_back_on_checksum_mismatch(tmp_path, monkeypatch) -> None:
+    import json
+    import sys
+    import types
+    import pytest
+    import benchmarks.memory_ablation as mod
+
+    snap = tmp_path / "snap_bad_sha.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "snapshot_sha256": "0" * 64,
+                "rows": [
+                    {
+                        "id": 1,
+                        "failure_signature_hash": "sig_1",
+                        "repo_full_name": "org/repo",
+                        "runner": "pytest",
+                        "error_types": ["AssertionError"],
+                        "diff_sha256": "diff_1",
+                        "verified_patch": "--- a/x.py\n+++ b/x.py\n",
+                        "job_id": "v5-ref-wrong_operator",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[str] = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params=None):
+            events.append(" ".join(str(sql).split()))
+
+        def fetchall(self):
+            return [
+                (
+                    1,
+                    "sig_1",
+                    "org/repo",
+                    "pytest",
+                    ["AssertionError"],
+                    "diff_1",
+                    "--- a/x.py\n+++ b/x.py\n",
+                    "v5-ref-wrong_operator",
+                )
+            ]
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if exc_type is not None:
+                self.rollback()
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self):
+            events.append("COMMIT")
+
+        def rollback(self):
+            events.append("ROLLBACK")
+
+    fake_psycopg = types.SimpleNamespace(connect=lambda dsn: FakeConn())
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+
+    with pytest.raises(RuntimeError, match=r"Snapshot restore checksum mismatch \(rolled back\)"):
+        mod.restore_memory_snapshot(snap, dsn="postgresql://autogpt:pass@127.0.0.1:15432/autogpt_bench")
+
+    assert "COMMIT" not in events
+    assert "ROLLBACK" in events
+
+
 def test_reference_patches_pass_pytest_on_all_fixtures(tmp_path) -> None:
     import subprocess
     import sys

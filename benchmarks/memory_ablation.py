@@ -426,7 +426,22 @@ def restore_memory_snapshot(snapshot_path: str | Path, dsn: str | None = None) -
         )
 
     payload = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
-    rows = payload.get("rows") or []
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        raise RuntimeError(f"Invalid snapshot payload in {snapshot_path}: 'rows' must be a list")
+    required_fields = (
+        "id",
+        "failure_signature_hash",
+        "repo_full_name",
+        "runner",
+        "diff_sha256",
+        "verified_patch",
+    )
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict) or any(row.get(k) in (None, "") for k in required_fields):
+            raise RuntimeError(f"Invalid snapshot row at index {idx} in {snapshot_path}")
+
+    expected_sha = payload.get("snapshot_sha256")
 
     with psycopg.connect(resolved_dsn) as conn:
         with conn.cursor() as cur:
@@ -454,11 +469,26 @@ def restore_memory_snapshot(snapshot_path: str | Path, dsn: str | None = None) -
                     ),
                 )
             cur.execute("SELECT setval(pg_get_serial_sequence('repair_memory', 'id'), COALESCE(MAX(id), 0) + 1, false) FROM repair_memory;")
+            cur.execute(
+                """
+                SELECT id, failure_signature_hash, repo_full_name, runner,
+                       error_types, diff_sha256, verified_patch, job_id
+                FROM repair_memory
+                ORDER BY id ASC;
+                """
+            )
+            tx_rows = cur.fetchall()
+            canonical = json.dumps(
+                [[r[0], r[1], r[2], r[3], list(r[4] or []), r[5], r[6], r[7]] for r in tx_rows],
+                sort_keys=True,
+            )
+            tx_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if expected_sha and tx_sha != expected_sha:
+                raise RuntimeError(f"Snapshot restore checksum mismatch (rolled back): {tx_sha} != {expected_sha}")
         conn.commit()
     snap = _capture_memory_snapshot(resolved_dsn)
-    expected_sha = payload.get("snapshot_sha256")
     if expected_sha and snap["snapshot_sha256"] != expected_sha:
-        raise RuntimeError(f"Snapshot restore checksum mismatch: {snap['snapshot_sha256']} != {expected_sha}")
+        raise RuntimeError(f"Snapshot post-commit checksum mismatch: {snap['snapshot_sha256']} != {expected_sha}")
     return snap
 
 
