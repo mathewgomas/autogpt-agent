@@ -51,8 +51,10 @@
   - [Batch 20261206T064020Z (6 fixtures × 3 seeds `3,2,1` × 2 arms — frozen `v5_reference_seeded.json`, exact-bug reuse)](#batch-20261206t064020z-6-fixtures--3-seeds-321--2-arms--frozen-v5referenceseededjson-exact-bug-reuse)
   - [Diagnostic & Partial Batches `20261206T074248Z`–`20261206T100651Z` (Isolation & Sampling Parameter Checks)](#diagnostic--partial-batches-20261206t074248z20261206t100651z-isolation--sampling-parameter-checks)
   - [Batch `20261207T040116Z` (6 fixtures × forward seeds `1,2,3` × 2 arms — incomplete, infrastructure-confounded; commit `4804c941`)](#batch-20261207t040116z-6-fixtures--forward-seeds-123--2-arms--incomplete-infrastructure-confounded-commit-4804c941)
+  - [Harness & Hint Comparability Note (`unlocalized_stateful`, `2026-12-09`)](#harness--hint-comparability-note-unlocalizedstateful-2026-12-09)
 
 ---
+
 
 
 
@@ -110,7 +112,7 @@ This document tracks verified benchmark and validation results for the AutoGPT A
 
 ### Latest Verified Result
 
-256/256 tests passing
+370/370 tests passing
 
 Status: PASS
 
@@ -737,3 +739,8 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
   - **Seeds 1–2 (`24/24` completed, `0` stalls):** Every `memory_assisted` run across all `6` fixtures (`12/12`, including `s2 attribute_typo`) passed in `2` LLM calls (`3,355–4,252` tokens, `62.4–101.2s`), compared to `6/12` in `unassisted`.
 - **Root cause of `s3` early abort & mitigation:** Two consecutive `s3` `memory_assisted` runs (`missing_return`, `attribute_typo`) timed out (`calls=2/3`, `latency_ms_total≈300.6s`, `agent_exit_code=124`), triggering the circuit breaker (`two consecutive timeouts with no LLM calls`) and skipping the final `5` `s3` runs. `llama-server` logs (`~/ollama.log`) showed no OOM or crash, but revealed CPU decode throughput degraded from `~15.8 tok/s` to `~0.25–0.33 tok/s` during `s3` as `llama-server`'s host-RAM prompt cache accumulated serialized KV states (`~3.85 GiB` RSS on a `7.6 GiB` WSL2 VM; `LLAMA_ARG_CACHE_RAM` is not exposed in Ollama `0.40.16`, so long batches require restarting the `ollama` systemd service between seed sweeps or bounding run count per daemon lifetime).
 - **Methodological note:** Kept separate from clean `36/36` baseline `20261206T064020Z` (`11/18` vs. `16/18`) due to asymmetric denominators (`15` vs. `14` valid runs) and the `s3` infrastructure abort; demonstrates exact-signature reuse gains on seeded fixtures only and does not establish cross-repository or novel-bug generalization.
+
+### Harness & Hint Comparability Note (`unlocalized_stateful`, `2026-12-09`)
+
+- **Subprocess `PYTHONPATH` resolution (`tools/git_agent_tools.py`):** `run_command` now prepends `str(Path(cwd).resolve())` to `PYTHONPATH` so bare `pytest` commands inside fixtures with a root `__init__.py` (specifically `unlocalized_stateful`) resolve workspace modules rather than failing collection with `ModuleNotFoundError`. Do not mix pre-fix and post-fix runs on fixtures containing a root `__init__.py` in the same A/B comparison.
+- **Hint-On vs. Hint-Off Separation (`ENABLE_STATE_MODEL_TEMPLATE`):** On `unlocalized_stateful`, `ENABLE_STATE_MODEL_TEMPLATE=1` and `build_stateful_diagnosis` inject explicit state-machine rules (`last_ts` monotonic cursor, elapsed clamping, `updated_at` preservation on denied requests, and strict TTL boundary comparison). Report hint-on (`ENABLE_STATE_MODEL_TEMPLATE=1`) and hint-off (`ENABLE_STATE_MODEL_TEMPLATE=0`) results separately and do not treat hint-on passes as unassisted repair capability.

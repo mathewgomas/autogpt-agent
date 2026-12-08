@@ -1325,3 +1325,176 @@ def test_validate_rewrite_rejects_dropped_collaborator_arguments():
     assert err_goc is not None and "self.store.get_or_create" in err_goc
     assert err_save is not None and "self.store.save" in err_save
     assert agent.validate_rewrite(old, good) is None
+
+
+def test_function_rewrite_branch_runs_validate_rewrite():
+    import agent
+
+    agent_src = Path("agent.py").read_text(encoding="utf-8")
+    fn_branch = agent_src.split("elif code is not None and rewrite_fn:", 1)[1].split(
+        "elif code is not None:", 1
+    )[0]
+    assert "validate_rewrite(rewrite_src, candidate)" in fn_branch
+
+    old = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=float(self.capacity))\n"
+        "        return True\n"
+    )
+    fn_code = (
+        "def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "    rec = self.store.get_or_create(tenant_id)\n"
+        "    return True\n"
+    )
+    candidate, err = agent.apply_function_rewrite(old, "allow", fn_code)
+    assert err is None and candidate is not None
+    sig_err = agent.validate_rewrite(old, candidate)
+    assert sig_err is not None and "self.store.get_or_create" in sig_err
+
+
+def test_reasoning_loop_guard_skips_when_rewrite_requested():
+    agent_src = Path("agent.py").read_text(encoding="utf-8")
+    assert "if not rewrite_requested and raw_thought and detect_reasoning_loop(" in agent_src
+def test_describe_rewrite_rejection_includes_original_collaborator_call():
+    import agent
+
+    rewrite_src = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=float(self.capacity))\n"
+        "        return True\n"
+    )
+    msg = agent.describe_rewrite_rejection(
+        "Do not drop required keyword arguments from self.store.get_or_create(...).",
+        rewrite_src,
+        "allow",
+    )
+    assert "self.store.get_or_create(tenant_id, now=now, initial_tokens=float(self.capacity))" in msg
+def test_validate_rewrite_rejects_dropped_collaborator_call():
+    import agent
+
+    old = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=5.0)\n"
+        "        self.store.save(tenant_id, rec, now=now)\n"
+        "        return True\n"
+    )
+    dropped_save = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=5.0)\n"
+        "        return True\n"
+    )
+    err = agent.validate_rewrite(old, dropped_save)
+    assert err is not None and "self.store.save" in err
+
+
+def test_next_unvisited_target_rotates_across_ranked_candidates(tmp_path: Path):
+    import agent
+
+    (tmp_path / "storage.py").write_text(
+        "class BucketStore:\n"
+        "    def get_or_create(self, tenant_id: str, now: float):\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "limiter.py").write_text(
+        "from storage import BucketStore\n"
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, now: float = 0.0) -> bool:\n"
+        "        return True\n"
+        "    def remaining(self, tenant_id: str, now: float) -> float:\n"
+        "        return 0.0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_limiter.py").write_text(
+        "from limiter import TenantLimiter\n"
+        "def test_both():\n"
+        "    lim = TenantLimiter()\n"
+        "    assert lim.allow('a', now=1.0) is False\n"
+        "    assert lim.remaining('a', now=1.0) == 3.0\n",
+        encoding="utf-8",
+    )
+    failure = (
+        "=== FAILURES ===\n"
+        "test_limiter.py:4: in test_both\n"
+        "    assert lim.allow('a', now=1.0) is False\n"
+        "AssertionError: assert True is False\n"
+    )
+    first = agent._next_unvisited_target(failure, ["limiter.py", "storage.py"], str(tmp_path), set())
+    assert first != ("", "")
+    second = agent._next_unvisited_target(failure, ["limiter.py", "storage.py"], str(tmp_path), {first})
+    assert second != ("", "") and second != first
+def test_describe_rewrite_rejection_quotes_removed_collaborator_call():
+    import agent
+
+    rewrite_src = (
+        "class TenantLimiter:\n"
+        "    def allow(self, tenant_id: str, cost: int = 1, now: float = 0.0) -> bool:\n"
+        "        rec = self.store.get_or_create(tenant_id, now=now, initial_tokens=5.0)\n"
+        "        self.store.save(tenant_id, rec, now=now)\n"
+        "        return True\n"
+    )
+    msg = agent.describe_rewrite_rejection(
+        "Do not remove collaborator call self.store.save(...); preserve existing persistence and state calls.",
+        rewrite_src,
+        "allow",
+    )
+    assert "self.store.save(tenant_id, rec, now=now)" in msg
+
+
+def test_rewrite_rejection_rotates_on_repeated_rejection_streak():
+    import agent
+
+    assert agent.should_rotate(["a"]) is False
+    assert agent.should_rotate(["a", "b"]) is False
+    assert agent.should_rotate(["b", "a", "a"]) is True
+    agent_src = Path("agent.py").read_text(encoding="utf-8")
+    assert "rewrite_rejection_streak >= 2" in agent_src
+def test_repeated_failure_rewrite_due_triggers_at_two():
+    import agent
+
+    assert agent.repeated_failure_rewrite_due(1, "repair", False) is False
+    assert agent.repeated_failure_rewrite_due(2, "repair", False) is True
+    assert agent.repeated_failure_rewrite_due(2, "repair", True) is False
+
+
+def test_applied_rewrite_clears_rejection_reasons():
+    import agent
+
+    reasons = ["a", "a"]
+    assert agent.reset_rejections(reasons) == 0
+    assert reasons == []
+def test_validate_rewrite_rejects_dropped_raise():
+    import agent
+
+    old = (
+        "def f(cost):\n"
+        "    if cost <= 0:\n"
+        "        raise ValueError('bad')\n"
+        "    return cost\n"
+    )
+    new = "def f(cost):\n    return cost + 0\n"
+    err = agent.validate_rewrite(old, new)
+    assert err is not None and "ValueError" in err
+
+
+def test_unchanged_logic_rotation_waits_for_one_feedback_retry():
+    import agent
+
+    reason = "Your function logic is unchanged."
+    assert agent.should_rotate([reason]) is False
+    assert agent.should_rotate([reason, reason]) is True
+def test_run_command_prepends_cwd_to_pythonpath(tmp_path: Path):
+    from tools.git_agent_tools import run_command
+
+    (tmp_path / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg_mod.py").write_text("VAL = 42\n", encoding="utf-8")
+    (tmp_path / "test_pkg_mod.py").write_text(
+        "from pkg_mod import VAL\ndef test_val():\n    assert VAL == 42\n",
+        encoding="utf-8",
+    )
+    res = run_command("pytest -q", str(tmp_path))
+    assert res["exit_code"] == 0, res

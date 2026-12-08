@@ -151,12 +151,41 @@ def validate_rewrite(old: str, new: str) -> Optional[str]:
     removed = sorted(s.split(":", 1)[1] for s in (old_names - new_names))
     if removed:
         return f"You removed {removed}. Keep every existing function and import."
+    if old_tree is not None:
+        def _raises_by_fn(tree: ast.AST) -> Dict[str, Set[str]]:
+            out: Dict[str, Set[str]] = {}
+            def _visit(node: ast.AST, prefix: str = "") -> None:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.ClassDef):
+                        _visit(child, f"{prefix}{child.name}.")
+                    elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        found = out.setdefault(prefix + child.name, set())
+                        for sub in ast.walk(child):
+                            if isinstance(sub, ast.Raise) and sub.exc is not None:
+                                exc = sub.exc.func if isinstance(sub.exc, ast.Call) else sub.exc
+                                found.add(ast.unparse(exc))
+                    else:
+                        _visit(child, prefix)
+            _visit(tree)
+            return out
+
+        before_raises = _raises_by_fn(old_tree)
+        after_raises = _raises_by_fn(new_tree)
+        for fn_qual, raised in before_raises.items():
+            if fn_qual in after_raises:
+                missing = sorted(raised - after_raises[fn_qual])
+                if missing:
+                    return f"Do not remove raise {', '.join(missing)} from {fn_qual}."
+
     if old_tree is not None and os.getenv("ENABLE_CALL_SIGNATURE_GUARD", "1") == "1":
         old_calls = _extract_collaborator_calls(old_tree)
         new_calls = _extract_collaborator_calls(new_tree)
         for target, old_sigs in old_calls.items():
             if target not in new_calls:
-                continue
+                return (
+                    f"Do not remove collaborator call {target}(...); "
+                    "preserve existing persistence and state calls."
+                )
             min_old_pos = min(pos for pos, _ in old_sigs)
             min_old_kws = min(len(kws) for _, kws in old_sigs)
             common_old_kws = set.intersection(*(kws for _, kws in old_sigs))
@@ -883,6 +912,17 @@ def _find_undefined_symbol_target(
     return None
 
 
+def should_rotate(reasons: List[str]) -> bool:
+    """Return True when the last two rejection reasons on the active target are identical."""
+    return len(reasons) >= 2 and reasons[-1] == reasons[-2]
+
+
+def reset_rejections(reasons: List[str]) -> int:
+    """Clear accumulated rejection reasons and return the reset streak count."""
+    reasons.clear()
+    return 0
+
+
 def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
     """Find the highest-priority file and function or method called by the failing assertion."""
     ranked = rank_repair_targets(failure, candidates, cwd)
@@ -894,6 +934,41 @@ def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str
         )
         return ranked[-1] if is_input_sink_error else ranked[0]
     return (candidates[0], "") if candidates else ("", "")
+
+
+def _next_unvisited_target(
+    failure: str,
+    candidates: List[str],
+    cwd: str,
+    visited: Set[Tuple[str, str]],
+) -> Tuple[str, str]:
+    """Pick the highest-priority (file, fn) not yet in `visited`, rotating across ranked and sibling targets."""
+    ranked = rank_repair_targets(failure, candidates, cwd)
+    for pair in ranked:
+        if pair not in visited:
+            return pair
+    ordered_files: List[str] = []
+    for f, _ in ranked:
+        if f not in ordered_files:
+            ordered_files.append(f)
+    for f in candidates:
+        if f not in ordered_files:
+            ordered_files.append(f)
+    for cand in ordered_files:
+        fp = Path(cwd, cand)
+        if not fp.exists():
+            continue
+        try:
+            syms = list_symbols(fp.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            syms = []
+        for sym in syms:
+            if sym.name.startswith("__") and sym.name.endswith("__"):
+                continue
+            pair = (cand, sym.qualname)
+            if pair not in visited and (cand, sym.name) not in visited:
+                return pair
+    return pick_target(failure, candidates, cwd)
 
 
 def first_function(src: str) -> str:
@@ -1156,7 +1231,7 @@ def repeated_failure_rewrite_due(
     failure_count: int, task_type: str, rewrite_requested: bool
 ) -> bool:
     """Keep rewrite recovery eligible after its threshold until requested."""
-    return failure_count >= 3 and task_type == "repair" and not rewrite_requested
+    return failure_count >= 2 and task_type == "repair" and not rewrite_requested
 
 
 def failing_test_context(src: str, node: ast.AST) -> str:
@@ -2351,6 +2426,32 @@ def describe_rewrite_rejection(
                 "Change the arithmetic or logic so it satisfies the failing assertion; "
                 "compare each value above with what the test expects.\n"
             )
+    if (
+        rewrite_error
+        and rewrite_error.startswith(("Do not drop required", "Do not remove collaborator call"))
+        and rewrite_src
+    ):
+        try:
+            tree = ast.parse(rewrite_src)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            scope = find_func(rewrite_src, rewrite_fn) if rewrite_fn else tree
+            scope = scope if scope is not None else tree
+            preserved_calls: list[str] = []
+            for node in ast.walk(scope):
+                if isinstance(node, ast.Call):
+                    callee = ast.unparse(node.func)
+                    if f"{callee}(" in rewrite_error:
+                        call_src = ast.get_source_segment(rewrite_src, node) or ast.unparse(node)
+                        if call_src not in preserved_calls:
+                            preserved_calls.append(call_src)
+            if preserved_calls:
+                detail += (
+                    "\nPreserve these original collaborator call signatures (including all arguments):\n"
+                    + "\n".join(f"- `{c}`" for c in preserved_calls)
+                    + "\n"
+                )
     return (
         "Rewrite rejected; original file was not changed. "
         f"Reason: {rewrite_error or 'No candidate produced.'} "
@@ -2811,6 +2912,8 @@ def run_coding_agent() -> None:
     cmd_failure_counts: Dict[Tuple[str, int, str], int] = {}
     rewrite_requested = False
     rewrite_rejection_streak = 0
+    rewrite_rejection_reasons: List[str] = []
+    visited_rewrite_targets: Set[Tuple[str, str]] = set()
     rewrite_attempts = 0
     rewrite_total_attempts = 0
     rewrite_target: Optional[str] = None
@@ -2935,7 +3038,7 @@ def run_coding_agent() -> None:
             else:
                 empty_streak = 0
                 raw_thought = (msg.content or "").strip()
-                if raw_thought and detect_reasoning_loop(recent_reasoning_history, raw_thought):
+                if not rewrite_requested and raw_thought and detect_reasoning_loop(recent_reasoning_history, raw_thought):
                     reasoning_loop_streak += 1
                     if reasoning_loop_streak >= 3:
                         console.print(
@@ -2970,6 +3073,8 @@ def run_coding_agent() -> None:
                     candidate, rewrite_error = apply_function_rewrite(
                         rewrite_src, rewrite_fn, code
                     )
+                    if candidate is not None and rewrite_error is None:
+                        rewrite_error = validate_rewrite(rewrite_src, candidate)
                     if candidate is not None and rewrite_error is None:
                         rewrite_error = validate_new_imports(
                             rewrite_src, candidate, target_working_dir
@@ -3044,13 +3149,32 @@ def run_coding_agent() -> None:
                         last_failure or init_out,
                         pivot_cands,
                     )
+                    reason_key = rewrite_error or "No candidate produced."
+                    rewrite_rejection_reasons.append(reason_key)
+                    if (
+                        pivot is None
+                        and rewrite_target
+                        and (
+                            should_rotate(rewrite_rejection_reasons)
+                            or rewrite_rejection_streak >= 2
+                        )
+                    ):
+                        visited_rewrite_targets.add((rewrite_target, rewrite_fn or ""))
+                        rotated = _next_unvisited_target(
+                            last_failure or init_out,
+                            pivot_cands,
+                            target_working_dir,
+                            visited_rewrite_targets,
+                        )
+                        if rotated[0] and rotated != (rewrite_target, rewrite_fn or ""):
+                            pivot = rotated
                     if pivot is not None:
                         alt_file, alt_fn = pivot
                         alt_src = (Path(target_working_dir) / alt_file).read_text(encoding="utf-8")
                         rewrite_target = alt_file
                         rewrite_fn = alt_fn
                         rewrite_src = alt_src
-                        rewrite_rejection_streak = 0
+                        rewrite_rejection_streak = reset_rejections(rewrite_rejection_reasons)
                         console.print(
                             f"[bold cyan]→ Re-attributed failing target to {alt_file}::{alt_fn or '<module>'}[/bold cyan]"
                         )
@@ -3123,7 +3247,7 @@ def run_coding_agent() -> None:
                         break
                     continue
 
-                rewrite_rejection_streak = 0
+                rewrite_rejection_streak = reset_rejections(rewrite_rejection_reasons)
                 target_path = Path(target_working_dir) / rewrite_target
                 target_path.write_text(candidate, encoding="utf-8")
 
@@ -3198,7 +3322,11 @@ def run_coding_agent() -> None:
                     cand for cand in tb_paths
                     if not is_test_file(Path(cand)) and (Path(target_working_dir) / cand).exists()
                 ]
-                next_target, next_fn = pick_target(out, cands, target_working_dir)
+                if rewrite_target:
+                    visited_rewrite_targets.add((rewrite_target, rewrite_fn or ""))
+                next_target, next_fn = _next_unvisited_target(
+                    out, cands, target_working_dir, visited_rewrite_targets
+                )
                 if next_target and (next_target != rewrite_target or next_fn != rewrite_fn):
                     console.print(
                         f"[bold cyan]→ Re-attributed failing target to {next_target}::{next_fn or '<module>'}[/bold cyan]"
@@ -3868,6 +3996,7 @@ def run_coding_agent() -> None:
                     rewrite_fn = fn
                     rewrite_src = src
                     rewrite_requested = True
+                    visited_rewrite_targets.add((target, fn or ""))
                     noop_rejected = False
                     edit_rejected = False
                     console.print(

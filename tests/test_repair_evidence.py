@@ -102,7 +102,8 @@ def test_pytest_failure_state_counts_repeats_and_resets_on_success():
 
 
 def test_repeated_failure_recovery_threshold_is_not_an_exact_match():
-    assert repeated_failure_rewrite_due(2, "repair", False) is False
+    assert repeated_failure_rewrite_due(1, "repair", False) is False
+    assert repeated_failure_rewrite_due(2, "repair", False) is True
     assert repeated_failure_rewrite_due(3, "repair", False) is True
     assert repeated_failure_rewrite_due(4, "repair", False) is True
     assert repeated_failure_rewrite_due(4, "repair", True) is False

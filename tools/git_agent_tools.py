@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 from typing import Any, Dict
@@ -10,10 +11,19 @@ def run_command(command: str, cwd: str = ".") -> Dict[str, Any]:
     and captures stdout, stderr, and the returncode.
     """
     try:
+        env = os.environ.copy()
+        resolved_cwd = str(Path(cwd).resolve())
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{resolved_cwd}{os.pathsep}{existing_pp}"
+            if existing_pp
+            else resolved_cwd
+        )
         proc = subprocess.run(
             command,
             shell=True,
             cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             timeout=180
