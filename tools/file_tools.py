@@ -1,3 +1,4 @@
+from tools.name_check import undefined_name_error
 from tools.schema_guard import validate_domain_attributes
 import ast
 import os
@@ -240,6 +241,9 @@ def patch_file(path: str, target_block: str, replacement_block: str) -> str:
         )
         if schema_err:
             return f"Rejected patch: {schema_err}"
+        undef_err = undefined_name_error(content, patched)
+        if undef_err:
+            return f"Rejected patch: {undef_err}"
     target.write_text(patched, encoding="utf-8")
     return f"Successfully patched '{path}'"
 

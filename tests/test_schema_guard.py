@@ -121,6 +121,33 @@ def test_patch_file_rejects_unknown_domain_attribute_without_modifying_disk(tmp_
     assert limiter.read_text(encoding="utf-8") == orig
 
 
+def test_patch_file_rejects_newly_introduced_undefined_name_without_modifying_disk(tmp_path):
+    checkout = tmp_path / "checkout.py"
+    orig = (
+        "from subtotal import compute_tier_total\n\n"
+        "def finalize_order(tier: str, base_price: float) -> float:\n"
+        "    return compute_tier_total(tier.strip().lower(), base_price)\n"
+    )
+    checkout.write_text(orig, encoding="utf-8")
+
+    out = patch_file(
+        str(checkout),
+        "    return compute_tier_total(tier.strip().lower(), base_price)",
+        "    if tier not in TIER_RATES:\n        raise KeyError(tier)\n    return compute_tier_total(tier.strip().lower(), base_price)",
+    )
+    assert out.startswith("Rejected patch:")
+    assert "TIER_RATES" in out
+    assert checkout.read_text(encoding="utf-8") == orig
+
+    ok = patch_file(
+        str(checkout),
+        "from subtotal import compute_tier_total",
+        "from rate_table import TIER_RATES\nfrom subtotal import compute_tier_total",
+    )
+    assert ok == f"Successfully patched '{checkout}'"
+
+
+
 def test_oracle_passed_cannot_exceed_post_test_passed():
     post_test_passed = False
     oracle_passed = True
