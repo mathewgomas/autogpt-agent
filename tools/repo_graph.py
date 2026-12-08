@@ -55,6 +55,7 @@ class RepoGraph:
     defined_classes: Dict[str, List[str]]
     import_bindings: Dict[str, Dict[str, ImportBinding]]
     syntax_errors: Dict[str, str] = field(default_factory=dict)
+    defined_assignments: Dict[str, List[str]] = field(default_factory=dict)
 
 
 def _is_test_module(rel_posix: str) -> bool:
@@ -152,6 +153,7 @@ def build_module_dependency_graph(
     syntax_errors: Dict[str, str] = {}
     defined_symbols: Dict[str, List[Symbol]] = {}
     defined_classes: Dict[str, List[str]] = {}
+    defined_assignments: Dict[str, List[str]] = {}
 
     for rel in candidates:
         try:
@@ -169,6 +171,16 @@ def build_module_dependency_graph(
         defined_classes[rel] = [
             n.name for n in tree.body if isinstance(n, ast.ClassDef)
         ]
+        mod_assigns: List[str] = []
+        for n in tree.body:
+            if isinstance(n, ast.Assign):
+                for tgt in n.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in mod_assigns:
+                        mod_assigns.append(tgt.id)
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                if n.target.id not in mod_assigns:
+                    mod_assigns.append(n.target.id)
+        defined_assignments[rel] = mod_assigns
 
     modules = sorted(parsed_trees.keys())
     known_modules = set(modules)
@@ -259,6 +271,7 @@ def build_module_dependency_graph(
         defined_classes=defined_classes,
         import_bindings=import_bindings,
         syntax_errors=syntax_errors,
+        defined_assignments=defined_assignments,
     )
 
 
@@ -445,6 +458,8 @@ def _extract_failure_signals(failure: str) -> Tuple[Set[str], Set[str]]:
         name = m.group(1)
         if not name.startswith("test_") and name not in {"assert", "len", "round", "int", "float", "str", "list", "dict", "set"}:
             symbol_names.add(name)
+    for m in re.finditer(r"NameError:\s*name\s+['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s+is\s+not\s+defined", fail_section):
+        symbol_names.add(m.group(1))
     return mentioned_paths, symbol_names
 
 
@@ -458,7 +473,11 @@ def rank_relevant_modules(
     impl_modules = [m for m in graph.modules if not _is_test_module(m)]
 
     mod_symbol_names: Dict[str, Set[str]] = {
-        m: {s.name for s in graph.defined_symbols.get(m, [])} | set(graph.defined_classes.get(m, []))
+        m: (
+            {s.name for s in graph.defined_symbols.get(m, [])}
+            | set(graph.defined_classes.get(m, []))
+            | set(graph.defined_assignments.get(m, []))
+        )
         for m in impl_modules
     }
 
@@ -754,6 +773,15 @@ def _unused_callee_param_notes(
     return notes
 
 
+def _normalize_repo_target(cwd: str, target: str) -> str:
+    import os
+
+    if not target:
+        return ""
+    rel = os.path.relpath(target, cwd) if os.path.isabs(target) else target
+    return os.path.normpath(rel).replace(os.sep, "/")
+
+
 def format_repo_context(
     cwd: str,
     failure: str,
@@ -775,7 +803,11 @@ def format_repo_context(
         return ""
 
     ordered = _order_targets_callee_first(repo, implicated)
-    primary = ordered[0]
+    normalized_target = _normalize_repo_target(cwd, target)
+    primary = next(
+        (r for r in ordered if r.module == normalized_target),
+        ordered[0],
+    )
     focus_set = {r.module for r in ordered}
 
     lines: List[str] = [
@@ -808,7 +840,7 @@ def format_repo_context(
     head_chars = sum(len(l) + 1 for l in lines)
     def_lines = _extract_implicated_definitions(
         cwd,
-        primary.module,
+        ordered[0].module,
         failure,
         max_chars=max(0, min(def_reserve, budget - head_chars - 16)),
     )

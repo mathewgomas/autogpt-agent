@@ -418,3 +418,98 @@ def test_format_repo_context_preserves_unused_callee_warning_under_tight_budget(
     failure = "= FAILURES =\nFAILED test_limiter.py::test_allow\nlimiter.py:6: AssertionError\n"
     ctx = format_repo_context(str(tmp_path), failure, budget=650)
     assert "Unused callee parameters: storage.py::BucketStore.save ignores parameter 'now'" in ctx
+
+
+def test_format_repo_context_honors_explicit_target_and_normalizes_paths(tmp_path):
+    from tools.repo_graph import format_repo_context
+
+    (tmp_path / "rate_table.py").write_text(
+        "TIER_RATES = {'GOLD': 15.0, 'SILVER': 12.5}\n"
+        "def lookup_tier_surcharge(tier_code: str, net_amount: float) -> float:\n"
+        "    if tier_code not in TIER_RATES:\n"
+        "        raise KeyError(f'Unknown tier code: {tier_code}')\n"
+        "    return TIER_RATES[tier_code]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "subtotal.py").write_text(
+        "from rate_table import lookup_tier_surcharge\n"
+        "def compute_tier_total(tier_code: str, base_price: float) -> float:\n"
+        "    return round(base_price + lookup_tier_surcharge(tier_code, base_price), 2)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "checkout.py").write_text(
+        "from subtotal import compute_tier_total\n"
+        "def finalize_order(tier: str, base_price: float) -> float:\n"
+        "    normalized = tier.strip().lower()\n"
+        "    return compute_tier_total(normalized, base_price)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_checkout_2hop.py").write_text(
+        "from checkout import finalize_order\n"
+        "def test_finalize_order_gold():\n"
+        "    assert finalize_order('gold', 200.0) == 215.0\n",
+        encoding="utf-8",
+    )
+
+    failure = (
+        "= FAILURES =\n"
+        "test_checkout_2hop.py:3: in test_finalize_order_gold\n"
+        "checkout.py:4: in finalize_order\n"
+        "subtotal.py:3: in compute_tier_total\n"
+        "rate_table.py:4: in lookup_tier_surcharge\n"
+        "E   KeyError: 'Unknown tier code: gold'\n"
+    )
+
+    default_ctx = format_repo_context(str(tmp_path), failure)
+    assert "Primary target: rate_table.py" in default_ctx
+
+    rel_ctx = format_repo_context(str(tmp_path), failure, target="checkout.py")
+    assert "Primary target: checkout.py" in rel_ctx
+    assert "finalize_order" in rel_ctx
+    assert "subtotal.py" in rel_ctx and "rate_table.py" in rel_ctx
+
+    abs_ctx = format_repo_context(str(tmp_path), failure, target=str(tmp_path / "checkout.py"))
+    assert abs_ctx == rel_ctx
+
+
+def test_name_error_ranks_module_defining_constant_assignment(tmp_path):
+    from tools.repo_graph import (
+        _extract_failure_signals,
+        build_module_dependency_graph,
+        rank_relevant_modules,
+    )
+
+    (tmp_path / "rate_table.py").write_text(
+        "TIER_RATES = {'GOLD': 15.0, 'SILVER': 12.5}\n"
+        "def lookup_tier_surcharge(tier_code: str, net_amount: float) -> float:\n"
+        "    return TIER_RATES[tier_code]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "checkout.py").write_text(
+        "def finalize_order(tier: str, base_price: float) -> float:\n"
+        "    return base_price + TIER_RATES[tier.upper()]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_checkout.py").write_text(
+        "from checkout import finalize_order\n"
+        "def test_finalize_order():\n"
+        "    assert finalize_order('gold', 200.0) == 215.0\n",
+        encoding="utf-8",
+    )
+
+    graph = build_module_dependency_graph(str(tmp_path))
+    assert "TIER_RATES" in graph.defined_assignments.get("rate_table.py", [])
+
+    failure = (
+        "= FAILURES =\n"
+        "test_checkout.py:3: in test_finalize_order\n"
+        "checkout.py:2: in finalize_order\n"
+        "E   NameError: name 'TIER_RATES' is not defined\n"
+    )
+    _, symbols = _extract_failure_signals(failure)
+    assert "TIER_RATES" in symbols
+
+    ranked = {r.module: r for r in rank_relevant_modules(graph, [], failure)}
+    assert "rate_table.py" in ranked
+    assert ranked["rate_table.py"].score > 0
+    assert any("TIER_RATES" in reason for reason in ranked["rate_table.py"].reasons)

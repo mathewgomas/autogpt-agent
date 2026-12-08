@@ -825,6 +825,64 @@ def rank_repair_targets(failure: str, candidates: List[str], cwd: str) -> List[T
     return ordered
 
 
+def _find_undefined_symbol_target(
+    cwd: str,
+    current_target: str,
+    current_fn: str,
+    rewrite_error: str,
+    failure: str,
+    candidates: List[str],
+) -> Optional[Tuple[str, str]]:
+    """If a rewrite fails due to an undefined symbol defined in a ranked callee module, return that target."""
+    if not rewrite_error or "undefined name(s):" not in rewrite_error:
+        return None
+    tail = rewrite_error.split("undefined name(s):", 1)[1].split(".", 1)[0].strip()
+    undef_names = {
+        tok.strip(" .,;:'\"")
+        for tok in tail.split(",")
+        if tok.strip(" .,;:'\"")
+    }
+    if not undef_names:
+        return None
+
+    ranked = rank_repair_targets(failure, candidates, cwd) if candidates else []
+    search_files: List[Tuple[str, str]] = list(ranked)
+    for cand in candidates:
+        if not any(f == cand for f, _ in search_files):
+            search_files.append((cand, ""))
+
+    for cand_file, cand_fn in search_files:
+        fpath = Path(cwd) / cand_file
+        if not fpath.exists():
+            continue
+        try:
+            tree = ast.parse(fpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        defined_funcs: Set[str] = set()
+        defined_globals: Set[str] = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined_funcs.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        defined_globals.add(tgt.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defined_globals.add(node.target.id)
+
+        matched_funcs = undef_names & defined_funcs
+        if matched_funcs:
+            target_fn = cand_fn if cand_fn in matched_funcs else sorted(matched_funcs)[0]
+            if (cand_file, target_fn) != (current_target, current_fn):
+                return (cand_file, target_fn)
+        if undef_names & defined_globals:
+            target_fn = cand_fn or first_function(fpath.read_text(encoding="utf-8"))
+            if target_fn and (cand_file, target_fn) != (current_target, current_fn):
+                return (cand_file, target_fn)
+    return None
+
+
 def pick_target(failure: str, candidates: List[str], cwd: str) -> Tuple[str, str]:
     """Find the highest-priority file and function or method called by the failing assertion."""
     ranked = rank_repair_targets(failure, candidates, cwd)
@@ -2974,6 +3032,68 @@ def run_coding_agent() -> None:
                         "role": "assistant",
                         "content": msg.content or "",
                     })
+                    pivot_cands = [
+                        cand for cand in tb_paths
+                        if not is_test_file(Path(cand)) and (Path(target_working_dir) / cand).exists()
+                    ]
+                    pivot = _find_undefined_symbol_target(
+                        target_working_dir,
+                        rewrite_target or "",
+                        rewrite_fn or "",
+                        rewrite_error or "",
+                        last_failure or init_out,
+                        pivot_cands,
+                    )
+                    if pivot is not None:
+                        alt_file, alt_fn = pivot
+                        alt_src = (Path(target_working_dir) / alt_file).read_text(encoding="utf-8")
+                        rewrite_target = alt_file
+                        rewrite_fn = alt_fn
+                        rewrite_src = alt_src
+                        rewrite_rejection_streak = 0
+                        console.print(
+                            f"[bold cyan]→ Re-attributed failing target to {alt_file}::{alt_fn or '<module>'}[/bold cyan]"
+                        )
+                        alt_fn_src = function_source_for_prompt(
+                            alt_src,
+                            alt_fn or "",
+                            show_existing_body=True,
+                        )
+                        messages.append({
+                            "role": "user",
+                            "content": build_function_prompt(
+                                alt_file,
+                                alt_fn,
+                                alt_fn_src,
+                                failing_test_source(target_working_dir, last_failure or init_out),
+                                last_failure or init_out,
+                                note=(
+                                    f"Previous rewrite referenced `{alt_fn}` which is defined in `{alt_file}`. "
+                                    f"Fix `{alt_fn}` directly in `{alt_file}`."
+                                ),
+                                imports=module_imports(alt_src),
+                                class_context=enclosing_class_context(alt_src, alt_fn),
+                                goal=user_goal,
+                                callee_context=local_callee_context(alt_src, alt_fn, target_working_dir),
+                                trace=(
+                                    trace_failing_call(
+                                        target_working_dir,
+                                        alt_file,
+                                        alt_fn or "",
+                                        alt_src,
+                                        last_failure or init_out,
+                                    )
+                                    if _trace_prompt_enabled()
+                                    else ""
+                                ),
+                                repo_context=_build_repo_context(
+                                    target_working_dir,
+                                    last_failure or init_out,
+                                    target=alt_file,
+                                ),
+                            ),
+                        })
+                        continue
                     rewrite_trace = (
                         trace_failing_call(
                             target_working_dir,

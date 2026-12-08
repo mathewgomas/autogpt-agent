@@ -3,6 +3,7 @@ import subprocess
 import sys
 
 from agent import (
+    _find_undefined_symbol_target,
     apply_function_rewrite,
     module_level_code_error,
     validate_new_imports,
@@ -141,3 +142,26 @@ def test_dropped_imported_helper_error_blocks_hardcoded_bypass(tmp_path):
     assert err and "compute_tier_total" in err
     valid = old_src.replace(".lower()", ".upper()")
     assert agent.dropped_imported_helper_error(old_src, valid, "finalize_order") is None
+
+
+def test_undefined_symbol_pivots_to_leaf_callee(tmp_path):
+    ws = _workspace(tmp_path)
+    _, err = _validate(ws, "checkout.py", "finalize_order", OBSERVED_BAD)
+    assert err and "lookup_tier_surcharge" in err
+    failure = (
+        "= FAILURES =\n"
+        "test_checkout_2hop.py:4: in test_finalize_order_gold\n"
+        "checkout.py:5: in finalize_order\n"
+        "subtotal.py:4: in compute_tier_total\n"
+        "rate_table.py:5: in lookup_tier_surcharge\n"
+        "E   KeyError: 'Unknown tier code: gold'\n"
+    )
+    pivot = _find_undefined_symbol_target(
+        str(ws),
+        "checkout.py",
+        "finalize_order",
+        err,
+        failure,
+        ["checkout.py", "subtotal.py", "rate_table.py"],
+    )
+    assert pivot == ("rate_table.py", "lookup_tier_surcharge")
