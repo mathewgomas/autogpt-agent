@@ -52,8 +52,10 @@
   - [Diagnostic & Partial Batches `20261206T074248Z`–`20261206T100651Z` (Isolation & Sampling Parameter Checks)](#diagnostic--partial-batches-20261206t074248z20261206t100651z-isolation--sampling-parameter-checks)
   - [Batch `20261207T040116Z` (6 fixtures × forward seeds `1,2,3` × 2 arms — incomplete, infrastructure-confounded; commit `4804c941`)](#batch-20261207t040116z-6-fixtures--forward-seeds-123--2-arms--incomplete-infrastructure-confounded-commit-4804c941)
   - [Harness & Hint Comparability Note (`unlocalized_stateful`, `2026-12-09`)](#harness--hint-comparability-note-unlocalizedstateful-2026-12-09)
+    - [Post-`0c0d8648` 3-Arm Capability & Budget Check on `unlocalized_stateful` (`2026-12-09`)](#post-0c0d8648-3-arm-capability--budget-check-on-unlocalizedstateful-2026-12-09)
 
 ---
+
 
 
 
@@ -744,3 +746,13 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
 
 - **Subprocess `PYTHONPATH` resolution (`tools/git_agent_tools.py`):** `run_command` now prepends `str(Path(cwd).resolve())` to `PYTHONPATH` so bare `pytest` commands inside fixtures with a root `__init__.py` (specifically `unlocalized_stateful`) resolve workspace modules rather than failing collection with `ModuleNotFoundError`. Do not mix pre-fix and post-fix runs on fixtures containing a root `__init__.py` in the same A/B comparison.
 - **Hint-On vs. Hint-Off Separation (`ENABLE_STATE_MODEL_TEMPLATE`):** On `unlocalized_stateful`, `ENABLE_STATE_MODEL_TEMPLATE=1` and `build_stateful_diagnosis` inject explicit state-machine rules (`last_ts` monotonic cursor, elapsed clamping, `updated_at` preservation on denied requests, and strict TTL boundary comparison). Report hint-on (`ENABLE_STATE_MODEL_TEMPLATE=1`) and hint-off (`ENABLE_STATE_MODEL_TEMPLATE=0`) results separately and do not treat hint-on passes as unassisted repair capability.
+
+#### Post-`0c0d8648` 3-Arm Capability & Budget Check on `unlocalized_stateful` (`2026-12-09`)
+
+- **Configuration:** `commit=0c0d8648`, `--repo-graph 1`, `ENABLE_CASE_FIX_TEMPLATE=1`, `ENABLE_REPAIR_PLAN=0`, `ENABLE_TRACE_PROMPT=0`, `REPAIR_MAX_TOKENS=512`, `OLLAMA_REPEAT_PENALTY=1.0`, `LLM_MAX_RETRIES=0`, seeds `[1, 2, 3]`.
+- **Measured Outcomes (`0/9` PASS):**
+  - **Arm 1 (`qwen2.5-coder:3b`, `ENABLE_STATE_MODEL_TEMPLATE=0`, `RUN_TIMEOUT=600`, `LLM_TIMEOUT=300`):** `seed=1` completed cleanly as `FAIL` (`0/4` tests passing, `6` calls, `16,422` tokens, `487.1s`, trajectory `aa2e875c`, editing only the denied branch in `limiter.py`); `seeds 2–3` hit `PROVIDER_ERROR` (`c85f1005`, `0` completed calls) due to local `llama-server` KV-cache saturation.
+  - **Arm 2 (`qwen2.5-coder:7b`, `ENABLE_STATE_MODEL_TEMPLATE=1`, `RUN_TIMEOUT=600`, `LLM_TIMEOUT=600`):** `0/3` (`TIMEOUT` at 600s across seeds `1–3`, trajectory `c85f1005` — CPU/WSL2 inference exceeded single-call deadline).
+  - **Arm 3 (`qwen2.5-coder:3b`, `ENABLE_STATE_MODEL_TEMPLATE=1`, `RUN_TIMEOUT=1800`, `LLM_TIMEOUT=300`):** `0/3` (`PROVIDER_ERROR` across seeds `1–3`, trajectory `c85f1005` following `7b` model load/eviction).
+- **Disposition:** `unlocalized_stateful` is excluded from local `qwen2.5-coder:3b`/`7b` repair-memory A/B sweeps—`3b` cannot solve multi-file cross-module state invariants even when unthrottled (`aa2e875c`), `7b` exceeds local CPU/WSL2 latency budgets, and `ENABLE_STATE_MODEL_TEMPLATE=1` injects fixture-specific solution rules.
+
