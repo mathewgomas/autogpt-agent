@@ -104,6 +104,7 @@
 
 
 
+
 ## Overview
 
 This document tracks verified benchmark and validation results for the AutoGPT Agent project.
@@ -486,7 +487,7 @@ Observed Notes:
 
 - Highest reasoning capability tested
 - Increased runtime and resource requirements
-- `qwen2.5-coder:7b` evaluation suspended pending first-response latency investigation (timed out at 900s before emitting first tool call on CPU/WSL2).
+- `qwen2.5-coder:7b` (`5.1 GB` Q4_K_M on CPU in `7.6 GiB` WSL2 VM) is infeasible for multi-turn V6 sweeps: in `results/v7b_probe_20261209T100817Z` (`seed=1`, `snapshot_immutability_verified=True`), all 12 runs hit `APITimeoutError` at `llm_timeout=120s` (`0` prompt/completion tokens returned, ~361s per 3-attempt run even on `wrong_operator`) and are excluded as execution-invalid.
 
 ---
 
