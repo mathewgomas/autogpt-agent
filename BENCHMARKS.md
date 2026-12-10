@@ -53,8 +53,10 @@
   - [Batch `20261207T040116Z` (6 fixtures × forward seeds `1,2,3` × 2 arms — incomplete, infrastructure-confounded; commit `4804c941`)](#batch-20261207t040116z-6-fixtures--forward-seeds-123--2-arms--incomplete-infrastructure-confounded-commit-4804c941)
   - [Harness & Hint Comparability Note (`unlocalized_stateful`, `2026-12-09`)](#harness--hint-comparability-note-unlocalizedstateful-2026-12-09)
     - [Post-`0c0d8648` 3-Arm Capability & Budget Check on `unlocalized_stateful` (`2026-12-09`)](#post-0c0d8648-3-arm-capability--budget-check-on-unlocalizedstateful-2026-12-09)
+    - [V6 Calibrated Forward-Seed A/B Sweep (`qwen2.5-coder:3b`, `2026-12-09`)](#v6-calibrated-forward-seed-ab-sweep-qwen25-coder3b-2026-12-09)
 
 ---
+
 
 
 
@@ -756,4 +758,12 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
   - **Arm 2 (`qwen2.5-coder:7b`, `ENABLE_STATE_MODEL_TEMPLATE=1`, `RUN_TIMEOUT=600`, `LLM_TIMEOUT=600`):** `0/3` (`TIMEOUT` at 600s across seeds `1–3`, trajectory `c85f1005` — CPU/WSL2 inference exceeded single-call deadline).
   - **Arm 3 (`qwen2.5-coder:3b`, `ENABLE_STATE_MODEL_TEMPLATE=1`, `RUN_TIMEOUT=1800`, `LLM_TIMEOUT=300`):** `0/3` (`PROVIDER_ERROR` across seeds `1–3`, trajectory `c85f1005` following `7b` model load/eviction).
 - **Disposition:** `unlocalized_stateful` is excluded from local `qwen2.5-coder:3b`/`7b` repair-memory A/B sweeps—`3b` cannot solve multi-file cross-module state invariants even when unthrottled (`aa2e875c`), `7b` exceeds local CPU/WSL2 latency budgets, and `ENABLE_STATE_MODEL_TEMPLATE=1` injects fixture-specific solution rules.
+
+#### V6 Calibrated Forward-Seed A/B Sweep (`qwen2.5-coder:3b`, `2026-12-09`)
+
+- **Batch:** `results/v6_forward_3b_20261209T114411Z` (`batch_id=20261209T114411Z`, `git_sha=56733a22`, `config_sha256=65496876d8371736eacc13d6dd2b138447b5ed58c8b597f4d93dd2e0fb1eb399`).
+- **Integrity:** `36/36` valid runs (`0` stalls, `0` invalid runs), `snapshot_immutability_verified=True` against `benchmarks/snapshots/v5_reference_seeded.json` (`6` seeded priors, `18/18` memory hits in the assisted arm).
+- **Headline Comparison (`seeds=[1, 2, 3]`, 6 fixtures × 3 seeds = 18 runs/arm):**
+  - **Unassisted:** `16/18` (`88.89%`) valid pass rate, `2.44` avg LLM calls, `4,466.2` avg tokens, `70.63s` avg wall-clock (`off_by_one` failed on seeds `2` and `3` at `5` calls / `~10,000` tokens).
+  - **Memory-Assisted:** `18/18` (`100.00%`) valid pass rate, `2.00` avg LLM calls, `3,588.9` avg tokens, `53.51s` avg wall-clock (`-24.2%` latency, `-19.6%` tokens, `3/3` passes on `off_by_one` at `2` calls / `~3,510` tokens).
 
