@@ -54,8 +54,10 @@
   - [Harness & Hint Comparability Note (`unlocalized_stateful`, `2026-12-09`)](#harness--hint-comparability-note-unlocalizedstateful-2026-12-09)
     - [Post-`0c0d8648` 3-Arm Capability & Budget Check on `unlocalized_stateful` (`2026-12-09`)](#post-0c0d8648-3-arm-capability--budget-check-on-unlocalizedstateful-2026-12-09)
     - [V6 Calibrated Forward-Seed A/B Sweep (`qwen2.5-coder:3b`, `2026-12-09`)](#v6-calibrated-forward-seed-ab-sweep-qwen25-coder3b-2026-12-09)
+    - [V6 Replication & Combined 72-Run Summary (`qwen2.5-coder:3b`, `2026-12-10`)](#v6-replication--combined-72-run-summary-qwen25-coder3b-2026-12-10)
 
 ---
+
 
 
 
@@ -766,4 +768,13 @@ Both arms passed with 2 LLM calls; the memory-assisted arm recorded 1 memory hit
 - **Headline Comparison (`seeds=[1, 2, 3]`, 6 fixtures × 3 seeds = 18 runs/arm):**
   - **Unassisted:** `16/18` (`88.89%`) valid pass rate, `2.44` avg LLM calls, `4,466.2` avg tokens, `70.63s` avg wall-clock (`off_by_one` failed on seeds `2` and `3` at `5` calls / `~10,000` tokens).
   - **Memory-Assisted:** `18/18` (`100.00%`) valid pass rate, `2.00` avg LLM calls, `3,588.9` avg tokens, `53.51s` avg wall-clock (`-24.2%` latency, `-19.6%` tokens, `3/3` passes on `off_by_one` at `2` calls / `~3,510` tokens).
+
+#### V6 Replication & Combined 72-Run Summary (`qwen2.5-coder:3b`, `2026-12-10`)
+
+- **Replication Batch:** `results/v6_forward_3b_rep_20261210T051411Z` (`batch_id=20261210T051411Z`, `git_sha=12ac7528`, `seeds=[4, 5, 6]`, `36/36` valid runs, `0` stalls, `snapshot_immutability_verified=True`).
+  - **Unassisted (`seeds 4–6`):** `16/18` (`88.89%`) valid pass rate, `2.67` avg LLM calls, `5,066.9` avg tokens, `98.33s` avg wall-clock (`off_by_one` failed on seeds `4` and `5` at `9` and `5` calls / `20,514` and `10,305` tokens).
+  - **Memory-Assisted (`seeds 4–6`):** `18/18` (`100.00%`) valid pass rate, `2.00` avg LLM calls, `3,592.3` avg tokens, `58.14s` avg wall-clock (`3/3` passes on `off_by_one` at `2` calls / `~3,511` tokens).
+- **Combined 72-Run Pooled Comparison (`seeds 1–6`, 6 fixtures × 6 seeds = 36 runs/arm):**
+  - **Unassisted:** `32/36` (`88.89%`) valid pass rate (`30/30` on non-boundary fixtures; `2/6` on `off_by_one`), `2.56` avg LLM calls, `4,766.6` avg tokens, `84.48s` avg wall-clock.
+  - **Memory-Assisted:** `36/36` (`100.00%`) valid pass rate (`6/6` across every fixture), `2.00` avg LLM calls (`-21.9%`), `3,590.6` avg tokens (`-24.7%`), `55.83s` avg wall-clock (`-33.9%`).
 
